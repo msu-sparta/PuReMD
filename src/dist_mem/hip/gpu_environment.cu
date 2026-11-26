@@ -58,62 +58,62 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
         exit( CANNOT_INITIALIZE );
     }
 
-//    ret = hipDeviceGetAttribute( &is_stream_priority_supported,
-//            hipDeviceAttributeStreamPrioritiesSupported,
-//            system->my_rank % control->gpus_per_node );
-//
-//    if ( ret != hipSuccess )
-//    {
-//        fprintf( stderr, "[ERROR] hipDeviceGetAttribute failure. Terminating...\n" );
-//        exit( CANNOT_INITIALIZE );
-//    }
-//
-//    if ( is_stream_priority_supported == 1 )
-//    {
-//        ret = hipDeviceGetStreamPriorityRange( &least_priority, &greatest_priority );
-//    
-//        if ( ret != hipSuccess )
-//        {
-//            fprintf( stderr, "[ERROR] HIP stream priority query failed. Terminating...\n" );
-//            exit( CANNOT_INITIALIZE );
-//        }
-//    
-//        /* stream assignment (default to 0 for any kernel not listed):
-//         * 0: init dist, (after init bonds) bond order (uncorrected/corrected), lone pair/over coord/under coord
-//         * 1: (after init dist) init bonds, (after bond order) bonds, valence angles, torsions
-//         * 2: (after init dist) init hbonds, (after bonds) hbonds
-//         * 3: (after init dist) van der Waals
-//         * 4: init CM, CM, Coulomb
-//         */
-//        for ( i = MAX_GPU_STREAMS - 1; i >= 0; --i )
-//        {
-//            if ( MAX_GPU_STREAMS - 1 - i < control->num_gpu_streams )
-//            {
-//                /* all non-CM gpu_streams of equal priority */
-//                if ( i != MAX_GPU_STREAMS - 1 )
-//                {
-//                    ret = hipStreamCreateWithPriority( &control->gpu_streams[i], hipStreamNonBlocking, least_priority );
-//                }
-//                /* CM gets highest priority due to MPI comms and hipMemcpy's */
-//                else
-//                {
-//                    ret = hipStreamCreateWithPriority( &control->gpu_streams[i], hipStreamNonBlocking, greatest_priority );
-//                }
-//        
-//                if ( ret != hipSuccess )
-//                {
-//                    fprintf( stderr, "[ERROR] hipStreamCreateWithPriority failure (%d). Terminating...\n",
-//                            i );
-//                    exit( CANNOT_INITIALIZE );
-//                }
-//            }
-//            else
-//            {
-//                control->gpu_streams[i] = control->gpu_streams[MAX_GPU_STREAMS - 1 - ((MAX_GPU_STREAMS - 1 - i) % control->num_gpu_streams)];
-//            }
-//        }
-//    }
-//    else
+    ret = hipDeviceGetAttribute( &is_stream_priority_supported,
+            hipDeviceAttributeStreamPrioritiesSupported,
+            system->my_rank % control->gpus_per_node );
+
+    if ( ret != hipSuccess )
+    {
+        fprintf( stderr, "[ERROR] hipDeviceGetAttribute failure. Terminating...\n" );
+        exit( CANNOT_INITIALIZE );
+    }
+
+    if ( is_stream_priority_supported == 1 )
+    {
+        ret = hipDeviceGetStreamPriorityRange( &least_priority, &greatest_priority );
+    
+        if ( ret != hipSuccess )
+        {
+            fprintf( stderr, "[ERROR] CUDA stream priority query failed. Terminating...\n" );
+            exit( CANNOT_INITIALIZE );
+        }
+    
+        /* stream assignment (default to 0 for any kernel not listed):
+         * 0: init dist, (after init bonds) bond order (uncorrected/corrected), lone pair/over coord/under coord
+         * 1: (after init dist) init bonds, (after bond order) bonds, valence angles, torsions
+         * 2: (after init dist) init hbonds, (after bonds) hbonds
+         * 3: (after init dist) van der Waals
+         * 4: init CM, CM, Coulomb
+         */
+        for ( i = MAX_GPU_STREAMS - 1; i >= 0; --i )
+        {
+            if ( MAX_GPU_STREAMS - 1 - i < control->num_gpu_streams )
+            {
+                /* all non-CM gpu_streams of equal priority */
+                if ( i != MAX_GPU_STREAMS - 1 )
+                {
+                    ret = hipStreamCreateWithPriority( &control->gpu_streams[i], hipStreamNonBlocking, least_priority );
+                }
+                /* CM gets highest priority due to MPI comms and hipMemcpy's */
+                else
+                {
+                    ret = hipStreamCreateWithPriority( &control->gpu_streams[i], hipStreamNonBlocking, greatest_priority );
+                }
+        
+                if ( ret != hipSuccess )
+                {
+                    fprintf( stderr, "[ERROR] hipStreamCreateWithPriority failure (%d). Terminating...\n",
+                            i );
+                    exit( CANNOT_INITIALIZE );
+                }
+            }
+            else
+            {
+                control->gpu_streams[i] = control->gpu_streams[MAX_GPU_STREAMS - 1 - ((MAX_GPU_STREAMS - 1 - i) % control->num_gpu_streams)];
+            }
+        }
+    }
+    else
     {
         /* stream assignment (default to 0 for any kernel not listed):
          * 0: init dist, bond order (uncorrected/corrected), lone pair/over coord/under coord
@@ -220,7 +220,7 @@ extern "C" void GPU_Cleanup_Environment( control_params const * const control )
     
             if ( ret != hipSuccess )
             {
-                fprintf( stderr, "[ERROR] HIP stream destruction failed (%d). Terminating...\n",
+                fprintf( stderr, "[ERROR] CUDA stream destruction failed (%d). Terminating...\n",
                         i );
                 exit( CANNOT_INITIALIZE );
             }
@@ -233,7 +233,7 @@ extern "C" void GPU_Cleanup_Environment( control_params const * const control )
 
         if ( ret != hipSuccess )
         {
-            fprintf( stderr, "[ERROR] HIP event destruction failure (%d). Terminating...\n",
+            fprintf( stderr, "[ERROR] CUDA event destruction failure (%d). Terminating...\n",
                     i );
             exit( RUNTIME_ERROR );
         }
@@ -246,7 +246,7 @@ extern "C" void GPU_Cleanup_Environment( control_params const * const control )
 
         if ( ret != hipSuccess )
         {
-            fprintf( stderr, "[ERROR] HIP event destruction failure (%d). Terminating...\n", i );
+            fprintf( stderr, "[ERROR] CUDA event destruction failure (%d). Terminating...\n", i );
             exit( RUNTIME_ERROR );
         }
     }
@@ -277,7 +277,7 @@ extern "C" void GPU_Print_Mem_Usage( simulation_data const * const data )
     {
         fprintf( stderr,
                 "[WARNING] could not get message usage info from device\n"
-                "    [INFO] HIP API error code: %d\n",
+                "    [INFO] CUDA API error code: %d\n",
                 ret );
         return;
     }

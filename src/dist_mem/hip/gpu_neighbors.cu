@@ -34,8 +34,11 @@
 #include <hipcub/warp/warp_reduce.hpp>
 #include <hipcub/warp/warp_scan.hpp>
 
+#include <stdio.h>
+#include <stdlib.h>
 
-#define FULL_WARP_MASK (0xFFFFFFFF)
+
+#define FULL_WARP_MASK FULL_LANE_MASK
 
 
 GPU_DEVICE static inline real GPU_DistSqr_to_Special_Point( rvec cp, rvec x ) 
@@ -262,7 +265,7 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_opt( reax_atom const * const my_a
 
             /* pick up another atom from the neighbor cell */
             for ( itr2 = 0, m = start + lane_id;
-                    itr2 < (end - start + warpSize - 1); ++itr2 )
+                    itr2 < (end - start + warpSize - 1) / warpSize; ++itr2 )
             {
                 /* prevent recounting same pairs within a gcell */
                 if ( m < end && l != m )
@@ -572,6 +575,403 @@ GPU_GLOBAL void k_estimate_neighbors_full_opt( reax_atom const * const my_atoms,
 }
 
 
+/* Step 67: flattened cell scan.
+ * The per-cell loop above gives each neighbor cell its own pass of the warp,
+ * so on cells with fewer than 32 atoms most lanes idle, and the chain of
+ * dependent loads (cell list, cell test, cell range, atoms) repeats per cell.
+ * Here each lane first takes one of the next 32 neighbor cells of atom l
+ * (cell test and atom range), a warp scan concatenates the ranges, and the
+ * warp walks the concatenated range with all lanes busy. Entries are committed
+ * in the same order as before (cell order, then atom order). */
+GPU_DEVICE static inline void Flat_Atom_Cell( rvec x, simulation_box const * const my_ext_box,
+        grid const * const g, int l, int n, ivec c )
+{
+    int i;
+
+    if ( l < n )
+    {
+        for ( i = 0; i < 3; ++i )
+        {
+            c[i] = (int) ((x[i] - my_ext_box->min[i]) * g->inv_len[i]);
+
+            if ( c[i] >= g->native_end[i] )
+            {
+                c[i] = g->native_end[i] - 1;
+            }
+            else if ( c[i] < g->native_str[i] )
+            {
+                c[i] = g->native_str[i];
+            }
+        }
+    }
+    else
+    {
+        for ( i = 0; i < 3; ++i )
+        {
+            c[i] = (int) ((x[i] - my_ext_box->min[i]) * g->inv_len[i]);
+
+            if ( c[i] < 0 )
+            {
+                c[i] = 0;
+            }
+            else if ( c[i] >= g->ncells[i] )
+            {
+                c[i] = g->ncells[i] - 1;
+            }
+        }
+    }
+}
+
+
+/* one neighbor cell per lane: atom range of the cell if it passes the cell
+ * cutoff test (count 0 otherwise); returns FALSE past the end of the cell list */
+GPU_DEVICE static inline int Flat_Cell_Gather( grid const * const g, int base, int itr,
+        rvec x, real cutoff, int * const cnt, int * const cstart, ivec rb2 )
+{
+    int gi, valid;
+    ivec nbrs_x;
+
+    *cnt = 0;
+    *cstart = 0;
+    rb2[0] = 0;
+    rb2[1] = 0;
+    rb2[2] = 0;
+    valid = FALSE;
+
+    if ( itr < g->max_nbrs )
+    {
+        ivec_Copy( nbrs_x, g->nbrs_x[base + itr] );
+
+        if ( nbrs_x[0] >= 0 )
+        {
+            valid = TRUE;
+
+            if ( GPU_DistSqr_to_Special_Point( g->nbrs_cp[base + itr], x ) <= cutoff )
+            {
+                gi = index_grid_3d( nbrs_x[0], nbrs_x[1], nbrs_x[2], g );
+                *cstart = g->str[gi];
+                *cnt = g->end[gi] - *cstart;
+                ivec_Copy( rb2, g->rel_box[gi] );
+            }
+        }
+    }
+
+    return valid;
+}
+
+
+/* warp scan of the per-lane cell counts; cells after the first invalid lane
+ * are dropped (the scalar loop stopped at the first unused cell entry);
+ * returns the total and sets *done when the cell list ended in this chunk */
+GPU_DEVICE static inline int Flat_Scan( int valid, int lane_id, int * const cnt,
+        int * const excl, int * const done )
+{
+    int s, t, incl;
+    lane_mask_t inv;
+
+    inv = __ballot_sync( FULL_WARP_MASK, valid == FALSE );
+    if ( inv != 0 )
+    {
+        if ( lane_id >= LANE_FFS( inv ) - 1 )
+        {
+            *cnt = 0;
+        }
+        *done = TRUE;
+    }
+
+    incl = *cnt;
+    for ( s = 1; s < WARP_SIZE; s <<= 1 )
+    {
+        t = __shfl_up_sync( FULL_WARP_MASK, incl, s );
+        if ( lane_id >= s )
+        {
+            incl += t;
+        }
+    }
+    *excl = incl - *cnt;
+
+    return __shfl_sync( FULL_WARP_MASK, incl, WARP_SIZE - 1 );
+}
+
+
+/* largest lane s with excl_s <= t (excl is nondecreasing over the lanes) */
+GPU_DEVICE static inline int Flat_Owner_Lane( int excl, int t )
+{
+    int lo, step, e;
+
+    lo = 0;
+    for ( step = WARP_SIZE / 2; step > 0; step >>= 1 )
+    {
+        e = __shfl_sync( FULL_WARP_MASK, excl, lo + step );
+        if ( e <= t )
+        {
+            lo += step;
+        }
+    }
+
+    return lo;
+}
+
+
+GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_atoms,
+        rvec const * const pos,
+        simulation_box my_ext_box, grid g, reax_list far_nbr_list,
+        int n, int N, int * const far_nbrs, int * const max_far_nbrs,
+        int * const realloc, real cutoff2, int write_dvec )
+{
+    int l, m, num_far, my_num_far, lane_id, c0, base, flag, offset, done;
+    int cnt, cstart, valid, excl, total, t, t0, src, s_start, s_excl, gi;
+    lane_mask_t mask;
+    real d, cutoff;
+    ivec c, rel_box, rb2, rel_box2;
+    rvec x, dvec;
+
+    l = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+
+    if ( l >= N )
+    {
+        return;
+    }
+
+    lane_id = threadIdx.x % warpSize;
+
+    if ( pos != NULL )
+
+    {
+
+        x[0] = pos[l][0];
+
+        x[1] = pos[l][1];
+
+        x[2] = pos[l][2];
+
+    }
+
+    else
+
+    {
+
+        rvec_Copy( x, my_atoms[l].x );
+
+    }
+    num_far = Start_Index( l, &far_nbr_list );
+
+    Flat_Atom_Cell( x, &my_ext_box, &g, l, n, c );
+    gi = index_grid_3d( c[0], c[1], c[2], &g );
+    ivec_Copy( rel_box, g.rel_box[gi] );
+    cutoff = SQR( g.cutoff[gi] );
+    base = index_grid_nbrs( c[0], c[1], c[2], 0, &g );
+
+    done = FALSE;
+    for ( c0 = 0; done == FALSE; c0 += WARP_SIZE )
+    {
+        valid = Flat_Cell_Gather( &g, base, c0 + lane_id, x, cutoff, &cnt, &cstart, rb2 );
+        total = Flat_Scan( valid, lane_id, &cnt, &excl, &done );
+
+        for ( t0 = 0; t0 < total; t0 += WARP_SIZE )
+        {
+            t = t0 + lane_id;
+            src = Flat_Owner_Lane( excl, t );
+            s_start = __shfl_sync( FULL_WARP_MASK, cstart, src );
+            s_excl = __shfl_sync( FULL_WARP_MASK, excl, src );
+            rel_box2[0] = __shfl_sync( FULL_WARP_MASK, rb2[0], src );
+            rel_box2[1] = __shfl_sync( FULL_WARP_MASK, rb2[1], src );
+            rel_box2[2] = __shfl_sync( FULL_WARP_MASK, rb2[2], src );
+            m = s_start + (t - s_excl);
+
+            flag = FALSE;
+            if ( t < total && m != l )
+            {
+                real const * const xm = (pos != NULL) ? pos[m] : my_atoms[m].x;
+
+                dvec[0] = xm[0] - x[0];
+                dvec[1] = xm[1] - x[1];
+                dvec[2] = xm[2] - x[2];
+                d = SQR( norm3d( dvec[0], dvec[1], dvec[2] ) );
+
+                /* ghost-ghost pairs restricted to the bond cutoff, as before */
+                flag = (d <= cutoff && (l < N || m < N || d <= cutoff2)) ? TRUE : FALSE;
+            }
+
+            mask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
+
+            if ( flag == TRUE )
+            {
+                offset = num_far + LANE_POPC( mask & LANE_LT_MASK( lane_id ) );
+                far_nbr_list.far_nbr_list.nbr[offset] = m;
+                far_nbr_list.far_nbr_list.d[offset] = SQRT( d );
+                if ( write_dvec == TRUE )
+                {
+                    rvec_Copy( far_nbr_list.far_nbr_list.dvec[offset], dvec );
+                }
+                ivec_ScaledSum( far_nbr_list.far_nbr_list.rel_box[offset],
+                        1, rel_box2, -1, rel_box );
+            }
+
+            num_far += LANE_POPC( mask );
+        }
+    }
+
+    if ( lane_id == 0 )
+    {
+        Set_End_Index( l, num_far, &far_nbr_list );
+
+        my_num_far = num_far - Start_Index( l, &far_nbr_list );
+
+        /* reallocation check */
+        if ( my_num_far > max_far_nbrs[l] )
+        {
+            *realloc = TRUE;
+        }
+    }
+}
+
+
+GPU_GLOBAL void k_estimate_neighbors_full_flat( reax_atom const * const my_atoms,
+        rvec const * const pos,
+        simulation_box my_ext_box, grid g, int n, int N, int total_cap,
+        int * const far_nbrs, int * const max_far_nbrs, real cutoff2 )
+{
+    int l, m, num_far, lane_id, c0, base, flag, done;
+    int cnt, cstart, valid, excl, total, t, t0, src, s_start, s_excl;
+    real d, cutoff;
+    ivec c, rb2;
+    rvec x, dvec;
+
+    l = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+
+    if ( l >= total_cap )
+    {
+        return;
+    }
+
+    lane_id = threadIdx.x % warpSize;
+
+    if ( l < N )
+    {
+        num_far = 0;
+        if ( pos != NULL )
+        {
+            x[0] = pos[l][0];
+            x[1] = pos[l][1];
+            x[2] = pos[l][2];
+        }
+        else
+        {
+            rvec_Copy( x, my_atoms[l].x );
+        }
+
+        Flat_Atom_Cell( x, &my_ext_box, &g, l, n, c );
+        cutoff = SQR( g.cutoff[index_grid_3d( c[0], c[1], c[2], &g )] );
+        base = index_grid_nbrs( c[0], c[1], c[2], 0, &g );
+
+        done = FALSE;
+        for ( c0 = 0; done == FALSE; c0 += WARP_SIZE )
+        {
+            valid = Flat_Cell_Gather( &g, base, c0 + lane_id, x, cutoff, &cnt, &cstart, rb2 );
+            total = Flat_Scan( valid, lane_id, &cnt, &excl, &done );
+
+            for ( t0 = 0; t0 < total; t0 += WARP_SIZE )
+            {
+                t = t0 + lane_id;
+                src = Flat_Owner_Lane( excl, t );
+                s_start = __shfl_sync( FULL_WARP_MASK, cstart, src );
+                s_excl = __shfl_sync( FULL_WARP_MASK, excl, src );
+                m = s_start + (t - s_excl);
+
+                flag = FALSE;
+                if ( t < total && m != l )
+                {
+                    real const * const xm = (pos != NULL) ? pos[m] : my_atoms[m].x;
+
+                    dvec[0] = xm[0] - x[0];
+                    dvec[1] = xm[1] - x[1];
+                    dvec[2] = xm[2] - x[2];
+                    d = SQR( norm3d( dvec[0], dvec[1], dvec[2] ) );
+
+                    flag = (d <= cutoff && (l < N || m < N || d <= cutoff2)) ? TRUE : FALSE;
+                }
+
+                num_far += LANE_POPC( __ballot_sync( FULL_WARP_MASK, flag == TRUE ) );
+            }
+        }
+    }
+    else
+    {
+        /* used to trigger assignment of max_far_nbrs below */
+        num_far = MIN_NBRS;
+    }
+
+    if ( lane_id == 0 )
+    {
+        far_nbrs[l] = num_far;
+        /* round up to the nearest multiple of WARP_SIZE to ensure that reads along
+         * rows can be coalesced */
+        max_far_nbrs[l] = max( ((int) CEIL( num_far * SAFE_ZONE )
+                    + warpSize - 1) / warpSize * warpSize, MIN_NBRS );
+    }
+}
+
+
+/* Step 68: the flattened kernels read positions from a compact array
+ * (24 B per atom, contiguous along a cell) instead of the 200+ B atom records */
+static rvec *d_nbr_pos = NULL;
+static int nbr_pos_cap = 0;
+
+
+GPU_GLOBAL void k_nbr_pack_pos( reax_atom const * const my_atoms, rvec * const pos, int N )
+{
+    int i;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < N )
+    {
+        pos[i][0] = my_atoms[i].x[0];
+        pos[i][1] = my_atoms[i].x[1];
+        pos[i][2] = my_atoms[i].x[2];
+    }
+}
+
+
+static rvec const * Nbr_Pack_Positions( reax_system const * const system,
+        control_params const * const control )
+{
+    if ( system->N <= 0 )
+    {
+        return NULL;
+    }
+
+    if ( system->N > nbr_pos_cap )
+    {
+        if ( d_nbr_pos != NULL )
+        {
+            sHipFree( d_nbr_pos, __FILE__, __LINE__ );
+        }
+        nbr_pos_cap = MAX( system->N, system->total_cap );
+        sHipMalloc( (void **) &d_nbr_pos, sizeof(rvec) * nbr_pos_cap, __FILE__, __LINE__ );
+    }
+
+    k_nbr_pack_pos <<< (system->N + control->gpu_block_size - 1) / control->gpu_block_size,
+                   control->gpu_block_size, 0, control->gpu_streams[0] >>>
+        ( system->d_my_atoms, d_nbr_pos, system->N );
+    hipCheckError( );
+
+    return d_nbr_pos;
+}
+
+
+extern "C" int GPU_Dist_OTF_Active( control_params const * const control );
+
+/* The far list dvec is read only by the bonded and nonbonded paths that are off
+ * when distances are computed on the fly (dist_otf), where it would be stale
+ * between rebuilds anyway; skip the writes then. */
+static int Nbr_Write_Dvec( control_params const * const control )
+{
+    return (GPU_Dist_OTF_Active( control ) == TRUE) ? FALSE : TRUE;
+}
+
+
 extern "C" int GPU_Generate_Neighbor_Lists( reax_system * const system,
         control_params const * const control, simulation_data * const data,
         storage * const workspace, reax_list ** const lists )
@@ -594,13 +994,19 @@ extern "C" int GPU_Generate_Neighbor_Lists( reax_system * const system,
 //          *(lists[FAR_NBRS]), system->n, system->N,
 //          system->d_far_nbrs, system->d_max_far_nbrs,
 //          &workspace->d_workspace->realloc[RE_FAR_NBRS], SQR( control->bond_cut ) );
-    k_generate_neighbor_lists_full_opt <<< control->blocks_warp_N, control->gpu_block_size,
-                                       sizeof(hipcub::WarpScan<int>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                       control->gpu_streams[0] >>>
-        ( system->d_my_atoms, system->my_ext_box, system->d_my_grid,
-          *(lists[FAR_NBRS]), system->n, system->N,
-          system->d_far_nbrs, system->d_max_far_nbrs,
-          &workspace->d_workspace->realloc[RE_FAR_NBRS], SQR( control->bond_cut ) );
+    /* flattened neighbor search kernel */
+    {
+        const int write_dvec = Nbr_Write_Dvec( control );
+        rvec const * const pos = Nbr_Pack_Positions( system, control );
+
+        k_generate_neighbor_lists_full_flat <<< control->blocks_warp_N, control->gpu_block_size,
+                                            0, control->gpu_streams[0] >>>
+            ( system->d_my_atoms, pos, system->my_ext_box, system->d_my_grid,
+              *(lists[FAR_NBRS]), system->n, system->N,
+              system->d_far_nbrs, system->d_max_far_nbrs,
+              &workspace->d_workspace->realloc[RE_FAR_NBRS], SQR( control->bond_cut ),
+              write_dvec );
+    }
     hipCheckError( );
 
     /* check reallocation flag on device */
@@ -641,12 +1047,15 @@ void GPU_Estimate_Num_Neighbors( reax_system * const system,
 //        ( system->d_my_atoms, system->my_ext_box, system->d_my_grid,
 //          system->n, system->N, system->total_cap,
 //          system->d_far_nbrs, system->d_max_far_nbrs, SQR( control->bond_cut ) );
-    k_estimate_neighbors_full_opt <<< blocks, control->gpu_block_size,
-                                  sizeof(hipcub::WarpReduce<int>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                  control->gpu_streams[0] >>>
-        ( system->d_my_atoms, system->my_ext_box, system->d_my_grid,
-          system->n, system->N, system->total_cap,
-          system->d_far_nbrs, system->d_max_far_nbrs, SQR( control->bond_cut ) );
+    {
+        rvec const * const pos = Nbr_Pack_Positions( system, control );
+
+        k_estimate_neighbors_full_flat <<< blocks, control->gpu_block_size,
+                                       0, control->gpu_streams[0] >>>
+            ( system->d_my_atoms, pos, system->my_ext_box, system->d_my_grid,
+              system->n, system->N, system->total_cap,
+              system->d_far_nbrs, system->d_max_far_nbrs, SQR( control->bond_cut ) );
+    }
     hipCheckError( );
 
     GPU_Reduction_Sum( system->d_max_far_nbrs, system->d_total_far_nbrs,

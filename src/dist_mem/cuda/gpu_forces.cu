@@ -23,12 +23,15 @@
 #include "../tool_box.h"
 #include "../vector.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 #include <cub/util_ptx.cuh>
 #include <cub/warp/warp_reduce.cuh>
 #include <cub/warp/warp_scan.cuh>
 
 
-#define FULL_WARP_MASK (0xFFFFFFFF)
+#define FULL_WARP_MASK FULL_LANE_MASK
 
 
 typedef enum
@@ -37,6 +40,25 @@ typedef enum
     OFF_DIAGONAL = 1,
 } MATRIX_ENTRY_POSITION;
 
+
+/* incremented whenever the charge matrix is rebuilt (see gpu_spar_lin_alg.cu) */
+extern int gpu_cm_vals_gen;
+/* single rank: ghost atom -> native source atom (gpu_copy.cu) */
+extern int *gpu_ghost_src;
+extern int gpu_ghost_src_ok;
+
+/* step 46: factorized sparse approximate inverse (FSAI) preconditioner G for the
+ * QEq solver, M^{-1} = G^T G, G lower triangular, stored column-major (ELL):
+ * entry k of row i is at [k * gpu_fsai_n + i] (see gpu_spar_lin_alg.cu) */
+#define FSAI_KMAX (32)
+/* set from the control keywords qeq_fsai and fsai_k in GPU_Init_Forces */
+int gpu_fsai_on = -1;
+int gpu_fsai_K = FSAI_KMAX;
+int gpu_fsai_n = 0;
+int *gpu_fsai_col = NULL;
+real *gpu_fsai_val = NULL;
+static size_t fsai_col_size = 0, fsai_val_size = 0;
+static int fsai_age = 0;
 
 GPU_DEVICE real Init_Charge_Matrix_Entry_Tab( LR_lookup_table const * const t_LR, real r_ij,
         int ti, int tj, int num_atom_types )
@@ -418,7 +440,7 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_opt( reax_atom * const my_atoms,
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         sparse_matrix H, real const * const tap_coef, real cutoff,
         reax_list far_nbr_list, int num_atom_types, int * const max_cm_entries,
-        int * const realloc, int N )
+        int * const realloc, int N, int const * const ghost_src )
 {
     extern __shared__ cub::WarpScan<int>::TempStorage temp1[];
     int i, j, pj, lane_id, itr;
@@ -426,6 +448,7 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_opt( reax_atom * const my_atoms,
     int cm_top, num_cm_entries, offset, flag;
     real tap_coef_[TAPER_COEF_SIZE], tap, dr3gamij_1, dr3gamij_3, r_ij;
     reax_atom *atom_i;
+    rvec x_i;
 
     /* all threads within a warp are assigned the same unique row 
      * in the charge matrix */
@@ -441,6 +464,7 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_opt( reax_atom * const my_atoms,
     if ( i < H.n ) {
         atom_i = &my_atoms[i];
         type_i = atom_i->type;
+        rvec_Copy( x_i, atom_i->x );
         start_i = Start_Index( i, &far_nbr_list );
         end_i = End_Index( i, &far_nbr_list );
 
@@ -456,16 +480,23 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_opt( reax_atom * const my_atoms,
         ++cm_top;
 
         for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
-            offset = (pj < end_i && far_nbr_list.far_nbr_list.d[pj] <= cutoff) ? 1 : 0;
+            /* distance from the positions (no stored distance needed) */
+            r_ij = cutoff + 1.0;
+            if ( pj < end_i ) {
+                j = far_nbr_list.far_nbr_list.nbr[pj];
+                r_ij = norm3d( my_atoms[j].x[0] - x_i[0], my_atoms[j].x[1] - x_i[1], my_atoms[j].x[2] - x_i[2] );
+            }
+            offset = (pj < end_i && r_ij <= cutoff) ? 1 : 0;
             flag = (offset == 1) ? TRUE : FALSE;
-            cub::WarpScan<int>(temp1[threadIdx.x / warpSize]).ExclusiveSum(offset, offset);
+            const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
+            offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
 
             if ( flag == TRUE ) {
                 j = far_nbr_list.far_nbr_list.nbr[pj];
 
-                H.j[cm_top + offset] = j;
+                /* a ghost column reads the same value as its native source atom */
+                H.j[cm_top + offset] = (ghost_src != NULL) ? ghost_src[j] : j;
 
-                r_ij = far_nbr_list.far_nbr_list.d[pj];
                 tap = tap_coef_[7] * r_ij + tap_coef_[6];
                 tap = tap * r_ij + tap_coef_[5];
                 tap = tap * r_ij + tap_coef_[4];
@@ -485,8 +516,7 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_opt( reax_atom * const my_atoms,
             }
 
             /* get cm_top from thread in last lane */
-            cm_top = cm_top + offset + (flag == TRUE ? 1 : 0);
-            cm_top = cub::ShuffleIndex<WARP_SIZE>( cm_top, warpSize - 1, FULL_WARP_MASK );
+            cm_top += LANE_POPC( wmask );
 
             pj += warpSize;
         }
@@ -499,6 +529,490 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_opt( reax_atom * const my_atoms,
         /* reallocation check */
         if ( num_cm_entries > max_cm_entries[i] ) {
             *realloc = TRUE;
+        }
+    }
+}
+
+
+/* compact atom record shared with the nonbonded kernel (gpu_nonbonded.cu, step 48) */
+typedef struct
+{
+    double x[3];
+    double q;
+    int type;
+    int orig_id;
+} vdw_atom;
+extern vdw_atom *d_vdw_pack;
+extern size_t vdw_pack_size;
+extern int gpu_vdw_pack_gen;
+
+
+/* Copy position, type and id of each atom (natives and ghosts) into the
+ * compact records; the charge is filled in before the nonbonded kernel */
+GPU_GLOBAL void k_cm_pack_atoms( reax_atom const * const my_atoms,
+        vdw_atom * const pk, int N )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= N ) {
+        return;
+    }
+
+    pk[i].x[0] = my_atoms[i].x[0];
+    pk[i].x[1] = my_atoms[i].x[1];
+    pk[i].x[2] = my_atoms[i].x[2];
+    pk[i].type = my_atoms[i].type;
+    pk[i].orig_id = my_atoms[i].orig_id;
+}
+
+
+/* Same as k_init_cm_qeq_full_fs_opt, with the atom data read from the
+ * compact records */
+GPU_GLOBAL void k_init_cm_qeq_full_fs_pack( vdw_atom const * const pk,
+        single_body_parameters const * const sbp, two_body_parameters const * const tbp,
+        sparse_matrix H, real const * const tap_coef, real cutoff,
+        reax_list far_nbr_list, int num_atom_types, int * const max_cm_entries,
+        int * const realloc, int N, int const * const ghost_src )
+{
+    extern __shared__ cub::WarpScan<int>::TempStorage temp1[];
+    int i, j, pj, lane_id, itr;
+    int start_i, end_i, type_i;
+    int cm_top, num_cm_entries, offset, flag;
+    real tap_coef_[TAPER_COEF_SIZE], tap, dr3gamij_1, dr3gamij_3, r_ij;
+    rvec x_i;
+
+    /* all threads within a warp are assigned the same unique row 
+     * in the charge matrix */
+    i = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+
+    if ( i >= N ) {
+        return;
+    }
+
+    lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
+    cm_top = H.start[i];
+
+    if ( i < H.n ) {
+        type_i = pk[i].type;
+        x_i[0] = pk[i].x[0];
+        x_i[1] = pk[i].x[1];
+        x_i[2] = pk[i].x[2];
+        start_i = Start_Index( i, &far_nbr_list );
+        end_i = End_Index( i, &far_nbr_list );
+
+        for ( pj = 0; pj < TAPER_COEF_SIZE; ++pj ) {
+            tap_coef_[pj] = tap_coef[pj];
+        }
+
+        /* diagonal entry in the matrix */
+        if ( lane_id == 0 ) {
+            H.j[cm_top] = i;
+            H.val[cm_top] = sbp[type_i].eta; 
+        }
+        ++cm_top;
+
+        for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
+            /* distance from the positions (no stored distance needed) */
+            r_ij = cutoff + 1.0;
+            if ( pj < end_i ) {
+                j = far_nbr_list.far_nbr_list.nbr[pj];
+                r_ij = norm3d( pk[j].x[0] - x_i[0], pk[j].x[1] - x_i[1], pk[j].x[2] - x_i[2] );
+            }
+            offset = (pj < end_i && r_ij <= cutoff) ? 1 : 0;
+            flag = (offset == 1) ? TRUE : FALSE;
+            const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
+            offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
+
+            if ( flag == TRUE ) {
+                j = far_nbr_list.far_nbr_list.nbr[pj];
+
+                /* a ghost column reads the same value as its native source atom */
+                H.j[cm_top + offset] = (ghost_src != NULL) ? ghost_src[j] : j;
+
+                tap = tap_coef_[7] * r_ij + tap_coef_[6];
+                tap = tap * r_ij + tap_coef_[5];
+                tap = tap * r_ij + tap_coef_[4];
+                tap = tap * r_ij + tap_coef_[3];
+                tap = tap * r_ij + tap_coef_[2];
+                tap = tap * r_ij + tap_coef_[1];
+                tap = tap * r_ij + tap_coef_[0];    
+
+                /* shielding */
+                dr3gamij_1 = r_ij * r_ij * r_ij
+                    + tbp[index_tbp(type_i, pk[j].type, num_atom_types)].gamma;
+                dr3gamij_3 = RCBRT( dr3gamij_1 );
+
+                /* i == j: periodic self-interaction term
+                 * i != j: general interaction term */
+                H.val[cm_top + offset] = ((i == j) ? 0.5 : 1.0) * tap * EV_to_KCALpMOL * dr3gamij_3;
+            }
+
+            /* get cm_top from thread in last lane */
+            cm_top += LANE_POPC( wmask );
+
+            pj += warpSize;
+        }
+    }
+
+    if ( lane_id == 0 ) {
+        H.end[i] = cm_top;
+        num_cm_entries = cm_top - H.start[i];
+
+        /* reallocation check */
+        if ( num_cm_entries > max_cm_entries[i] ) {
+            *realloc = TRUE;
+        }
+    }
+}
+
+
+/* Keep, of the far neighbors of atom i, those within sqrt(cut2) = cutoff plus the
+ * bond candidate skin, as atom indices in far neighbor list order. Called whenever
+ * the bond candidates are collected again, so no pair inside the cutoff is missed. */
+GPU_GLOBAL void k_build_cm_tight( vdw_atom const * const pk, reax_list far_nbr_list,
+        int n, int * const tight, int * const tight_end, real cut2 )
+{
+    int j, pj, base, cnt, keep;
+    lane_mask_t mask;
+    real dx, dy, dz;
+    const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = thread_id / warpSize;
+
+    if ( i >= n ) {
+        return;
+    }
+
+    const int lane_id = thread_id % warpSize;
+    const int start_i = Start_Index( i, &far_nbr_list );
+    const int end_i = End_Index( i, &far_nbr_list );
+    const real xi = pk[i].x[0];
+    const real yi = pk[i].x[1];
+    const real zi = pk[i].x[2];
+    cnt = 0;
+
+    for ( base = start_i; base < end_i; base += warpSize ) {
+        pj = base + lane_id;
+        keep = 0;
+        j = 0;
+        if ( pj < end_i ) {
+            j = far_nbr_list.far_nbr_list.nbr[pj];
+            dx = pk[j].x[0] - xi;
+            dy = pk[j].x[1] - yi;
+            dz = pk[j].x[2] - zi;
+            keep = (dx * dx + dy * dy + dz * dz <= cut2) ? 1 : 0;
+        }
+        mask = __ballot_sync( FULL_WARP_MASK, keep );
+        if ( keep ) {
+            tight[start_i + cnt + LANE_POPC( mask & LANE_LT_MASK( lane_id ) )] = j;
+        }
+        cnt += LANE_POPC( mask );
+    }
+
+    if ( lane_id == 0 ) {
+        tight_end[i] = start_i + cnt;
+    }
+}
+
+
+/* Same as k_init_cm_qeq_full_fs_pack, scanning the tight list of k_build_cm_tight */
+/* step 65: register cap through launch bounds (LB_CM blocks of GPU_BLOCK_SIZE per SM) */
+#ifndef LB_CM
+  #define LB_CM (6)
+#endif
+GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_CM) k_init_cm_qeq_full_fs_tight( vdw_atom const * const pk,
+        single_body_parameters const * const sbp, two_body_parameters const * const tbp,
+        sparse_matrix H, real const * const tap_coef, real cutoff,
+        reax_list far_nbr_list, int num_atom_types, int * const max_cm_entries,
+        int * const realloc, int N, int const * const ghost_src,
+        int const * const cand, int const * const cand_end )
+{
+    extern __shared__ cub::WarpScan<int>::TempStorage temp1[];
+    int i, j, pj, lane_id, itr;
+    int start_i, end_i, type_i;
+    int cm_top, num_cm_entries, offset, flag;
+    real tap_coef_[TAPER_COEF_SIZE], tap, dr3gamij_1, dr3gamij_3, r_ij;
+    rvec x_i;
+
+    /* all threads within a warp are assigned the same unique row 
+     * in the charge matrix */
+    i = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+
+    if ( i >= N ) {
+        return;
+    }
+
+    lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
+    cm_top = H.start[i];
+
+    if ( i < H.n ) {
+        type_i = pk[i].type;
+        x_i[0] = pk[i].x[0];
+        x_i[1] = pk[i].x[1];
+        x_i[2] = pk[i].x[2];
+        start_i = Start_Index( i, &far_nbr_list );
+        end_i = cand_end[i];
+
+        for ( pj = 0; pj < TAPER_COEF_SIZE; ++pj ) {
+            tap_coef_[pj] = tap_coef[pj];
+        }
+
+        /* diagonal entry in the matrix */
+        if ( lane_id == 0 ) {
+            H.j[cm_top] = i;
+            H.val[cm_top] = sbp[type_i].eta; 
+        }
+        ++cm_top;
+
+        for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
+            /* distance from the positions (no stored distance needed) */
+            r_ij = cutoff + 1.0;
+            if ( pj < end_i ) {
+                j = cand[pj];
+                r_ij = norm3d( pk[j].x[0] - x_i[0], pk[j].x[1] - x_i[1], pk[j].x[2] - x_i[2] );
+            }
+            offset = (pj < end_i && r_ij <= cutoff) ? 1 : 0;
+            flag = (offset == 1) ? TRUE : FALSE;
+            const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
+            offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
+
+            if ( flag == TRUE ) {
+                j = cand[pj];
+
+                /* a ghost column reads the same value as its native source atom */
+                H.j[cm_top + offset] = (ghost_src != NULL) ? ghost_src[j] : j;
+
+                tap = tap_coef_[7] * r_ij + tap_coef_[6];
+                tap = tap * r_ij + tap_coef_[5];
+                tap = tap * r_ij + tap_coef_[4];
+                tap = tap * r_ij + tap_coef_[3];
+                tap = tap * r_ij + tap_coef_[2];
+                tap = tap * r_ij + tap_coef_[1];
+                tap = tap * r_ij + tap_coef_[0];    
+
+                /* shielding */
+                dr3gamij_1 = r_ij * r_ij * r_ij
+                    + tbp[index_tbp(type_i, pk[j].type, num_atom_types)].gamma;
+                dr3gamij_3 = RCBRT( dr3gamij_1 );
+
+                /* i == j: periodic self-interaction term
+                 * i != j: general interaction term */
+                H.val[cm_top + offset] = ((i == j) ? 0.5 : 1.0) * tap * EV_to_KCALpMOL * dr3gamij_3;
+            }
+
+            /* get cm_top from thread in last lane */
+            cm_top += LANE_POPC( wmask );
+
+            pj += warpSize;
+        }
+    }
+
+    if ( lane_id == 0 ) {
+        H.end[i] = cm_top;
+        num_cm_entries = cm_top - H.start[i];
+
+        /* reallocation check */
+        if ( num_cm_entries > max_cm_entries[i] ) {
+            *realloc = TRUE;
+        }
+    }
+}
+
+
+/* charge matrix entry for two atoms at distance r (same formula as k_init_cm_qeq_full_fs_opt) */
+GPU_DEVICE real fsai_cm_entry( real r, real gam, real const * const tc )
+{
+    real tap;
+
+    tap = tc[7] * r + tc[6];
+    tap = tap * r + tc[5];
+    tap = tap * r + tc[4];
+    tap = tap * r + tc[3];
+    tap = tap * r + tc[2];
+    tap = tap * r + tc[1];
+    tap = tap * r + tc[0];
+
+    return tap * EV_to_KCALpMOL * RCBRT( r * r * r + gam );
+}
+
+
+/* Build row i of the FSAI factor G, one warp per row (step 74; one thread per
+ * row before, with the same result bit for bit).
+ * Pattern P_i: the (at most K-1 closest) neighbors j within rcut whose native index
+ * is below i, plus i itself. The scan runs over one warp of neighbors at a time and keeps the
+ * accepted neighbors in scan order; once the K-1 slots are full, a closer neighbor
+ * replaces the farthest one. The local charge matrix A(P_i, P_i) is formed from the
+ * atom positions (one lane per entry), factored (Cholesky, A = L L^T, i last; lane a
+ * computes L[a][b], column by column, with L in shared memory) and row i of G is
+ * L^{-T} e_last, which gives (G A G^T)_ii = 1. If the local matrix is not
+ * positive definite the row falls back to the Jacobi row 1 / sqrt(eta_i). */
+#define FSAI_WPB (4)
+GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_atom * const my_atoms,
+        single_body_parameters const * const sbp, two_body_parameters const * const tbp,
+        real const * const tap_coef, reax_list far_nbr_list, int num_atom_types,
+        int const * const ghost_src, real rcut, real cutoff, int K, int * const col,
+        real * const val, int n )
+{
+    __shared__ double sL[FSAI_WPB][FSAI_KMAX][FSAI_KMAX + 1];
+    __shared__ double sd[FSAI_WPB][FSAI_KMAX];
+    __shared__ double sg[FSAI_WPB][FSAI_KMAX];
+    __shared__ int sidx[FSAI_WPB][FSAI_KMAX];
+    __shared__ int sfail[FSAI_WPB];
+    int j, js, k, kmax, m, a, b, c, pj, base, ok, ia, type_a;
+    lane_mask_t msk;
+    real r, s, tc[TAPER_COEF_SIZE];
+    rvec x_i, x_a;
+    const int w = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int i = blockIdx.x * FSAI_WPB + w;
+
+    if ( i >= n ) {
+        return;
+    }
+
+    double (* const L)[FSAI_KMAX + 1] = sL[w];
+    double * const pd = sd[w];
+    double * const g = sg[w];
+    int * const pidx = sidx[w];
+
+    for ( k = 0; k < TAPER_COEF_SIZE; ++k ) {
+        tc[k] = tap_coef[k];
+    }
+    rvec_Copy( x_i, my_atoms[i].x );
+    if ( lane == 0 ) {
+        sfail[w] = FALSE;
+    }
+
+    m = 0;
+    const int ps = Start_Index( i, &far_nbr_list );
+    const int pe = End_Index( i, &far_nbr_list );
+    for ( base = ps; base < pe; base += WARP_SIZE ) {
+        pj = base + lane;
+        ok = 0;
+        j = 0;
+        r = 0.0;
+        if ( pj < pe ) {
+            j = far_nbr_list.far_nbr_list.nbr[pj];
+            js = (ghost_src != NULL) ? ghost_src[j] : j;
+            if ( js < i ) {
+                r = norm3d( my_atoms[j].x[0] - x_i[0], my_atoms[j].x[1] - x_i[1],
+                        my_atoms[j].x[2] - x_i[2] );
+                ok = (r <= rcut) ? 1 : 0;
+            }
+        }
+        msk = __ballot_sync( FULL_LANE_MASK, ok );
+
+        if ( m + LANE_POPC( msk ) <= K - 1 ) {
+            if ( ok ) {
+                a = m + LANE_POPC( msk & LANE_LT_MASK( lane ) );
+                pidx[a] = j;
+                pd[a] = r;
+            }
+            m += LANE_POPC( msk );
+            __syncwarp( );
+        } else {
+            __syncwarp( );
+            while ( msk != 0 ) {
+                const int src = LANE_FFS( msk ) - 1;
+                msk &= msk - 1;
+                const int jj = __shfl_sync( FULL_LANE_MASK, j, src );
+                const real rr = __shfl_sync( FULL_LANE_MASK, r, src );
+                if ( lane == 0 ) {
+                    if ( m < K - 1 ) {
+                        pidx[m] = jj;
+                        pd[m] = rr;
+                    } else {
+                        kmax = 0;
+                        for ( k = 1; k < m; ++k ) {
+                            if ( pd[k] > pd[kmax] ) {
+                                kmax = k;
+                            }
+                        }
+                        if ( m > 0 && rr < pd[kmax] ) {
+                            pidx[kmax] = jj;
+                            pd[kmax] = rr;
+                        }
+                    }
+                }
+                if ( m < K - 1 ) {
+                    ++m;
+                }
+                __syncwarp( );
+            }
+        }
+    }
+
+    /* local matrix: lane a holds row a (atom pidx[a], atom i for a = m) */
+    type_a = 0;
+    if ( lane <= m ) {
+        ia = (lane < m) ? pidx[lane] : i;
+        type_a = my_atoms[ia].type;
+        rvec_Copy( x_a, my_atoms[ia].x );
+        for ( b = 0; b < lane; ++b ) {
+            const int ib = pidx[b];
+            r = norm3d( my_atoms[ib].x[0] - x_a[0], my_atoms[ib].x[1] - x_a[1],
+                    my_atoms[ib].x[2] - x_a[2] );
+            L[lane][b] = (r <= cutoff) ? fsai_cm_entry( r,
+                    tbp[index_tbp(type_a, my_atoms[ib].type, num_atom_types)].gamma, tc ) : 0.0;
+        }
+        L[lane][lane] = sbp[type_a].eta;
+    }
+    __syncwarp( );
+
+    /* Cholesky factor, column by column */
+    for ( b = 0; b <= m; ++b ) {
+        if ( lane == b ) {
+            s = L[b][b];
+            for ( c = 0; c < b; ++c ) {
+                s -= L[b][c] * L[b][c];
+            }
+            if ( s > 1.0e-10 ) {
+                L[b][b] = SQRT( s );
+            } else {
+                sfail[w] = TRUE;
+            }
+        }
+        __syncwarp( );
+        if ( sfail[w] == TRUE ) {
+            break;
+        }
+        if ( lane > b && lane <= m ) {
+            s = L[lane][b];
+            for ( c = 0; c < b; ++c ) {
+                s -= L[lane][c] * L[b][c];
+            }
+            L[lane][b] = s / L[b][b];
+        }
+        __syncwarp( );
+    }
+
+    if ( sfail[w] == FALSE ) {
+        /* L^T g = e_m */
+        if ( lane == 0 ) {
+            g[m] = 1.0 / L[m][m];
+            for ( a = m - 1; a >= 0; --a ) {
+                s = 0.0;
+                for ( b = a + 1; b <= m; ++b ) {
+                    s += L[b][a] * g[b];
+                }
+                g[a] = -1.0 * s / L[a][a];
+            }
+        }
+        __syncwarp( );
+
+        for ( k = lane; k < K; k += WARP_SIZE ) {
+            if ( k < m ) {
+                j = pidx[k];
+                col[(size_t) k * n + i] = (ghost_src != NULL) ? ghost_src[j] : j;
+                val[(size_t) k * n + i] = g[k];
+            } else {
+                col[(size_t) k * n + i] = i;
+                val[(size_t) k * n + i] = (k == m) ? g[m] : 0.0;
+            }
+        }
+    } else {
+        for ( k = lane; k < K; k += WARP_SIZE ) {
+            col[(size_t) k * n + i] = i;
+            val[(size_t) k * n + i] = (k == 0) ? 1.0 / SQRT( sbp[my_atoms[i].type].eta ) : 0.0;
         }
     }
 }
@@ -761,7 +1275,8 @@ GPU_GLOBAL void k_init_bonds_opt( reax_atom * const my_atoms,
 
         offset = (pj < end_i && far_nbr_list.far_nbr_list.d[pj] <= cutoff && BO >= bo_cut) ? 1 : 0;
         flag = (offset == 1) ? TRUE : FALSE;
-        cub::WarpScan<int>(temp21[warp_id]).ExclusiveSum(offset, offset);
+        const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
+        offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
 
         if ( flag == TRUE ) {
             /* compute and append bond info to list */
@@ -782,10 +1297,295 @@ GPU_GLOBAL void k_init_bonds_opt( reax_atom * const my_atoms,
         }
 
         /* get btop_i from thread in last lane */
-        btop_i = btop_i + offset + (flag == TRUE ? 1 : 0);
-        btop_i = cub::ShuffleIndex<WARP_SIZE>( btop_i, warpSize - 1, FULL_WARP_MASK );
+        btop_i += LANE_POPC( wmask );
 
         pj += warpSize;
+    }
+
+    total_bond_order_i = cub::WarpReduce<double>(temp22[warp_id]).Sum(total_bond_order_i);
+    dDeltap_self_i[0] = cub::WarpReduce<double>(temp22[warp_id]).Sum(dDeltap_self_i[0]);
+    dDeltap_self_i[1] = cub::WarpReduce<double>(temp22[warp_id]).Sum(dDeltap_self_i[1]);
+    dDeltap_self_i[2] = cub::WarpReduce<double>(temp22[warp_id]).Sum(dDeltap_self_i[2]);
+
+    if ( lane_id == 0 )
+    {
+        Set_End_Index( i, btop_i, &bond_list );
+
+        num_bonds = btop_i - Start_Index( i, &bond_list );
+
+        /* copy bond info to atom structure
+         * (needed for atom ownership transfer via MPI) */
+        my_atoms[i].num_bonds = num_bonds;
+
+        total_bond_order[i] = total_bond_order_i;
+        rvec_Copy( dDeltap_self[i], dDeltap_self_i );
+
+        /* reallocation check */
+        if ( num_bonds > max_bonds[i] )
+        {
+            *realloc = TRUE;
+        }
+    }
+}
+
+
+/* Set the flag if some native atom has moved more than the given distance
+ * (squared) since the bond candidates were last collected */
+GPU_GLOBAL void k_bond_cand_check( reax_atom const * const my_atoms,
+        rvec const * const xref, int n, real thr2, int * const flag )
+{
+    int i;
+    real dx, dy, dz;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n ) {
+        return;
+    }
+
+    dx = my_atoms[i].x[0] - xref[i][0];
+    dy = my_atoms[i].x[1] - xref[i][1];
+    dz = my_atoms[i].x[2] - xref[i][2];
+
+    if ( dx * dx + dy * dy + dz * dz > thr2 ) {
+        *flag = 1;
+    }
+}
+
+
+/* Remember the positions at which the bond candidates were collected */
+GPU_GLOBAL void k_bond_cand_save( reax_atom const * const my_atoms,
+        rvec * const xref, int n, int const * const flag )
+{
+    int i;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n || *flag == 0 ) {
+        return;
+    }
+
+    xref[i][0] = my_atoms[i].x[0];
+    xref[i][1] = my_atoms[i].x[1];
+    xref[i][2] = my_atoms[i].x[2];
+}
+
+
+/* Collect, for each atom, the far neighbor list positions of all pairs within
+ * the bond cutoff plus the Verlet buffer. Called when the far neighbor list is
+ * rebuilt; between rebuilds only these candidates can become bonds.
+ *
+ * pass = 0: all atoms. pass = 1, 2, 3 (the default path): bonded terms are
+ * computed only around native atoms and reach ghost atoms at most two bonds away, so
+ * only those ghost atoms need bond lists. Pass 1 handles the native atoms and marks
+ * their ghost candidates (hop 1), pass 2 handles the hop 1 ghost atoms and marks their
+ * unmarked ghost candidates (hop 2), pass 3 handles the hop 2 ghost atoms. All other
+ * ghost atoms get no candidates and therefore empty bond lists. */
+GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
+        reax_list far_nbr_list, real cutoff,
+        int * const cand, int * const cand_end, int N, int const * const rebuild,
+        real const * const rmax_tab, real skin, int num_atom_types,
+        int n, int * const hop, int stamp, int pass, int * const cand_j )
+{
+    int i, j, pj, lane_id, itr, start_i, end_i, top, flag;
+    real r_ij;
+    rvec x_i;
+
+    i = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+
+    if ( i >= N || *rebuild == 0 ) {
+        return;
+    }
+
+    lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
+    start_i = Start_Index( i, &far_nbr_list );
+    end_i = End_Index( i, &far_nbr_list );
+    top = start_i;
+
+    if ( pass == 1 ) {
+        if ( i >= n ) {
+            /* ghost atom: no candidates unless pass 2 or 3 picks it up */
+            if ( lane_id == 0 ) {
+                cand_end[i] = start_i;
+            }
+            return;
+        }
+    } else if ( pass > 1 ) {
+        if ( i < n || hop[i] != stamp + pass - 1 ) {
+            return;
+        }
+    }
+    rvec_Copy( x_i, my_atoms[i].x );
+    const int type_i = my_atoms[i].type;
+
+    for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
+        r_ij = cutoff + 1.0;
+        if ( pj < end_i ) {
+            j = far_nbr_list.far_nbr_list.nbr[pj];
+            r_ij = norm3d( my_atoms[j].x[0] - x_i[0], my_atoms[j].x[1] - x_i[1], my_atoms[j].x[2] - x_i[2] );
+        }
+        /* no bond forms beyond the largest bonding distance of the two atom types */
+        flag = (pj < end_i && r_ij <= cutoff
+                && r_ij <= rmax_tab[index_tbp(type_i, my_atoms[j].type, num_atom_types)] + skin) ? 1 : 0;
+        const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag );
+
+        if ( flag ) {
+            cand[top + LANE_POPC( wmask & LANE_LT_MASK( lane_id ) )] = pj;
+            cand_j[top + LANE_POPC( wmask & LANE_LT_MASK( lane_id ) )] = j;
+            /* mark the ghost atoms one bond further out */
+            if ( pass > 0 && pass < 3 && j >= n && (pass == 1 || hop[j] != stamp + 1) ) {
+                hop[j] = stamp + pass;
+            }
+        }
+
+        top += LANE_POPC( wmask );
+        pj += warpSize;
+    }
+
+    if ( lane_id == 0 ) {
+        cand_end[i] = top;
+    }
+}
+
+
+/* Same as k_init_bonds_opt, but scans the bond candidates only, with positions
+ * and types read from the compact atom records and the atom index of each
+ * candidate from cand_j */
+/* step 59: register cap through launch bounds (blocks of at most
+ * GPU_BLOCK_SIZE threads, LB_BONDS_CAND blocks per SM) */
+#ifndef LB_BONDS_CAND
+#define LB_BONDS_CAND (4)
+#endif
+GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_cand_pack( reax_atom * const my_atoms,
+        single_body_parameters const * const sbp, two_body_parameters const * const tbp,
+        real * const total_bond_order, rvec * const dDeltap_self,
+        real cutoff1, real cutoff2, real bo_cut,
+        reax_list far_nbr_list, reax_list bond_list, int n, int N,
+        int num_atom_types, int * const max_bonds, int * const realloc,
+        int const * const cand, int const * const cand_end,
+        vdw_atom const * const pk, int const * const cand_j,
+        real const * const bo_ln )
+{
+    extern __shared__ cub::WarpScan<int>::TempStorage temp21[];
+    cub::WarpReduce<double>::TempStorage *temp22;
+    int i, j, pj, c, warp_id, lane_id, itr;
+    int start_i, end_i, tbp_ij;
+    int type_i, type_j;
+    int btop_i, offset, flag, num_bonds;
+    real cutoff, r_ij;
+    real C12, C34, C56;
+    real BO_s, BO_pi, BO_pi2, BO;
+    real total_bond_order_i;
+    rvec dDeltap_self_i;
+    rvec x_i, dv;
+
+    i = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+
+    if ( i >= N ) {
+        return;
+    }
+
+    warp_id = threadIdx.x / warpSize;
+    lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
+    temp22 = (cub::WarpReduce<double>::TempStorage *) &temp21[warp_id];
+    type_i = pk[i].type;
+    x_i[0] = pk[i].x[0];
+    x_i[1] = pk[i].x[1];
+    x_i[2] = pk[i].x[2];
+    start_i = Start_Index( i, &far_nbr_list );
+    end_i = cand_end[i];
+    btop_i = Start_Index( i, &bond_list );
+    total_bond_order_i = 0.0;
+    rvec_MakeZero( dDeltap_self_i );
+
+    if ( i < n ) {
+        cutoff = cutoff1;
+//        bond_mark[i] = 0;
+    } else {
+        cutoff = cutoff2;
+        /* put ghost atoms to an infinite distance (i.e., 1000) */
+//        bond_mark[i] = 1000;
+    }
+
+    for ( itr = 0, c = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
+        /* candidates hold far neighbor list positions, in far list order */
+        pj = (c < end_i) ? cand[c] : 0;
+        /* distance and displacement from the positions */
+        r_ij = cutoff + 1.0;
+        if ( c < end_i ) {
+            j = cand_j[c];
+            dv[0] = pk[j].x[0] - x_i[0];
+            dv[1] = pk[j].x[1] - x_i[1];
+            dv[2] = pk[j].x[2] - x_i[2];
+            r_ij = norm3d( dv[0], dv[1], dv[2] );
+        }
+        /* uncorrected bond orders */
+        if ( c < end_i && r_ij <= cutoff ) {
+            type_j = pk[j].type;
+            tbp_ij = index_tbp(type_i, type_j, num_atom_types);
+            /* step 53: one logarithm for the three powers of r */
+            const real ln_r = log( r_ij );
+
+            /* uncorrected bond orders */
+            if ( sbp[type_i].r_s > 0.0 && sbp[type_j].r_s > 0.0 ) {
+                C12 = tbp[tbp_ij].p_bo1 * exp( tbp[tbp_ij].p_bo2 * (ln_r - bo_ln[3 * tbp_ij]) );
+                BO_s = (1.0 + bo_cut) * EXP( C12 );
+            } else {
+                C12 = 0.0;
+                BO_s = 0.0;
+            }
+
+            if ( sbp[type_i].r_pi > 0.0 && sbp[type_j].r_pi > 0.0 ) {
+                C34 = tbp[tbp_ij].p_bo3 * exp( tbp[tbp_ij].p_bo4 * (ln_r - bo_ln[3 * tbp_ij + 1]) );
+                BO_pi = EXP( C34 );
+            } else {
+                C34 = 0.0;
+                BO_pi = 0.0;
+            }
+
+            if ( sbp[type_i].r_pi_pi > 0.0 && sbp[type_j].r_pi_pi > 0.0 ) {
+                C56 = tbp[tbp_ij].p_bo5 * exp( tbp[tbp_ij].p_bo6 * (ln_r - bo_ln[3 * tbp_ij + 2]) );
+                BO_pi2 = EXP( C56 );
+            } else {
+                C56 = 0.0;
+                BO_pi2 = 0.0;
+            }
+        } else {
+            BO_s = 0.0;
+            BO_pi = 0.0;
+            BO_pi2 = 0.0;
+        }
+
+        /* initially BO values are the uncorrected ones, page 1 */
+        BO = BO_s + BO_pi + BO_pi2;
+
+        offset = (c < end_i && r_ij <= cutoff && BO >= bo_cut) ? 1 : 0;
+        flag = (offset == 1) ? TRUE : FALSE;
+        const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
+        offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
+
+        if ( flag == TRUE ) {
+            /* compute and append bond info to list */
+            GPU_Compute_BOp( bond_list, bo_cut, i, btop_i + offset,
+                    j,
+                    C12, C34, C56, BO_s, BO_pi, BO_pi2, BO,
+                    &far_nbr_list.far_nbr_list.rel_box[pj],
+                    r_ij,
+                    &dv, far_nbr_list.format,
+                    &tbp[tbp_ij], dDeltap_self_i, &total_bond_order_i );
+
+            /* TODO: future optimization if bond_mark implemented */
+//            if ( bond_mark[j] > bond_mark[i] + 1 ) {
+//                bond_mark[j] = bond_mark[i] + 1;
+//            } else if ( bond_mark[i] > bond_mark[j] + 1 ) {
+//                bond_mark[i] = bond_mark[j] + 1;
+//            }
+        }
+
+        /* get btop_i from thread in last lane */
+        btop_i += LANE_POPC( wmask );
+
+        c += warpSize;
     }
 
     total_bond_order_i = cub::WarpReduce<double>(temp22[warp_id]).Sum(total_bond_order_i);
@@ -924,6 +1724,7 @@ GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
     int ihb, jhb, ihb_top, offset, flag;
     int num_hbonds;
     reax_atom *atom_i;
+    rvec x_i;
 
     /* all threads within a warp are assigned the bonds
      * for a unique atom */
@@ -936,6 +1737,7 @@ GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
     lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
     atom_i = &my_atoms[i];
     type_i = atom_i->type;
+    rvec_Copy( x_i, atom_i->x );
     start_i = Start_Index( i, &far_nbr_list );
     end_i = End_Index( i, &far_nbr_list );
     ihb = sbp[type_i].p_hbond;
@@ -949,16 +1751,18 @@ GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
                 type_j = my_atoms[j].type;
                 jhb = sbp[type_j].p_hbond;
 
-                offset = (pj < end_i && far_nbr_list.far_nbr_list.d[pj] <= cutoff
+                offset = (pj < end_i
                         && ((i >= n && j < n && ihb == H_BONDING_ATOM && jhb == H_ATOM)
                             || (i < n && ihb == H_ATOM && jhb == H_BONDING_ATOM)
-                            || (i < n && ihb == H_BONDING_ATOM && jhb == H_ATOM && j < n))) ? 1 : 0;
+                            || (i < n && ihb == H_BONDING_ATOM && jhb == H_ATOM && j < n))
+                        && norm3d( my_atoms[j].x[0] - x_i[0], my_atoms[j].x[1] - x_i[1], my_atoms[j].x[2] - x_i[2] ) <= cutoff) ? 1 : 0;
             } else {
                 offset = 0;
             }
 
             flag = (offset == 1) ? TRUE : FALSE;
-            cub::WarpScan<int>(temp3[threadIdx.x / warpSize]).ExclusiveSum(offset, offset);
+            const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
+            offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
 
             if ( flag == TRUE ) {
                 /* atom i: H bonding, ghost
@@ -1000,10 +1804,188 @@ GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
             }
 
             /* get ihb_top from thread in last lane */
-            ihb_top = ihb_top + offset + (flag == TRUE ? 1 : 0);
-            ihb_top = cub::ShuffleIndex<WARP_SIZE>( ihb_top, warpSize - 1, FULL_WARP_MASK );
+            ihb_top += LANE_POPC( wmask );
 
             pj += warpSize;
+        }
+    }
+
+    if ( lane_id == 0 ) {
+        Set_End_Index( atom_i->Hindex, ihb_top, &hbond_list );
+
+        num_hbonds = ihb_top - Start_Index( atom_i->Hindex, &hbond_list );
+
+        /* copy hbond info to atom structure
+         * (needed for atom ownership transfer via MPI) */
+        my_atoms[i].num_hbonds = num_hbonds;
+
+        /* reallocation check */
+        if ( num_hbonds > max_hbonds[i] ) {
+            *realloc = TRUE;
+        }
+    }
+}
+
+
+/* Collect, for each atom that can take part in hydrogen bonds, the far neighbor
+ * list positions of the partners of the matching kind within the hydrogen bond
+ * cutoff plus the neighbor list buffer. The candidates stay valid until the
+ * neighbor list is rebuilt. One warp per atom. */
+GPU_GLOBAL void k_build_hbond_cand( reax_atom const * const my_atoms,
+        single_body_parameters const * const sbp, real cutoff,
+        reax_list far_nbr_list, int n, int N, int * const cand, int * const cand_end,
+        int * const cand_j )
+{
+    int i, j, pj, lane_id, base, cnt, keep, start_i, end_i, ihb, jhb;
+    lane_mask_t mask;
+    rvec x_i;
+
+    i = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+
+    if ( i >= N ) {
+        return;
+    }
+
+    lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
+    start_i = Start_Index( i, &far_nbr_list );
+    end_i = End_Index( i, &far_nbr_list );
+    ihb = sbp[my_atoms[i].type].p_hbond;
+    rvec_Copy( x_i, my_atoms[i].x );
+    cnt = 0;
+
+    if ( (i < n && ihb == H_ATOM) || ihb == H_BONDING_ATOM ) {
+        for ( base = start_i; base < end_i; base += warpSize ) {
+            pj = base + lane_id;
+            keep = 0;
+
+            if ( pj < end_i ) {
+                j = far_nbr_list.far_nbr_list.nbr[pj];
+                jhb = sbp[my_atoms[j].type].p_hbond;
+                keep = (((i >= n && j < n && ihb == H_BONDING_ATOM && jhb == H_ATOM)
+                            || (i < n && ihb == H_ATOM && jhb == H_BONDING_ATOM)
+                            || (i < n && ihb == H_BONDING_ATOM && jhb == H_ATOM && j < n))
+                        && norm3d( my_atoms[j].x[0] - x_i[0], my_atoms[j].x[1] - x_i[1], my_atoms[j].x[2] - x_i[2] ) <= cutoff) ? 1 : 0;
+            }
+
+            mask = __ballot_sync( FULL_WARP_MASK, keep );
+            if ( keep ) {
+                cand[start_i + cnt + LANE_POPC( mask & LANE_LT_MASK( lane_id ) )] = pj;
+                cand_j[start_i + cnt + LANE_POPC( mask & LANE_LT_MASK( lane_id ) )] = j;
+            }
+            cnt += LANE_POPC( mask );
+        }
+    }
+
+    if ( lane_id == 0 ) {
+        cand_end[i] = start_i + cnt;
+    }
+}
+
+
+/* Same as k_init_hbonds_opt, but scans the hydrogen bond candidates only, with
+ * positions and types read from the compact atom records and the atom index of
+ * each candidate from cand_j */
+GPU_GLOBAL void k_init_hbonds_cand_pack( reax_atom * const my_atoms,
+        single_body_parameters const * const sbp, real cutoff,
+        reax_list far_nbr_list, reax_list hbond_list,
+        int n, int N, int num_atom_types, int * const max_hbonds, int * const realloc,
+        int const * const cand, int const * const cand_end,
+        vdw_atom const * const pk, int const * const cand_j )
+{
+    extern __shared__ cub::WarpScan<int>::TempStorage temp3[];
+    int i, j, pj, c, lane_id, itr;
+    int start_i, end_i;
+    int type_i, type_j;
+    int ihb, jhb, ihb_top, offset, flag;
+    int num_hbonds;
+    reax_atom *atom_i;
+    rvec x_i;
+
+    /* all threads within a warp are assigned the bonds
+     * for a unique atom */
+    i = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+
+    if ( i >= N ) {
+        return;
+    }
+
+    lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
+    atom_i = &my_atoms[i];
+    type_i = pk[i].type;
+    x_i[0] = pk[i].x[0];
+    x_i[1] = pk[i].x[1];
+    x_i[2] = pk[i].x[2];
+    start_i = Start_Index( i, &far_nbr_list );
+    end_i = cand_end[i];
+    ihb = sbp[type_i].p_hbond;
+
+    ihb_top = Start_Index( atom_i->Hindex, &hbond_list );
+
+    if ( (i < n && ihb == H_ATOM) || ihb == H_BONDING_ATOM ) {
+        for ( itr = 0, c = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
+            /* candidates hold far neighbor list positions, in far list order */
+            pj = (c < end_i) ? cand[c] : 0;
+            if ( c < end_i ) {
+                j = cand_j[c];
+                type_j = pk[j].type;
+                jhb = sbp[type_j].p_hbond;
+
+                offset = (c < end_i
+                        && ((i >= n && j < n && ihb == H_BONDING_ATOM && jhb == H_ATOM)
+                            || (i < n && ihb == H_ATOM && jhb == H_BONDING_ATOM)
+                            || (i < n && ihb == H_BONDING_ATOM && jhb == H_ATOM && j < n))
+                        && norm3d( pk[j].x[0] - x_i[0], pk[j].x[1] - x_i[1], pk[j].x[2] - x_i[2] ) <= cutoff) ? 1 : 0;
+            } else {
+                offset = 0;
+            }
+
+            flag = (offset == 1) ? TRUE : FALSE;
+            const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
+            offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
+
+            if ( flag == TRUE ) {
+                /* atom i: H bonding, ghost
+                 * atom j: H atom, native */
+                if ( i >= n && j < n
+                        && ihb == H_BONDING_ATOM && jhb == H_ATOM ) {
+                    hbond_list.hbond_list.nbr[ihb_top + offset] = j;
+                    hbond_list.hbond_list.scl[ihb_top + offset] = -1;
+                    hbond_list.hbond_list.ptr[ihb_top + offset] = pj;
+#if !defined(GPU_KERNEL_ATOMIC)
+//                    hbond_list.hbond_list.sym_index[ihb_top + offset] = -1;
+//                    rvec_MakeZero( hbond_list.hbond_list.f_hb[ihb_top + offset] );
+#endif
+                }
+                /* atom i: H atom, native
+                 * atom j: H bonding atom */
+                else if ( i < n
+                        && ihb == H_ATOM && jhb == H_BONDING_ATOM ) {
+                    hbond_list.hbond_list.nbr[ihb_top + offset] = j;
+                    hbond_list.hbond_list.scl[ihb_top + offset] = 1;
+                    hbond_list.hbond_list.ptr[ihb_top + offset] = pj;
+#if !defined(GPU_KERNEL_ATOMIC)
+//                    hbond_list.hbond_list.sym_index[ihb_top + offset] = -1;
+//                    rvec_MakeZero( hbond_list.hbond_list.f_hb[ihb_top + offset] );
+#endif
+                }
+                /* atom i: H bonding atom, native
+                 * atom j: H atom, native */
+                else if ( i < n
+                        && ihb == H_BONDING_ATOM && jhb == H_ATOM && j < n ) {
+                    hbond_list.hbond_list.nbr[ihb_top + offset] = j;
+                    hbond_list.hbond_list.scl[ihb_top + offset] = -1;
+                    hbond_list.hbond_list.ptr[ihb_top + offset] = pj;
+#if !defined(GPU_KERNEL_ATOMIC)
+//                    hbond_list.hbond_list.sym_index[ihb_top + offset] = -1;
+//                    rvec_MakeZero( hbond_list.hbond_list.f_hb[ihb_top + offset] );
+#endif
+                }
+            }
+
+            /* get ihb_top from thread in last lane */
+            ihb_top += LANE_POPC( wmask );
+
+            c += warpSize;
         }
     }
 
@@ -1526,6 +2508,10 @@ GPU_GLOBAL void k_update_sym_dbond_indices_opt( reax_list bond_list, int N )
         if ( flag == TRUE ) {
             BL.sym_index[pj] = pk;
             BL.sym_index[pk] = pj;
+        } else if ( Start_Index(nbr_ij, &bond_list) == End_Index(nbr_ij, &bond_list) ) {
+            /* the neighbor has no bond list (ghost atom beyond the bonded range):
+             * point the bond at itself so that the index is always valid */
+            BL.sym_index[pj] = pj;
         }
     }
 
@@ -1908,6 +2894,65 @@ void GPU_Estimate_Storages( reax_system * const system, control_params const * c
  * the initialization kernels be atomic transactions. Locks are used
  * to mark if the transaction succeeds (and thus should not be repeated).
  */
+static int *d_bond_cand = NULL, *d_bond_cand_end = NULL;
+/* atom index of each bond / hydrogen bond candidate (step 50) */
+static int *d_bond_cand_j = NULL, *d_hbond_cand_j = NULL;
+static size_t bond_cand_j_size = 0, hbond_cand_j_size = 0;
+/* compact atom records of this step are packed (step 50) */
+cudaEvent_t pack_ev;
+static int pack_ev_ok = FALSE;
+/* step 53: log of the three bond radii per pair of atom types */
+static real *d_bond_ln = NULL;
+static size_t bond_cand_size = 0, bond_cand_end_size = 0;
+/* hop marks of the ghost atoms for k_build_bond_cand */
+static int *d_bond_hop = NULL;
+static size_t bond_hop_size = 0;
+static int bond_hop_stamp = 0;
+rvec *d_bond_xref = NULL;
+/* step 47: squared half skin of the bond candidates and the result of the host side
+ * displacement check of this step (-1: not checked) */
+real gpu_bond_cand_thr2 = -1.0;
+int gpu_bond_cand_host_flag = -1;
+/* step 51: counts the bond candidate rebuilds; skin of the bond candidates when the
+ * host decides the rebuilds (else negative). Read by the nonbonded pair list. */
+int gpu_bond_cand_gen = 0;
+real gpu_bond_cand_tight_skin = -1.0;
+/* step 52: far neighbors within the cutoff plus the bond candidate skin, as atom
+ * indices in far neighbor list order, for the charge matrix build */
+static int *d_cm_tight = NULL, *d_cm_tight_end = NULL;
+static size_t cm_tight_size = 0, cm_tight_end_size = 0;
+static int cm_tight_gen_seen = -1;
+static size_t bond_xref_size = 0;
+static int *d_bond_cand_flag = NULL;
+static real bond_cand_skin = -1.0;
+/* largest bonding distance for each pair of atom types */
+static real *d_bond_rmax = NULL;
+/* hydrogen bond candidates (see k_build_hbond_cand), control keyword hbond_cand */
+static int *d_hbond_cand = NULL, *d_hbond_cand_end = NULL;
+static size_t hbond_cand_size = 0, hbond_cand_end_size = 0;
+
+
+/* control keyword dist_otf: the kernels compute pair distances from the positions,
+ * so the pass that refreshes the distances stored in the far neighbor list
+ * is skipped; needs the bond candidates and the nonbonded half list */
+static int Dist_On_The_Fly( control_params const * const control )
+{
+    return (control->bond_cand > 0 && control->vdw_cand > 0 && control->dist_otf > 0)
+        ? TRUE : FALSE;
+}
+
+
+/* step 67: lets the far neighbor list build skip the dvec writes */
+extern "C" int GPU_Dist_OTF_Active( control_params const * const control )
+{
+    return Dist_On_The_Fly( control );
+}
+
+
+/* pinned host copies of the reallocation flags of GPU_Init_Forces
+ * (charge matrix, bonds, hydrogen bonds) */
+static int *realloc_flags_pinned = NULL;
+
 int GPU_Init_Forces( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace,
         reax_list ** const lists, output_controls * const out_control ) 
@@ -1918,7 +2963,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
     float time_elapsed;
 #endif
 
-    renbr = (data->step - data->prev_steps) % control->reneighbor == 0 ? TRUE : FALSE;
+    renbr = IS_RENBR_STEP( control, data );
 
     /* reset reallocation flags on device */
     if ( cm_done == FALSE ) {
@@ -1934,6 +2979,23 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 control->gpu_streams[2], __FILE__, __LINE__ );
     }
 
+    /* step 50: position, type and id of all atoms in compact records, packed once
+     * per call; the bond, hydrogen bond and charge matrix streams wait for it */
+    if ( pack_ev_ok == FALSE ) {
+        cudaEventCreateWithFlags( &pack_ev, cudaEventDisableTiming );
+        pack_ev_ok = TRUE;
+    }
+
+    sCudaCheckMalloc( (void **) &d_vdw_pack, &vdw_pack_size,
+            sizeof(vdw_atom) * system->total_cap, __FILE__, __LINE__ );
+
+    k_cm_pack_atoms <<< (system->N + control->gpu_block_size - 1) / control->gpu_block_size,
+                    control->gpu_block_size, 0, control->gpu_streams[0] >>>
+        ( system->d_my_atoms, d_vdw_pack, system->N );
+    cudaCheckError( );
+    cudaEventRecord( pack_ev, control->gpu_streams[0] );
+    ++gpu_vdw_pack_gen;
+
     if ( renbr == FALSE && dist_done == FALSE ) {
 #if defined(LOG_PERFORMANCE)
         cudaEventRecord( control->gpu_time_events[TE_INIT_DIST_START], control->gpu_streams[0] );
@@ -1943,10 +3005,13 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
 //                    0, control->gpu_streams[0] >>>
 //            ( system->d_my_atoms, *(lists[FAR_NBRS]), system->N );
 
-        k_init_dist_opt <<< control->blocks_warp_N, control->gpu_block_size,
-                        0, control->gpu_streams[0] >>>
-            ( system->d_my_atoms, *(lists[FAR_NBRS]), system->N );
-        cudaCheckError( );
+        /* the timing and stream events are still recorded when the pass is skipped */
+        if ( Dist_On_The_Fly( control ) == FALSE ) {
+            k_init_dist_opt <<< control->blocks_warp_N, control->gpu_block_size,
+                            0, control->gpu_streams[0] >>>
+                ( system->d_my_atoms, *(lists[FAR_NBRS]), system->N );
+            cudaCheckError( );
+        }
 
         cudaEventRecord( control->gpu_stream_events[SE_INIT_DIST_DONE], control->gpu_streams[0] );
 
@@ -1957,6 +3022,278 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
         dist_done = TRUE;
     }
 
+    if ( bonds_done == FALSE ) {
+#if defined(LOG_PERFORMANCE)
+        cudaEventRecord( control->gpu_time_events[TE_INIT_BOND_START], control->gpu_streams[1] );
+#endif
+
+        blocks = system->total_cap / control->gpu_block_size
+            + ((system->total_cap % control->gpu_block_size == 0 ) ? 0 : 1);
+
+        GPU_Init_Bond_Indices( system, lists[BONDS], control->gpu_block_size,
+                control->gpu_streams[1] );
+
+        GPU_Reset_Workspace( system, control, workspace, control->gpu_streams[1] );
+
+        if ( renbr == FALSE ) {
+            cudaStreamWaitEvent( control->gpu_streams[1], control->gpu_stream_events[SE_INIT_DIST_DONE], 0 );
+        }
+
+//        k_init_bonds <<< control->blocks_N, control->gpu_block_size, 0, control->gpu_streams[1] >>>
+//            ( system->d_my_atoms, system->reax_param.d_sbp,
+//              system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
+//              workspace->d_workspace->dDeltap_self, MIN( control->nonb_cut, control->bond_cut ),
+//              control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
+//              system->n, system->N, system->reax_param.num_atom_types,
+//              system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS] );
+//        cudaCheckError( );
+
+        if ( control->bond_cand > 0 ) {
+            if ( bond_cand_skin < 0.0 ) {
+                /* skin of the bond candidates: the Verlet buffer, or a smaller
+                 * value in Angstroms (control keyword bond_cand_skin) */
+                const real skin_in = control->bond_cand_skin;
+                bond_cand_skin = control->vlist_cut - control->nonb_cut;
+                if ( skin_in > 0.0 && skin_in < bond_cand_skin ) {
+                    bond_cand_skin = skin_in;
+                }
+                sCudaMalloc( (void **) &d_bond_cand_flag, sizeof(int), __FILE__, __LINE__ );
+
+                if ( d_bond_rmax == NULL ) {
+                    /* largest distance at which the uncorrected bond order of a pair
+                     * of atom types reaches bo_cut: no bond forms beyond it, so such
+                     * pairs need not be bond candidates */
+                    const int nt = system->reax_param.num_atom_types;
+                    real * const h_rmax = (real *) malloc( sizeof(real) * nt * nt );
+
+                    for ( int ti = 0; ti < nt; ++ti ) {
+                        for ( int tj = 0; tj < nt; ++tj ) {
+                            const int ix = index_tbp( ti, tj, nt );
+                            single_body_parameters const * const si = &system->reax_param.sbp[ti];
+                            single_body_parameters const * const sj = &system->reax_param.sbp[tj];
+                            two_body_parameters const * const tw = &system->reax_param.tbp[ix];
+                            real rm = 0.0;
+
+                            for ( real r = control->bond_cut + 0.01; r > 0.0; r -= 0.001 ) {
+                                real bo = 0.0;
+                                if ( si->r_s > 0.0 && sj->r_s > 0.0 ) {
+                                    bo += (1.0 + control->bo_cut) * exp( tw->p_bo1 * pow( r / tw->r_s, tw->p_bo2 ) );
+                                }
+                                if ( si->r_pi > 0.0 && sj->r_pi > 0.0 ) {
+                                    bo += exp( tw->p_bo3 * pow( r / tw->r_p, tw->p_bo4 ) );
+                                }
+                                if ( si->r_pi_pi > 0.0 && sj->r_pi_pi > 0.0 ) {
+                                    bo += exp( tw->p_bo5 * pow( r / tw->r_pp, tw->p_bo6 ) );
+                                }
+                                if ( bo >= control->bo_cut ) {
+                                    rm = r + 0.01;
+                                    break;
+                                }
+                            }
+
+                            h_rmax[ix] = rm;
+                        }
+                    }
+
+                    sCudaMalloc( (void **) &d_bond_rmax, sizeof(real) * nt * nt, __FILE__, __LINE__ );
+                    cudaMemcpy( d_bond_rmax, h_rmax, sizeof(real) * nt * nt, cudaMemcpyHostToDevice );
+                    cudaCheckError( );
+                    free( h_rmax );
+                }
+                if ( d_bond_ln == NULL ) {
+                    const int nt = system->reax_param.num_atom_types;
+                    real * const h_ln = (real *) malloc( sizeof(real) * 3 * nt * nt );
+
+                    for ( int ti = 0; ti < nt; ++ti ) {
+                        for ( int tj = 0; tj < nt; ++tj ) {
+                            const int ix = index_tbp( ti, tj, nt );
+                            two_body_parameters const * const tw = &system->reax_param.tbp[ix];
+
+                            h_ln[3 * ix] = (tw->r_s > 0.0) ? log( tw->r_s ) : 0.0;
+                            h_ln[3 * ix + 1] = (tw->r_p > 0.0) ? log( tw->r_p ) : 0.0;
+                            h_ln[3 * ix + 2] = (tw->r_pp > 0.0) ? log( tw->r_pp ) : 0.0;
+                        }
+                    }
+
+                    sCudaMalloc( (void **) &d_bond_ln, sizeof(real) * 3 * nt * nt, __FILE__, __LINE__ );
+                    cudaMemcpy( d_bond_ln, h_ln, sizeof(real) * 3 * nt * nt, cudaMemcpyHostToDevice );
+                    cudaCheckError( );
+                    free( h_ln );
+                }
+                if ( bond_cand_skin < control->vlist_cut - control->nonb_cut ) {
+                    gpu_bond_cand_thr2 = 0.25 * bond_cand_skin * bond_cand_skin;
+                }
+            }
+
+            int bond_build = TRUE;
+
+            if ( renbr == TRUE ) {
+                sCudaCheckMalloc( (void **) &d_bond_cand, &bond_cand_size,
+                        sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                sCudaCheckMalloc( (void **) &d_bond_cand_j, &bond_cand_j_size,
+                        sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                sCudaCheckMalloc( (void **) &d_bond_cand_end, &bond_cand_end_size,
+                        sizeof(int) * system->total_cap, __FILE__, __LINE__ );
+                sCudaCheckMalloc( (void **) &d_bond_xref, &bond_xref_size,
+                        sizeof(rvec) * system->total_cap, __FILE__, __LINE__ );
+                sCudaCheckMalloc( (void **) &d_bond_hop, &bond_hop_size,
+                        sizeof(int) * system->total_cap, __FILE__, __LINE__ );
+                sCudaMemsetAsync( d_bond_hop, 0, sizeof(int) * system->total_cap,
+                        control->gpu_streams[1], __FILE__, __LINE__ );
+
+                /* new neighbor list: always collect the candidates again */
+                sCudaMemsetAsync( d_bond_cand_flag, 1, sizeof(int),
+                        control->gpu_streams[1], __FILE__, __LINE__ );
+            } else if ( gpu_bond_cand_host_flag >= 0
+                        || !(bond_cand_skin < control->vlist_cut - control->nonb_cut) ) {
+                /* step 47: the host already knows whether an atom has moved half the
+                 * bond skin (GPU_Displacement_Exceeded); without a rebuild none of
+                 * the candidate kernels is launched */
+                bond_build = (gpu_bond_cand_host_flag == 1) ? TRUE : FALSE;
+                gpu_bond_cand_host_flag = -1;
+                sCudaMemsetAsync( d_bond_cand_flag, (bond_build == TRUE) ? 1 : 0, sizeof(int),
+                        control->gpu_streams[1], __FILE__, __LINE__ );
+            } else {
+                sCudaMemsetAsync( d_bond_cand_flag, 0, sizeof(int),
+                        control->gpu_streams[1], __FILE__, __LINE__ );
+
+                if ( bond_cand_skin < control->vlist_cut - control->nonb_cut ) {
+                    /* collect again once an atom has moved half the bond skin */
+                    k_bond_cand_check <<< control->blocks_n, control->gpu_block_size,
+                                      0, control->gpu_streams[1] >>>
+                        ( system->d_my_atoms, d_bond_xref, system->n,
+                          0.25 * bond_cand_skin * bond_cand_skin, d_bond_cand_flag );
+                    cudaCheckError( );
+                }
+            }
+
+            /* a new stamp per call, so that old hop marks never match */
+            bond_hop_stamp = (bond_hop_stamp > 2000000000) ? 4 : bond_hop_stamp + 4;
+
+            gpu_bond_cand_tight_skin = (bond_cand_skin < control->vlist_cut - control->nonb_cut)
+                ? bond_cand_skin : -1.0;
+
+            if ( bond_build == TRUE ) {
+            ++gpu_bond_cand_gen;
+            /* native atoms, then the ghost atoms one and two bonds away */
+            for ( int pass = 1; pass < 4; ++pass ) {
+                k_build_bond_cand <<< control->blocks_warp_N, control->gpu_block_size,
+                                  0, control->gpu_streams[1] >>>
+                    ( system->d_my_atoms, *(lists[FAR_NBRS]), MIN( control->nonb_cut, control->bond_cut ) + bond_cand_skin,
+                      d_bond_cand, d_bond_cand_end, system->N, d_bond_cand_flag,
+                      d_bond_rmax, bond_cand_skin, system->reax_param.num_atom_types,
+                      system->n, d_bond_hop, bond_hop_stamp, pass, d_bond_cand_j );
+                cudaCheckError( );
+            }
+
+            k_bond_cand_save <<< control->blocks_n, control->gpu_block_size,
+                             0, control->gpu_streams[1] >>>
+                ( system->d_my_atoms, d_bond_xref, system->n, d_bond_cand_flag );
+            cudaCheckError( );
+            }
+
+            cudaStreamWaitEvent( control->gpu_streams[1], pack_ev, 0 );
+
+            k_init_bonds_cand_pack <<< control->blocks_warp_N, control->gpu_block_size,
+                         (sizeof(cub::WarpScan<int>::TempStorage)
+                          + sizeof(cub::WarpReduce<double>::TempStorage)) * (control->gpu_block_size / WARP_SIZE),
+                         control->gpu_streams[1] >>>
+                ( system->d_my_atoms, system->reax_param.d_sbp,
+                  system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
+                  workspace->d_workspace->dDeltap_self, MIN( control->nonb_cut, control->bond_cut ),
+                  control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
+                  system->n, system->N, system->reax_param.num_atom_types,
+                  system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS],
+                  d_bond_cand, d_bond_cand_end, d_vdw_pack, d_bond_cand_j,
+                  d_bond_ln );
+            cudaCheckError( );
+        } else {
+            k_init_bonds_opt <<< control->blocks_warp_N, control->gpu_block_size,
+                         (sizeof(cub::WarpScan<int>::TempStorage)
+                          + sizeof(cub::WarpReduce<double>::TempStorage)) * (control->gpu_block_size / WARP_SIZE),
+                         control->gpu_streams[1] >>>
+                ( system->d_my_atoms, system->reax_param.d_sbp,
+                  system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
+                  workspace->d_workspace->dDeltap_self, MIN( control->nonb_cut, control->bond_cut ),
+                  control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
+                  system->n, system->N, system->reax_param.num_atom_types,
+                  system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS] );
+            cudaCheckError( );
+        }
+
+#if defined(LOG_PERFORMANCE)
+        cudaEventRecord( control->gpu_time_events[TE_INIT_BOND_STOP], control->gpu_streams[1] );
+#endif
+    }
+
+    if ( system->total_H_atoms > 0 && control->hbond_cut > 0.0 && hbonds_done == FALSE ) {
+#if defined(LOG_PERFORMANCE)
+        cudaEventRecord( control->gpu_time_events[TE_INIT_HBOND_START], control->gpu_streams[2] );
+#endif
+
+        GPU_Init_HBond_Indices( system, workspace, lists[HBONDS],
+                control->gpu_block_size, control->gpu_streams[2] );
+
+        if ( renbr == FALSE ) {
+            cudaStreamWaitEvent( control->gpu_streams[2], control->gpu_stream_events[SE_INIT_DIST_DONE], 0 );
+        }
+
+//        k_init_hbonds <<< control->blocks_N, control->gpu_block_size, 0, control->gpu_streams[2] >>>
+//            ( system->d_my_atoms, system->reax_param.d_sbp,
+//              MIN( control->nonb_cut, control->hbond_cut ), *(lists[FAR_NBRS]), *(lists[HBONDS]),
+//              system->n, system->N, system->reax_param.num_atom_types,
+//              system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS] );
+//        cudaCheckError( );
+
+        if ( control->hbond_cand > 0 ) {
+            if ( renbr == TRUE || d_hbond_cand == NULL ) {
+                /* new neighbor list: collect the hydrogen bond candidates again */
+                sCudaCheckMalloc( (void **) &d_hbond_cand, &hbond_cand_size,
+                        sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                sCudaCheckMalloc( (void **) &d_hbond_cand_j, &hbond_cand_j_size,
+                        sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                sCudaCheckMalloc( (void **) &d_hbond_cand_end, &hbond_cand_end_size,
+                        sizeof(int) * system->total_cap, __FILE__, __LINE__ );
+
+                k_build_hbond_cand <<< control->blocks_warp_N, control->gpu_block_size,
+                                   0, control->gpu_streams[2] >>>
+                    ( system->d_my_atoms, system->reax_param.d_sbp,
+                      MIN( control->nonb_cut, control->hbond_cut ) + (control->vlist_cut - control->nonb_cut),
+                      *(lists[FAR_NBRS]), system->n, system->N, d_hbond_cand, d_hbond_cand_end,
+                      d_hbond_cand_j );
+                cudaCheckError( );
+            }
+
+            cudaStreamWaitEvent( control->gpu_streams[2], pack_ev, 0 );
+
+            k_init_hbonds_cand_pack <<< control->blocks_warp_N, control->gpu_block_size,
+                              sizeof(cub::WarpScan<int>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                              control->gpu_streams[2] >>>
+                ( system->d_my_atoms, system->reax_param.d_sbp,
+                  MIN( control->nonb_cut, control->hbond_cut ), *(lists[FAR_NBRS]), *(lists[HBONDS]),
+                  system->n, system->N, system->reax_param.num_atom_types,
+                  system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS],
+                  d_hbond_cand, d_hbond_cand_end, d_vdw_pack, d_hbond_cand_j );
+            cudaCheckError( );
+        } else {
+            k_init_hbonds_opt <<< control->blocks_warp_N, control->gpu_block_size,
+                              sizeof(cub::WarpScan<int>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                              control->gpu_streams[2] >>>
+                ( system->d_my_atoms, system->reax_param.d_sbp,
+                  MIN( control->nonb_cut, control->hbond_cut ), *(lists[FAR_NBRS]), *(lists[HBONDS]),
+                  system->n, system->N, system->reax_param.num_atom_types,
+                  system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS] );
+            cudaCheckError( );
+        }
+
+#if defined(LOG_PERFORMANCE)
+        cudaEventRecord( control->gpu_time_events[TE_INIT_HBOND_STOP], control->gpu_streams[2] );
+#endif
+    }
+
+    /* The charge matrix kernel is launched after the bond and hydrogen bond list kernels:
+     * the kernels fill the GPU and run in launch order, and the bonded chain that follows
+     * the bond list is the longest of the step. */
     if ( cm_done == FALSE ) {
 #if defined(LOG_PERFORMANCE)
         cudaEventRecord( control->gpu_time_events[TE_INIT_CM_START], control->gpu_streams[5] );
@@ -1968,6 +3305,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
         /* update num. rows in matrix for this GPU */
         workspace->d_workspace->H.n = system->n;
 
+        ++gpu_cm_vals_gen;
         GPU_Init_Sparse_Matrix_Indices( system, &workspace->d_workspace->H,
                 control->gpu_block_size, control->gpu_streams[5] );
 
@@ -2002,14 +3340,49 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
             blocks = workspace->d_workspace->H.n_max * WARP_SIZE / control->gpu_block_size
                 + (workspace->d_workspace->H.n_max * WARP_SIZE % control->gpu_block_size == 0 ? 0 : 1);
 
-            k_init_cm_qeq_full_fs_opt <<< blocks, control->gpu_block_size,
-                                      sizeof(cub::WarpScan<int>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                      control->gpu_streams[5] >>>
-                ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_tbp,
-                  workspace->d_workspace->H, workspace->d_workspace->tap_coef, control->nonb_cut,
-                  *(lists[FAR_NBRS]), system->reax_param.num_atom_types,
-                  system->d_max_cm_entries, &workspace->d_workspace->realloc[RE_CM],
-                  workspace->d_workspace->H.n_max );
+            /* charge matrix from the compact atom records (step 49); pairs within the
+             * cutoff plus the bond candidate skin when that is smaller than the
+             * Verlet buffer (step 52) */
+            cudaStreamWaitEvent( control->gpu_streams[5], pack_ev, 0 );
+
+            if ( gpu_bond_cand_tight_skin > 0.0 ) {
+                if ( renbr == TRUE || d_cm_tight == NULL
+                        || cm_tight_gen_seen != gpu_bond_cand_gen ) {
+                    sCudaCheckMalloc( (void **) &d_cm_tight, &cm_tight_size,
+                            sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                    sCudaCheckMalloc( (void **) &d_cm_tight_end, &cm_tight_end_size,
+                            sizeof(int) * system->total_cap, __FILE__, __LINE__ );
+
+                    k_build_cm_tight <<< blocks, control->gpu_block_size,
+                                     0, control->gpu_streams[5] >>>
+                        ( d_vdw_pack, *(lists[FAR_NBRS]), system->n,
+                          d_cm_tight, d_cm_tight_end,
+                          SQR( control->nonb_cut + gpu_bond_cand_tight_skin ) );
+                    cudaCheckError( );
+                    cm_tight_gen_seen = gpu_bond_cand_gen;
+                }
+
+                k_init_cm_qeq_full_fs_tight <<< blocks, control->gpu_block_size,
+                                          sizeof(cub::WarpScan<int>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                                          control->gpu_streams[5] >>>
+                    ( d_vdw_pack, system->reax_param.d_sbp, system->reax_param.d_tbp,
+                      workspace->d_workspace->H, workspace->d_workspace->tap_coef, control->nonb_cut,
+                      *(lists[FAR_NBRS]), system->reax_param.num_atom_types,
+                      system->d_max_cm_entries, &workspace->d_workspace->realloc[RE_CM],
+                      workspace->d_workspace->H.n_max,
+                      (gpu_ghost_src_ok == TRUE) ? gpu_ghost_src : NULL,
+                      d_cm_tight, d_cm_tight_end );
+            } else {
+                k_init_cm_qeq_full_fs_pack <<< blocks, control->gpu_block_size,
+                                          sizeof(cub::WarpScan<int>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                                          control->gpu_streams[5] >>>
+                    ( d_vdw_pack, system->reax_param.d_sbp, system->reax_param.d_tbp,
+                      workspace->d_workspace->H, workspace->d_workspace->tap_coef, control->nonb_cut,
+                      *(lists[FAR_NBRS]), system->reax_param.num_atom_types,
+                      system->d_max_cm_entries, &workspace->d_workspace->realloc[RE_CM],
+                      workspace->d_workspace->H.n_max,
+                      (gpu_ghost_src_ok == TRUE) ? gpu_ghost_src : NULL );
+            }
         } else if ( workspace->d_workspace->H.format == SYM_FULL_MATRIX && control->tabulate > 0 ) {
             k_init_cm_qeq_full_fs_tab <<< blocks, control->gpu_block_size, 0,
                                       control->gpu_streams[5] >>>
@@ -2020,114 +3393,78 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
         }
         cudaCheckError( );
 
+        /* step 46: (re)build the FSAI preconditioner of the QEq solver after each
+         * neighbor rebuild (the atoms are reordered there), and every fsai_every
+         * steps if that is positive (control keywords qeq_fsai, fsai_rcut, fsai_k,
+         * fsai_every) */
+        gpu_fsai_on = (control->qeq_fsai > 0) ? 1 : 0;
+        gpu_fsai_K = (control->fsai_k < 2) ? 2
+            : ((control->fsai_k > FSAI_KMAX) ? FSAI_KMAX : control->fsai_k);
+        if ( gpu_fsai_on == 1 && workspace->d_workspace->H.format == SYM_FULL_MATRIX
+                && control->tabulate <= 0 ) {
+            ++fsai_age;
+            if ( renbr == TRUE || gpu_fsai_n != system->n
+                    || (control->fsai_every > 0 && fsai_age >= control->fsai_every) ) {
+                sCudaCheckMalloc( (void **) &gpu_fsai_col, &fsai_col_size,
+                        sizeof(int) * (size_t) FSAI_KMAX * system->n, __FILE__, __LINE__ );
+                sCudaCheckMalloc( (void **) &gpu_fsai_val, &fsai_val_size,
+                        sizeof(real) * (size_t) FSAI_KMAX * system->n, __FILE__, __LINE__ );
+
+                k_fsai_build_warp <<< (system->n + FSAI_WPB - 1) / FSAI_WPB,
+                                  WARP_SIZE * FSAI_WPB, 0, control->gpu_streams[5] >>>
+                    ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_tbp,
+                      workspace->d_workspace->tap_coef, *(lists[FAR_NBRS]),
+                      system->reax_param.num_atom_types,
+                      (gpu_ghost_src_ok == TRUE) ? gpu_ghost_src : NULL,
+                      control->fsai_rcut, control->nonb_cut, gpu_fsai_K, gpu_fsai_col, gpu_fsai_val,
+                      system->n );
+
+                gpu_fsai_n = system->n;
+                fsai_age = 0;
+            }
+        }
+
 #if defined(LOG_PERFORMANCE)
         cudaEventRecord( control->gpu_time_events[TE_INIT_CM_STOP], control->gpu_streams[5] );
 #endif
     }
 
-    if ( bonds_done == FALSE ) {
-#if defined(LOG_PERFORMANCE)
-        cudaEventRecord( control->gpu_time_events[TE_INIT_BOND_START], control->gpu_streams[1] );
-#endif
-
-        blocks = system->total_cap / control->gpu_block_size
-            + ((system->total_cap % control->gpu_block_size == 0 ) ? 0 : 1);
-
-        GPU_Init_Bond_Indices( system, lists[BONDS], control->gpu_block_size,
-                control->gpu_streams[1] );
-
-        GPU_Reset_Workspace( system, control, workspace, control->gpu_streams[1] );
-
-        if ( renbr == FALSE ) {
-            cudaStreamWaitEvent( control->gpu_streams[1], control->gpu_stream_events[SE_INIT_DIST_DONE], 0 );
-        }
-
-//        k_init_bonds <<< control->blocks_N, control->gpu_block_size, 0, control->gpu_streams[1] >>>
-//            ( system->d_my_atoms, system->reax_param.d_sbp,
-//              system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
-//              workspace->d_workspace->dDeltap_self, MIN( control->nonb_cut, control->bond_cut ),
-//              control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
-//              system->n, system->N, system->reax_param.num_atom_types,
-//              system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS] );
-//        cudaCheckError( );
-
-        k_init_bonds_opt <<< control->blocks_warp_N, control->gpu_block_size,
-                     (sizeof(cub::WarpScan<int>::TempStorage)
-                      + sizeof(cub::WarpReduce<double>::TempStorage)) * (control->gpu_block_size / WARP_SIZE),
-                     control->gpu_streams[1] >>>
-            ( system->d_my_atoms, system->reax_param.d_sbp,
-              system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
-              workspace->d_workspace->dDeltap_self, MIN( control->nonb_cut, control->bond_cut ),
-              control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
-              system->n, system->N, system->reax_param.num_atom_types,
-              system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS] );
+    /* check reallocation flags on device: the flags are copied to pinned host
+     * memory, so that the copies do not block, and only their streams are waited for */
+    if ( realloc_flags_pinned == NULL ) {
+        cudaHostAlloc( (void **) &realloc_flags_pinned, sizeof(int) * 3, cudaHostAllocPortable );
         cudaCheckError( );
-
-#if defined(LOG_PERFORMANCE)
-        cudaEventRecord( control->gpu_time_events[TE_INIT_BOND_STOP], control->gpu_streams[1] );
-#endif
     }
 
-    if ( system->total_H_atoms > 0 && control->hbond_cut > 0.0 && hbonds_done == FALSE ) {
-#if defined(LOG_PERFORMANCE)
-        cudaEventRecord( control->gpu_time_events[TE_INIT_HBOND_START], control->gpu_streams[2] );
-#endif
-
-        GPU_Init_HBond_Indices( system, workspace, lists[HBONDS],
-                control->gpu_block_size, control->gpu_streams[2] );
-
-        if ( renbr == FALSE ) {
-            cudaStreamWaitEvent( control->gpu_streams[2], control->gpu_stream_events[SE_INIT_DIST_DONE], 0 );
-        }
-
-//        k_init_hbonds <<< control->blocks_N, control->gpu_block_size, 0, control->gpu_streams[2] >>>
-//            ( system->d_my_atoms, system->reax_param.d_sbp,
-//              MIN( control->nonb_cut, control->hbond_cut ), *(lists[FAR_NBRS]), *(lists[HBONDS]),
-//              system->n, system->N, system->reax_param.num_atom_types,
-//              system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS] );
-//        cudaCheckError( );
-
-        k_init_hbonds_opt <<< control->blocks_warp_N, control->gpu_block_size,
-                          sizeof(cub::WarpScan<int>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                          control->gpu_streams[2] >>>
-            ( system->d_my_atoms, system->reax_param.d_sbp,
-              MIN( control->nonb_cut, control->hbond_cut ), *(lists[FAR_NBRS]), *(lists[HBONDS]),
-              system->n, system->N, system->reax_param.num_atom_types,
-              system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS] );
-        cudaCheckError( );
-
-#if defined(LOG_PERFORMANCE)
-        cudaEventRecord( control->gpu_time_events[TE_INIT_HBOND_STOP], control->gpu_streams[2] );
-#endif
-    }
-
-    /* check reallocation flags on device */
     if ( cm_done == FALSE ) {
-        sCudaMemcpyAsync( &workspace->realloc[RE_CM],
-                &workspace->d_workspace->realloc[RE_CM], sizeof(int), 
+        sCudaMemcpyAsync( &realloc_flags_pinned[0],
+                &workspace->d_workspace->realloc[RE_CM], sizeof(int),
                 cudaMemcpyDeviceToHost, control->gpu_streams[5], __FILE__, __LINE__ );
     } else {
-        workspace->realloc[RE_CM] = FALSE;
+        realloc_flags_pinned[0] = FALSE;
     }
     if ( bonds_done == FALSE ) {
-        sCudaMemcpyAsync( &workspace->realloc[RE_BONDS],
-                &workspace->d_workspace->realloc[RE_BONDS], sizeof(int), 
+        sCudaMemcpyAsync( &realloc_flags_pinned[1],
+                &workspace->d_workspace->realloc[RE_BONDS], sizeof(int),
                 cudaMemcpyDeviceToHost, control->gpu_streams[1], __FILE__, __LINE__ );
     } else {
-        workspace->realloc[RE_BONDS] = FALSE;
+        realloc_flags_pinned[1] = FALSE;
     }
     if ( system->total_H_atoms > 0 && control->hbond_cut > 0.0 && hbonds_done == FALSE ) {
-        sCudaMemcpyAsync( &workspace->realloc[RE_HBONDS],
-                &workspace->d_workspace->realloc[RE_HBONDS], sizeof(int), 
+        sCudaMemcpyAsync( &realloc_flags_pinned[2],
+                &workspace->d_workspace->realloc[RE_HBONDS], sizeof(int),
                 cudaMemcpyDeviceToHost, control->gpu_streams[2], __FILE__, __LINE__ );
     } else {
-        workspace->realloc[RE_HBONDS] = FALSE;
+        realloc_flags_pinned[2] = FALSE;
     }
 
-    cudaStreamSynchronize( control->gpu_streams[0] );
     cudaStreamSynchronize( control->gpu_streams[5] );
     cudaStreamSynchronize( control->gpu_streams[1] );
     cudaStreamSynchronize( control->gpu_streams[2] );
+
+    workspace->realloc[RE_CM] = realloc_flags_pinned[0];
+    workspace->realloc[RE_BONDS] = realloc_flags_pinned[1];
+    workspace->realloc[RE_HBONDS] = realloc_flags_pinned[2];
 
     ret = (workspace->realloc[RE_CM] == FALSE
             && workspace->realloc[RE_BONDS] == FALSE
@@ -2214,6 +3551,15 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
         bonds_done = FALSE;
         hbonds_done = FALSE;
     } else {
+        if ( renbr == FALSE && Dist_On_The_Fly( control ) == TRUE ) {
+            /* the storage estimates read the distances stored in the far neighbor list */
+            k_init_dist_opt <<< control->blocks_warp_N, control->gpu_block_size,
+                            0, control->gpu_streams[0] >>>
+                ( system->d_my_atoms, *(lists[FAR_NBRS]), system->N );
+            cudaCheckError( );
+            cudaStreamSynchronize( control->gpu_streams[0] );
+        }
+
         GPU_Estimate_Storages( system, control, data, workspace, lists,
                workspace->realloc[RE_CM], workspace->realloc[RE_BONDS],
                workspace->realloc[RE_HBONDS], data->step - data->prev_steps );
@@ -2233,7 +3579,7 @@ int GPU_Init_Forces_No_Charges( reax_system * const system, control_params * con
     float time_elapsed;
 #endif
 
-    renbr = (data->step - data->prev_steps) % control->reneighbor == 0 ? TRUE : FALSE;
+    renbr = IS_RENBR_STEP( control, data );
 
     /* reset reallocation flags on device */
     if ( bonds_done == FALSE ) {
@@ -2482,16 +3828,88 @@ int GPU_Compute_Bonded_Forces( reax_system * const system, control_params * cons
 }
 
 
+/* add the forces on ghost atoms [str, str + k) to their source atoms */
+GPU_GLOBAL void k_self_ghost_coll_rvec( rvec * const f,
+        int const * const index, int str, int k )
+{
+    int i;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= k )
+    {
+        return;
+    }
+
+    f[index[i]][0] += f[str + i][0];
+    f[index[i]][1] += f[str + i][1];
+    f[index[i]][2] += f[str + i][2];
+}
+
+
+/* Device-side equivalent of Coll for the force vector with a single MPI rank
+ * and periodic boundaries (same order of operations as the self branch of
+ * Coll in basic_comm.c): dimensions in reverse order; in dimension d the
+ * ghosts of neighbor 2d + k are images of the atoms in egress buffer
+ * 2d + 1 - k. The source atoms of one buffer are distinct and are never
+ * ghosts of the same dimension, so the adds of one kernel are independent.
+ *
+ * returns: TRUE if the ghost forces were folded back on the device */
+static int GPU_Coll_Forces_Self( reax_system const * const system,
+        control_params const * const control, storage * const workspace,
+        mpi_datatypes * const mpi_data )
+{
+    int d, k, cnt, blocks;
+
+    for ( d = 0; d < 6; ++d )
+    {
+        if ( mpi_data->d_out_buffers[d].cnt < 0 )
+        {
+            return FALSE;
+        }
+    }
+
+    for ( d = 2; d >= 0; --d )
+    {
+        for ( k = 0; k < 2; ++k )
+        {
+            cnt = mpi_data->d_out_buffers[2 * d + 1 - k].cnt;
+
+            if ( cnt == 0 )
+            {
+                continue;
+            }
+
+            blocks = (cnt + control->gpu_block_size - 1) / control->gpu_block_size;
+
+            k_self_ghost_coll_rvec <<< blocks, control->gpu_block_size, 0, control->gpu_streams[0] >>>
+                ( workspace->d_workspace->f, mpi_data->d_out_buffers[2 * d + 1 - k].index,
+                  system->my_nbrs[2 * d + k].atoms_str, cnt );
+            cudaCheckError( );
+        }
+    }
+
+    return TRUE;
+}
+
+
 static void GPU_Compute_Total_Force( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace,
         reax_list ** const lists, mpi_datatypes * const mpi_data )
 {
+    GPU_Total_Forces_Part1( system, control, data, workspace, lists );
+
+    /* single rank, periodic: fold the ghost forces back on the device */
+    if ( GPU_Coll_Forces_Self( system, control, workspace, mpi_data ) == TRUE )
+    {
+        GPU_Total_Forces_Part2( system, control, workspace );
+        return;
+    }
+
     sCudaHostAllocCheck( &workspace->scratch[0], &workspace->scratch_size[0],
             sizeof(rvec) * system->N, cudaHostAllocPortable, TRUE, SAFE_ZONE,
             __FILE__, __LINE__ );
     memset( workspace->scratch[0], 0, sizeof(rvec) * system->N );
-
-    GPU_Total_Forces_Part1( system, control, data, workspace, lists );
 
     /* now all forces are computed to their partially-final values
      * based on the neighbors information each processor has had.
@@ -2513,12 +3931,41 @@ static void GPU_Compute_Total_Force( reax_system * const system, control_params 
 }
 
 
+/* Make stream 0 wait on the device for all work queued so far on the other
+ * streams.
+ *
+ * returns: an event on stream 0 that completes once all of that work is done */
+static cudaEvent_t GPU_Join_Streams( control_params const * const control )
+{
+    int i;
+    static cudaEvent_t join_ev[MAX_GPU_STREAMS];
+    static int join_ev_ok = FALSE;
+
+    if ( join_ev_ok == FALSE ) {
+        for ( i = 0; i < MAX_GPU_STREAMS; ++i ) {
+            cudaEventCreateWithFlags( &join_ev[i], cudaEventDisableTiming );
+        }
+        cudaCheckError( );
+        join_ev_ok = TRUE;
+    }
+
+    for ( i = 1; i < MAX_GPU_STREAMS; ++i ) {
+        cudaEventRecord( join_ev[i], control->gpu_streams[i] );
+        cudaStreamWaitEvent( control->gpu_streams[0], join_ev[i], 0 );
+    }
+    cudaEventRecord( join_ev[0], control->gpu_streams[0] );
+
+    return join_ev[0];
+}
+
+
 extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace, reax_list ** const lists,
         output_controls * const out_control, mpi_datatypes * const mpi_data )
 {
-    int i, charge_flag, ret;
+    int charge_flag, ret;
     static int init_forces_done = FALSE, nonbonded_forces_part1_done = FALSE;
+    cudaEvent_t forces_done;
 #if defined(LOG_PERFORMANCE)
     float time_elapsed, time_elapsed2, time_elapsed3;
     float time_elapsed4, time_elapsed5, time_elapsed6;
@@ -2579,14 +4026,19 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
         GPU_Compute_NonBonded_Forces_Part2( system, control, data, workspace,
                 lists, out_control );
 
-        for ( i = 0; i < MAX_GPU_STREAMS; ++i ) {
-            cudaStreamSynchronize( control->gpu_streams[i] );
-        }
+        /* the total force kernels on stream 0 wait for the other streams on the
+         * device, and the host waits for the forces only after launching them,
+         * so that the GPU stays busy while the host checks and times the step */
+        forces_done = GPU_Join_Streams( control );
 
         GPU_Compute_Total_Force( system, control, data, workspace, lists, mpi_data );
 
+        cudaEventSynchronize( forces_done );
+
+        GPU_Valence_Deferred_Check( system );
+
 #if defined(LOG_PERFORMANCE)
-        if ( (data->step - data->prev_steps) % control->reneighbor == 0 ) {
+        if ( IS_RENBR_STEP( control, data ) == TRUE ) {
             cudaEventElapsedTime( &time_elapsed, control->gpu_time_events[TE_NBRS_START],
                     control->gpu_time_events[TE_NBRS_STOP] ); 
             data->timing.nbrs += (real) (time_elapsed / 1000.0);

@@ -73,6 +73,10 @@
 #endif
 #elif defined(HAVE_HIP)
   #include <hip/hip_runtime.h>
+  #if defined(__HIP_PLATFORM_NVIDIA__)
+    /* AMD-only host allocation flag, no counterpart on the NVIDIA backend */
+    #define hipHostMallocNumaUser (0)
+  #endif
 #if defined(USE_HIPBLAS)
   #include <hipblas.h>
 #endif
@@ -362,8 +366,31 @@
   /* num. threads per warp for CUDA (NVIDIA GPUs) */
   #define WARP_SIZE (32)
 #elif defined(HAVE_HIP)
-  /* num. threads per warp for HIP (AMD GPUs non-Polaris) */
-  #define WARP_SIZE (64)
+  #if defined(__HIP_PLATFORM_NVIDIA__)
+    /* HIP on the NVIDIA backend: 32 threads per warp */
+    #define WARP_SIZE (32)
+  #else
+    /* num. threads per warp for HIP (AMD GPUs non-Polaris) */
+    #define WARP_SIZE (64)
+  #endif
+#endif
+
+/* lane masks of one warp: 32 bits on NVIDIA, 64 on AMD (warp width WARP_SIZE);
+ * at WARP_SIZE 32 these are the CUDA intrinsics the code used before */
+#if defined(WARP_SIZE)
+  #if WARP_SIZE == 64
+    typedef unsigned long long lane_mask_t;
+    #define FULL_LANE_MASK (0xFFFFFFFFFFFFFFFFULL)
+    #define LANE_POPC(m) __popcll( m )
+    #define LANE_FFS(m) __ffsll( (unsigned long long) (m) )
+  #else
+    typedef unsigned int lane_mask_t;
+    #define FULL_LANE_MASK (0xffffffff)
+    #define LANE_POPC(m) __popc( m )
+    #define LANE_FFS(m) __ffs( m )
+  #endif
+  /* bits of the lanes below lane l */
+  #define LANE_LT_MASK(l) ((((lane_mask_t) 1) << (l)) - (lane_mask_t) 1)
 #endif
 
 
@@ -1665,6 +1692,41 @@ struct control_params
     /* flag to control the frequency (in terms of simulation time stesp)
      * at which atom reneighboring is performed */
     int reneighbor;
+    /* nonzero: rebuild the neighbor list only when some atom has moved more
+     * than half the Verlet buffer since the last rebuild (NVE on GPU; default 1) */
+    int reneighbor_disp;
+    /* flag: collect bond candidates and scan only those for bonds (0 = off; default 1) */
+    int bond_cand;
+    /* skin (Angstroms) of the bond candidates, own displacement trigger */
+    real bond_cand_skin;
+    /* flag: nonbonded kernel reads a half list of pairs built at each neighbor list
+     * rebuild (0 = off; default 1) */
+    int vdw_cand;
+    /* flag: kernels compute pair distances from the positions, no distance refresh pass
+     * (0 = off; default 1; needs bond_cand and vdw_cand) */
+    int dist_otf;
+    /* flag: hydrogen bond list built from candidates collected at each neighbor list
+     * rebuild (0 = off; default 1) */
+    int hbond_cand;
+    /* flag: nonbonded kernel evaluates pow, exp and cbrt in single precision,
+     * all sums stay in double precision (0 = off) */
+    int nonb_single;
+    /* flag: charge solver matrix-vector products read a single precision copy
+     * of the matrix entries, all sums stay in double precision (0 = off) */
+    int cm_single;
+    /* FSAI preconditioner of the GPU charge solver with cm_solver_pre_comp_type 1
+     * (0 = off; default 1): pattern radius in Angstroms (default 4.5), most entries
+     * per row (2 to 32, default 32), rebuild interval in steps besides the neighbor
+     * list rebuilds (default 0: only at those) */
+    int qeq_fsai;
+    real fsai_rcut;
+    int fsai_k;
+    int fsai_every;
+    /* current decision for the step in progress when reneighbor_disp is set */
+    int renbr_now;
+#define IS_RENBR_STEP(c, d) (((c)->reneighbor_disp != 0 && (c)->ensemble == NVE) \
+        ? (c)->renbr_now \
+        : ((((d)->step - (d)->prev_steps) % (c)->reneighbor == 0) ? TRUE : FALSE))
     /* far neighbor (Verlet list) interaction cutoff, in Angstroms */
     real vlist_cut;
     /* bond interaction cutoff, in Angstroms */

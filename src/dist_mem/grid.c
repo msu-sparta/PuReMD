@@ -632,10 +632,26 @@ void Reorder_My_Atoms( reax_system * const system )
     grid *g;
     grid_cell *gc;
     reax_atom *old_atom, *new_atoms;
+    int new_cap;
+    /* the two pinned atom buffers alternate between reorders instead of
+     * being allocated and freed each time */
+    static reax_atom *spare_atoms = NULL, *known_atoms = NULL;
+    static int spare_cap = 0, known_cap = 0;
 
     /* allocate storage space for est_N */
-    new_atoms = smalloc_pinned( sizeof(reax_atom) * system->total_cap,
-            __FILE__, __LINE__ );
+    if ( spare_atoms != NULL && spare_cap < system->total_cap )
+    {
+        sfree_pinned( spare_atoms, __FILE__, __LINE__ );
+        spare_atoms = NULL;
+    }
+    if ( spare_atoms == NULL )
+    {
+        spare_atoms = smalloc_pinned( sizeof(reax_atom) * system->total_cap,
+                __FILE__, __LINE__ );
+        spare_cap = system->total_cap;
+    }
+    new_atoms = spare_atoms;
+    new_cap = spare_cap;
     top = 0;
     g = &system->my_grid;
 
@@ -658,8 +674,20 @@ void Reorder_My_Atoms( reax_system * const system )
         g->end[index_grid_3d(x, y, z, g)] = top;
     }
 
-    /* deallocate old storage */
-    sfree_pinned( system->my_atoms, __FILE__, __LINE__ );
+    /* keep the old storage for the next reorder if its size is known */
+    if ( system->my_atoms == known_atoms )
+    {
+        spare_atoms = system->my_atoms;
+        spare_cap = known_cap;
+    }
+    else
+    {
+        sfree_pinned( system->my_atoms, __FILE__, __LINE__ );
+        spare_atoms = NULL;
+        spare_cap = 0;
+    }
+    known_atoms = new_atoms;
+    known_cap = new_cap;
 
     /* start using clustered storages */
     system->my_atoms = new_atoms;

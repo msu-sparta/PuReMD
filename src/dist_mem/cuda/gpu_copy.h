@@ -32,6 +32,9 @@ void GPU_Copy_Simulation_Data_Device_to_Host( control_params const * const,
 
 void GPU_Copy_MPI_Data_Host_to_Device( control_params const * const, mpi_datatypes * const );
 
+void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * const,
+        control_params const * const, mpi_datatypes * const );
+
 #ifdef __cplusplus
 }
 #endif

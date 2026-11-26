@@ -1,4 +1,5 @@
 
+#include <stdlib.h>
 #include "gpu_copy.h"
 
 #include "gpu_utils.h"
@@ -287,6 +288,109 @@ extern "C" void GPU_Copy_MPI_Data_Host_to_Device( control_params const * const c
         sCudaMemcpyAsync( mpi_data->d_out_buffers[i].index, mpi_data->out_buffers[i].index,
                 mpi_data->out_buffers[i].index_size,
                 cudaMemcpyHostToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
+    }
+
+    cudaStreamSynchronize( control->gpu_streams[0] );
+}
+
+
+/* Single MPI rank: native source atom of every atom (identity for native atoms),
+ * the composition of the three staged ghost fills. With it the charge matrix
+ * can point its columns at native atoms and ghost charges can be set on the
+ * device. */
+int *gpu_ghost_src = NULL;
+size_t gpu_ghost_src_size = 0;
+int gpu_ghost_src_ok = FALSE;
+
+
+/* Single MPI rank with periodic boundaries: every ghost atom is an image of
+ * an atom on this rank. Keep the buffer index lists on the device so that
+ * ghost entries of solver vectors can be filled there (GPU_Dist_Self).
+ * A count of -1 marks the device-side fill as unavailable. */
+extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * const system,
+        control_params const * const control, mpi_datatypes * const mpi_data )
+{
+    int i, self, cnt;
+
+    self = TRUE;
+    for ( i = 0; i < 6; ++i )
+    {
+        if ( system->my_nbrs[i].rank != system->my_rank )
+        {
+            self = FALSE;
+        }
+    }
+
+    for ( i = 0; i < 6; ++i )
+    {
+        cnt = mpi_data->out_buffers[i].cnt;
+        mpi_data->d_out_buffers[i].cnt = (self == TRUE) ? cnt : -1;
+
+        if ( self == TRUE && cnt > 0 )
+        {
+            sCudaCheckMalloc( (void **) &mpi_data->d_out_buffers[i].index,
+                    &mpi_data->d_out_buffers[i].index_size,
+                    sizeof(int) * cnt, __FILE__, __LINE__ );
+            sCudaMemcpyAsync( mpi_data->d_out_buffers[i].index, mpi_data->out_buffers[i].index,
+                    sizeof(int) * cnt, cudaMemcpyHostToDevice,
+                    control->gpu_streams[0], __FILE__, __LINE__ );
+        }
+    }
+
+    gpu_ghost_src_ok = FALSE;
+
+    if ( self == TRUE )
+    {
+        static int *h_src = NULL;
+        static int h_src_cap = 0;
+        int d, k, t, str, ok;
+        int const *idx;
+
+        if ( system->N > h_src_cap )
+        {
+            h_src_cap = (int) (system->N * 1.2) + 1024;
+            h_src = (int *) realloc( h_src, sizeof(int) * h_src_cap );
+        }
+
+        for ( i = 0; i < system->N; ++i )
+        {
+            h_src[i] = i;
+        }
+
+        /* same order as the staged fill: later dimensions forward the ghosts
+         * of earlier ones, whose sources are already resolved */
+        for ( d = 0; d < 3; ++d )
+        {
+            for ( k = 0; k < 2; ++k )
+            {
+                str = system->my_nbrs[2 * d + k].atoms_str;
+                cnt = mpi_data->out_buffers[2 * d + 1 - k].cnt;
+                idx = mpi_data->out_buffers[2 * d + 1 - k].index;
+
+                for ( t = 0; t < cnt; ++t )
+                {
+                    h_src[str + t] = h_src[idx[t]];
+                }
+            }
+        }
+
+        ok = TRUE;
+        for ( i = 0; i < system->N; ++i )
+        {
+            if ( h_src[i] < 0 || h_src[i] >= system->n )
+            {
+                ok = FALSE;
+            }
+        }
+
+        if ( ok == TRUE )
+        {
+            sCudaCheckMalloc( (void **) &gpu_ghost_src, &gpu_ghost_src_size,
+                    sizeof(int) * system->N, __FILE__, __LINE__ );
+            sCudaMemcpyAsync( gpu_ghost_src, h_src, sizeof(int) * system->N,
+                    cudaMemcpyHostToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
+            gpu_ghost_src_ok = TRUE;
+        }
     }
 
     cudaStreamSynchronize( control->gpu_streams[0] );

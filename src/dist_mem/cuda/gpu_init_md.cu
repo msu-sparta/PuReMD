@@ -285,6 +285,17 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
 
     Init_MPI_Datatypes( system, workspace, mpi_data );
 
+#if !defined(GPU_DEVICE_PACK)
+    for ( int ii = 0; ii < MAX_NBRS; ++ii )
+    {
+        mpi_data->d_out_buffers[ii].cnt = -1;
+        mpi_data->d_out_buffers[ii].index = NULL;
+        mpi_data->d_out_buffers[ii].index_size = 0;
+        mpi_data->d_out_buffers[ii].out_atoms = NULL;
+        mpi_data->d_out_buffers[ii].out_atoms_size = 0;
+    }
+#endif
+
 #if defined(GPU_DEVICE_PACK)
     if ( MPIX_Query_cuda_support( ) != 1 )
     {

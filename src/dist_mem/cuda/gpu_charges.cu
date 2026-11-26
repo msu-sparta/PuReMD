@@ -41,6 +41,10 @@
 
 #include <cub/device/device_radix_sort.cuh>
 
+/* single rank: ghost atom -> native source atom (gpu_copy.cu) */
+extern int *gpu_ghost_src;
+extern int gpu_ghost_src_ok;
+
 
 //TODO: move k_jacob and jacboi to gpu_lin_alg.cu
 GPU_GLOBAL void k_jacobi( reax_atom const * const my_atoms,
@@ -199,6 +203,23 @@ GPU_GLOBAL void k_update_ghost_atom_charges( reax_atom * const my_atoms,
     }
 
     my_atoms[n + i].q = q[i];
+}
+
+
+/* single rank: a ghost atom has the charge of its native source atom */
+GPU_GLOBAL void k_ghost_charges_self( reax_atom * const my_atoms,
+        int const * const ghost_src, int n, int N )
+{
+    int i;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= (N - n) )
+    {
+        return;
+    }
+
+    my_atoms[n + i].q = my_atoms[ghost_src[n + i]].q;
 }
 
 
@@ -481,10 +502,14 @@ static void Extrapolate_Charges_QEq_Part2( reax_system const * const system,
     cudaCheckError( );
 
 #if !defined(MPIX_CUDA_AWARE_SUPPORT) || !MPIX_CUDA_AWARE_SUPPORT
-    sCudaMemcpyAsync( q, spad, sizeof(real) * system->n, 
-            cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+    /* the charges stay on the device when the ghosts are set there */
+    if ( gpu_ghost_src_ok == FALSE )
+    {
+        sCudaMemcpyAsync( q, spad, sizeof(real) * system->n, 
+                cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
 
-    cudaStreamSynchronize( s );
+        cudaStreamSynchronize( s );
+    }
 #endif
 }
 
@@ -591,6 +616,19 @@ static void Calculate_Charges_QEq( reax_system const * const system,
             (real *) workspace->d_workspace->scratch[5],
 #endif
             u, s );
+
+    if ( gpu_ghost_src_ok == TRUE )
+    {
+        if ( system->N > system->n )
+        {
+            k_ghost_charges_self <<< (system->N - system->n + control->gpu_block_size - 1)
+                / control->gpu_block_size, control->gpu_block_size, 0, s >>>
+                ( system->d_my_atoms, gpu_ghost_src, system->n, system->N );
+            cudaCheckError( );
+        }
+
+        return;
+    }
 
 #if !defined(MPIX_CUDA_AWARE_SUPPORT) || !MPIX_CUDA_AWARE_SUPPORT
     Dist( system, mpi_data, workspace->scratch[5], REAL_PTR_TYPE,

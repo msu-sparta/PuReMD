@@ -379,7 +379,8 @@ GPU_GLOBAL void k_atom_energy_part2( reax_atom const * const my_atoms,
 
 
 /* Compute over- and under-coordination terms */
-GPU_GLOBAL void k_atom_energy_part2_opt( reax_atom const * const my_atoms,
+/* step 66: register cap through launch bounds */
+GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_atom_energy_part2_opt( reax_atom const * const my_atoms,
         real const * const gp_l, single_body_parameters const * const sbp,
         two_body_parameters const * const tbp,
         real const * const Delta, real const * const Delta_lp_temp,
@@ -456,6 +457,10 @@ GPU_GLOBAL void k_atom_energy_part2_opt( reax_atom const * const my_atoms,
 
     sum_ovun1 = cub::WarpReduce<double>(temp2[warp_id]).Sum(sum_ovun1);
     sum_ovun2 = cub::WarpReduce<double>(temp2[warp_id]).Sum(sum_ovun2);
+    /* WarpReduce returns the sum in lane 0 only, and every lane uses these
+     * sums for the per-bond coefficients below, so broadcast them */
+    sum_ovun1 = __shfl_sync( FULL_LANE_MASK, sum_ovun1, 0 );
+    sum_ovun2 = __shfl_sync( FULL_LANE_MASK, sum_ovun2, 0 );
 
     exp_ovun1 = p_ovun3 * EXP( p_ovun4 * sum_ovun2 );
     inv_exp_ovun1 = 1.0 / (1.0 + exp_ovun1);

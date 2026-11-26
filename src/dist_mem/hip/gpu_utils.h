@@ -19,10 +19,10 @@ void sHipMemsetAsync( void *, int, size_t, hipStream_t, const char * const, int 
 void sHipCheckMalloc( void **, size_t *, size_t, const char * const, int );
 
 void sHipMemcpy( void * const, void const * const, size_t,
-        enum hipMemcpyKind, const char * const, int );
+        hipMemcpyKind, const char * const, int );
 
 void sHipMemcpyAsync( void * const, void const * const, size_t,
-        enum hipMemcpyKind, hipStream_t, const char * const, int );
+        hipMemcpyKind, hipStream_t, const char * const, int );
 
 void sHipHostMallocCheck( void **, size_t *, size_t, unsigned int, int, real,
         const char * const, int );

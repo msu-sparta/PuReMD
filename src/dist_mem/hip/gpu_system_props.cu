@@ -18,15 +18,15 @@
 
 
 /* mask used to determine which threads within a warp participate in operations */
-#define FULL_WARP_MASK (0xFFFFFFFF)
+#define FULL_WARP_MASK FULL_LANE_MASK
 
 
 //#if (__CUDACC_VER_MAJOR__ >= 9)
 //  #define __SHFL_DOWN(m,v,d) __shfl_down_sync(m,v,d)
 //  #define __BALLOT(m,p) __ballot_sync(m,p)
 //#else
-  #define __SHFL_DOWN(m,v,d) __shfl_down(v,d)
-  #define __BALLOT(m,p) __ballot(p)
+  #define __SHFL_DOWN(m,v,d) __shfl_down_sync(m,v,d)
+  #define __BALLOT(m,p) __ballot_sync(m,p)
 //#endif
 
 
@@ -215,7 +215,8 @@ GPU_GLOBAL void k_compute_inertial_tensor_xx_xy( single_body_parameters const * 
         real xcm2, size_t n )
 {
     extern __shared__ real xx_xy_s[];
-    unsigned int i, index, mask;
+    unsigned int i, index;
+    lane_mask_t mask;
     int offset;
     real xx, xy, m;
     rvec diff, xcm;
@@ -243,14 +244,14 @@ GPU_GLOBAL void k_compute_inertial_tensor_xx_xy( single_body_parameters const * 
         /* first thread within a warp writes warp-level sum to shared memory */
         if ( threadIdx.x % warpSize == 0 )
         {
-            xx_xy_s[2 * (threadIdx.x >> 5)] = xx;    
-            xx_xy_s[2 * (threadIdx.x >> 5) + 1] = xy;    
+            xx_xy_s[2 * (threadIdx.x / WARP_SIZE)] = xx;    
+            xx_xy_s[2 * (threadIdx.x / WARP_SIZE) + 1] = xy;    
         }
     }
     __syncthreads( );
 
     /* block-level sum using shared memory */
-    for ( offset = blockDim.x >> 6; offset > 0; offset >>= 1 )
+    for ( offset = (blockDim.x / WARP_SIZE) >> 1; offset > 0; offset >>= 1 )
     {
         if ( threadIdx.x < offset )
         {
@@ -276,7 +277,8 @@ GPU_GLOBAL void k_compute_inertial_tensor_xz_yy( single_body_parameters const * 
         real xcm2, size_t n )
 {
     extern __shared__ real xz_yy_s[];
-    unsigned int i, index, mask;
+    unsigned int i, index;
+    lane_mask_t mask;
     int offset;
     real xz, yy, m;
     rvec diff, xcm;
@@ -304,14 +306,14 @@ GPU_GLOBAL void k_compute_inertial_tensor_xz_yy( single_body_parameters const * 
         /* first thread within a warp writes warp-level sum to shared memory */
         if ( threadIdx.x % warpSize == 0 )
         {
-            xz_yy_s[2 * (threadIdx.x >> 5)] = xz;    
-            xz_yy_s[2 * (threadIdx.x >> 5) + 1] = yy;    
+            xz_yy_s[2 * (threadIdx.x / WARP_SIZE)] = xz;    
+            xz_yy_s[2 * (threadIdx.x / WARP_SIZE) + 1] = yy;    
         }
     }
     __syncthreads( );
 
     /* block-level sum using shared memory */
-    for ( offset = blockDim.x >> 6; offset > 0; offset >>= 1 )
+    for ( offset = (blockDim.x / WARP_SIZE) >> 1; offset > 0; offset >>= 1 )
     {
         if ( threadIdx.x < offset )
         {
@@ -337,7 +339,8 @@ GPU_GLOBAL void k_compute_inertial_tensor_yz_zz( single_body_parameters const * 
         real xcm2, size_t n )
 {
     extern __shared__ real yz_zz_s[];
-    unsigned int i, index, mask;
+    unsigned int i, index;
+    lane_mask_t mask;
     int offset;
     real yz, zz, m;
     rvec diff, xcm;
@@ -365,14 +368,14 @@ GPU_GLOBAL void k_compute_inertial_tensor_yz_zz( single_body_parameters const * 
         /* first thread within a warp writes warp-level sum to shared memory */
         if ( threadIdx.x % warpSize == 0 )
         {
-            yz_zz_s[2 * (threadIdx.x >> 5)] = yz;    
-            yz_zz_s[2 * (threadIdx.x >> 5)] = zz;    
+            yz_zz_s[2 * (threadIdx.x / WARP_SIZE)] = yz;    
+            yz_zz_s[2 * (threadIdx.x / WARP_SIZE)] = zz;    
         }
     }
     __syncthreads( );
 
     /* block-level sum using shared memory */
-    for ( offset = blockDim.x >> 6; offset > 0; offset >>= 1 )
+    for ( offset = (blockDim.x / WARP_SIZE) >> 1; offset > 0; offset >>= 1 )
     {
         if ( threadIdx.x < offset )
         {

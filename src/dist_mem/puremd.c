@@ -117,7 +117,17 @@ static void GPU_Post_Evolve( reax_system * const system, control_params * const 
         GPU_Remove_CoM_Velocities( system, control, data );
     }
 
-    if ( control->ensemble == NVE )
+    /* NVE: the kinetic energy and temperature are read only on output and
+     * restart steps (the thermostats of the other ensembles compute them) */
+    if ( control->ensemble == NVE
+            && ((out_control->energy_update_freq > 0
+                    && (data->step - data->prev_steps) % out_control->energy_update_freq == 0)
+                || (out_control->write_steps > 0
+                    && ((data->step - data->prev_steps) % out_control->write_steps == 0
+                        || data->step % out_control->write_steps == 0))
+                || (out_control->restart_freq > 0
+                    && (data->step - data->prev_steps) % out_control->restart_freq == 0)
+                || data->step >= control->nsteps) )
     {
         /* compute kinetic energy of the system */
         GPU_Compute_Kinetic_Energy( system, control, workspace,
@@ -288,6 +298,8 @@ int simulate( const void * const handle )
 #if defined(GPU_DEVICE_PACK)
         //TODO: remove once Comm_Atoms ported
         GPU_Copy_MPI_Data_Host_to_Device( control, mpi_data );
+#else
+        GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
 #endif
 
         GPU_Init_Block_Sizes( system, control );
@@ -346,6 +358,8 @@ int simulate( const void * const handle )
                 if ( out_control->restart_freq
                         && (data->step - data->prev_steps) % out_control->restart_freq == 0 )
                 {
+                    /* restart files need the positions and velocities at the end of the step */
+                    GPU_Copy_Atoms_Device_to_Host( system, control );
                     if ( out_control->restart_format == WRITE_ASCII )
                     {
                         Write_Restart_File( system, control, data, out_control, mpi_data );

@@ -293,8 +293,7 @@ void Read_Binary_Restart_File( const char * const res_file, reax_system *system,
     {
         fread( &res_atom, sizeof(restart_atom), 1, fres );
 
-        if ( strncmp( "H\0", res_atom.name, 2 ) == 0
-                || strncmp( "h\0", res_atom.name, 2 ) == 0 )
+        if ( system->reax_param.sbp[res_atom.type].p_hbond == H_ATOM )
         {
             ++(system->total_H_atoms);
         }
@@ -498,8 +497,7 @@ void Read_Restart_File( const char * const res_file, reax_system *system,
         v_temp[1] = atof(tmp[7]);
         v_temp[2] = atof(tmp[8]);
 
-        if ( strncmp( "H\0", name_temp, 2 ) == 0
-                || strncmp( "h\0", name_temp, 2 ) == 0 )
+        if ( system->reax_param.sbp[type_temp].p_hbond == H_ATOM )
         {
             ++(system->total_H_atoms);
         }

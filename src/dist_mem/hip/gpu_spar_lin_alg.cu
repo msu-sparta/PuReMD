@@ -37,12 +37,119 @@
 #include "../tool_box.h"
 
 #include <hipcub/warp/warp_reduce.hpp>
+#include <cstdlib>
 
 
 #if defined(USE_HIPBLAS)
   #define GPU_ARG (control->hipblas_handle)
 #else
   #define GPU_ARG control->gpu_block_size, s
+#endif
+
+
+#if !defined(GPU_DEVICE_PACK)
+/* single rank: ghost atom -> native source atom (gpu_copy.cu) */
+extern int *gpu_ghost_src;
+extern int gpu_ghost_src_ok;
+/* step 46: FSAI preconditioner factor built in gpu_forces.cu (ELL, column-major) */
+extern int gpu_fsai_on;
+extern int gpu_fsai_K;
+extern int gpu_fsai_n;
+extern int *gpu_fsai_col;
+extern real *gpu_fsai_val;
+
+
+/* fill ghost entries [str, str + k) of x from their source entries */
+GPU_GLOBAL void k_self_ghost_fill_real( real * const x, int const * const index,
+        int str, int k )
+{
+    int i;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= k )
+    {
+        return;
+    }
+
+    x[str + i] = x[index[i]];
+}
+
+
+GPU_GLOBAL void k_self_ghost_fill_rvec2( rvec2 * const x, int const * const index,
+        int str, int k )
+{
+    int i;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= k )
+    {
+        return;
+    }
+
+    x[str + i][0] = x[index[i]][0];
+    x[str + i][1] = x[index[i]][1];
+}
+
+
+/* Device-side equivalent of Dist for a single MPI rank with periodic
+ * boundaries (same order of operations as the self branch of Dist in
+ * basic_comm.c): in dimension d, the ghosts of neighbor 2d are images of the
+ * atoms in egress buffer 2d+1 and vice versa. Later dimensions forward ghosts
+ * of earlier ones, so the three stages stay ordered on the stream.
+ *
+ * returns: TRUE if the ghost entries were filled on the device */
+static int GPU_Dist_Self( reax_system const * const system,
+        mpi_datatypes * const mpi_data, void * const x, int buf_type,
+        int block_size, hipStream_t s )
+{
+    int d, k, cnt, str, blocks;
+    int const * index;
+
+    if ( buf_type != REAL_PTR_TYPE && buf_type != RVEC2_PTR_TYPE )
+    {
+        return FALSE;
+    }
+    for ( d = 0; d < 6; ++d )
+    {
+        if ( mpi_data->d_out_buffers[d].cnt < 0 )
+        {
+            return FALSE;
+        }
+    }
+
+    for ( d = 0; d < 3; ++d )
+    {
+        for ( k = 0; k < 2; ++k )
+        {
+            str = system->my_nbrs[2 * d + k].atoms_str;
+            cnt = mpi_data->d_out_buffers[2 * d + 1 - k].cnt;
+            index = mpi_data->d_out_buffers[2 * d + 1 - k].index;
+
+            if ( cnt == 0 )
+            {
+                continue;
+            }
+
+            blocks = (cnt + block_size - 1) / block_size;
+
+            if ( buf_type == REAL_PTR_TYPE )
+            {
+                k_self_ghost_fill_real <<< blocks, block_size, 0, s >>>
+                    ( (real *) x, index, str, cnt );
+            }
+            else
+            {
+                k_self_ghost_fill_rvec2 <<< blocks, block_size, 0, s >>>
+                    ( (rvec2 *) x, index, str, cnt );
+            }
+            hipCheckError( );
+        }
+    }
+
+    return TRUE;
+}
 #endif
 
 
@@ -343,6 +450,78 @@ GPU_GLOBAL void k_sparse_matvec_full_opt_csr( int const * const row_ptr_start,
 }
 
 
+/* single precision copy of the matrix entries for the mixed precision
+ * matrix-vector products (WARP_SIZE threads per row) */
+GPU_GLOBAL void k_csr_vals_to_float( int const * const row_ptr_start,
+        int const * const row_ptr_end, real const * const vals,
+        float * const vals_f, int n )
+{
+    int pj, ei, warp_id, lane_id;
+
+    warp_id = (blockDim.x * blockIdx.x + threadIdx.x) / warpSize;
+
+    if ( warp_id >= n )
+    {
+        return;
+    }
+
+    lane_id = (blockDim.x * blockIdx.x + threadIdx.x) % warpSize;
+    ei = row_ptr_end[warp_id];
+
+    for ( pj = row_ptr_start[warp_id] + lane_id; pj < ei; pj += warpSize )
+    {
+        vals_f[pj] = (float) vals[pj];
+    }
+}
+
+
+/* mixed precision variant: matrix entries in single precision,
+ * vectors and sums in double precision */
+GPU_GLOBAL void k_sparse_matvec_full_opt_csr_f( int const * const row_ptr_start,
+        int const * const row_ptr_end, int const * const col_ind, float const * const vals,
+        const real * const x, real * const b, int n )
+{
+    extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
+    int pj, si, ei, warp_id, lane_id, itr, col_ind_l;
+    real vals_l, sum;
+
+    warp_id = (blockDim.x * blockIdx.x + threadIdx.x) / warpSize;
+
+    if ( warp_id >= n )
+    {
+        return;
+    }
+
+    lane_id = (blockDim.x * blockIdx.x + threadIdx.x) % warpSize; 
+    si = row_ptr_start[warp_id];
+    ei = row_ptr_end[warp_id];
+    sum = 0.0;
+
+    /* partial sums per thread */
+    pj = si + lane_id;
+    for ( itr = 0; itr < (ei - si + warpSize - 1) / warpSize; ++itr )
+    {
+        if ( pj < ei )
+        {
+            vals_l = (real) vals[pj];
+            col_ind_l = col_ind[pj];
+
+            sum += vals_l * x[col_ind_l];
+        }
+
+        pj += warpSize;
+    }
+
+    sum = hipcub::WarpReduce<double>(temp_storage[warp_id]).Sum(sum);
+
+    /* first thread within a warp writes sum to global memory */
+    if ( lane_id == 0 )
+    {
+        b[warp_id] = sum;
+    }
+}
+
+
 /* sparse matrix, dense vector multiplication Ax = b,
  * where one GPU thread multiplies a row
  *
@@ -548,6 +727,58 @@ GPU_GLOBAL void k_dual_sparse_matvec_full_opt_csr( int const * const row_ptr_sta
 }
 
 
+/* mixed precision variant: matrix entries in single precision,
+ * vectors and sums in double precision */
+GPU_GLOBAL void k_dual_sparse_matvec_full_opt_csr_f( int const * const row_ptr_start,
+        int const * const row_ptr_end, int const * const col_ind, float const * const vals,
+        rvec2 const * const x, rvec2 * const b, int n )
+{
+    extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
+    int pj, si, ei, warp_id, lane_id, itr, col_ind_l;
+    real vals_l;
+    rvec2 sum;
+
+    warp_id = (blockDim.x * blockIdx.x + threadIdx.x) / warpSize;
+
+    if ( warp_id >= n )
+    {
+        return;
+    }
+
+    lane_id = (blockDim.x * blockIdx.x + threadIdx.x) % warpSize; 
+    si = row_ptr_start[warp_id];
+    ei = row_ptr_end[warp_id];
+    sum[0] = 0.0;
+    sum[1] = 0.0;
+
+    /* partial sums per thread */
+    pj = si + lane_id;
+    for ( itr = 0; itr < (ei - si + warpSize - 1) / warpSize; ++itr )
+    {
+        if ( pj < ei )
+        {
+            vals_l = (real) vals[pj];
+            col_ind_l = col_ind[pj];
+
+            sum[0] += vals_l * x[col_ind_l][0];
+            sum[1] += vals_l * x[col_ind_l][1];
+        }
+
+        pj += warpSize;
+    }
+
+    sum[0] = hipcub::WarpReduce<double>(temp_storage[warp_id]).Sum(sum[0]);
+    sum[1] = hipcub::WarpReduce<double>(temp_storage[warp_id]).Sum(sum[1]);
+
+    /* first thread within a warp writes sum to global memory */
+    if ( lane_id == 0 )
+    {
+        b[warp_id][0] = sum[0];
+        b[warp_id][1] = sum[1];
+    }
+}
+
+
 void dual_jacobi_apply( real const * const Hdia_inv, rvec2 const * const y,
         rvec2 * const x, int n, int block_size, hipStream_t s )
 {
@@ -574,6 +805,56 @@ void jacobi_apply( real const * const Hdia_inv, real const * const y,
 }
 
 
+int gpu_cm_vals_gen = 0;
+static float *d_vals_f = NULL;
+static size_t vals_f_size = 0;
+static int vals_f_gen = -1;
+static const real *vals_f_src = NULL;
+
+
+/* returns the single precision copy of the entries of A (refreshed after
+ * every rebuild of the matrix), or NULL if the mixed precision
+ * matrix-vector product is switched off (control keyword cm_single) */
+static float * CM_Float_Vals( control_params const * const control,
+        sparse_matrix const * const A, hipStream_t s )
+{
+    int blocks;
+
+    if ( control->cm_single <= 0 )
+    {
+        return NULL;
+    }
+
+    if ( d_vals_f == NULL || vals_f_size < (size_t) A->m )
+    {
+        if ( d_vals_f != NULL )
+        {
+            hipStreamSynchronize( s );
+            hipFree( d_vals_f );
+        }
+        hipMalloc( (void **) &d_vals_f, sizeof(float) * (size_t) A->m );
+        hipCheckError( );
+        vals_f_size = (size_t) A->m;
+        vals_f_gen = -1;
+    }
+
+    if ( vals_f_gen != gpu_cm_vals_gen || vals_f_src != A->val )
+    {
+        blocks = ((A->n * WARP_SIZE) / control->gpu_block_size)
+            + (((A->n * WARP_SIZE) % control->gpu_block_size) == 0 ? 0 : 1);
+
+        k_csr_vals_to_float <<< blocks, control->gpu_block_size, 0, s >>>
+            ( A->start, A->end, A->val, d_vals_f, A->n );
+        hipCheckError( );
+
+        vals_f_gen = gpu_cm_vals_gen;
+        vals_f_src = A->val;
+    }
+
+    return d_vals_f;
+}
+
+
 /* Communications for sparse matrix-dense vector multiplication AX = B
  *
  * system:
@@ -593,6 +874,17 @@ static void Dual_Sparse_MatVec_Comm_Part1( const reax_system * const system,
         int block_size, hipStream_t s )
 {
 #if !defined(GPU_DEVICE_PACK)
+    /* charge matrix columns point at native atoms: no ghost entry is read */
+    if ( gpu_ghost_src_ok == TRUE )
+    {
+        return;
+    }
+
+    if ( GPU_Dist_Self( system, mpi_data, (void *) x, buf_type, block_size, s ) == TRUE )
+    {
+        return;
+    }
+
     sHipHostMallocCheck( &workspace->scratch[5], &workspace->scratch_size[5],
             sizeof(rvec2) * n, hipHostMallocNumaUser | hipHostMallocPortable, TRUE, SAFE_ZONE,
             __FILE__, __LINE__ );
@@ -658,9 +950,20 @@ static void Dual_Sparse_MatVec_local( control_params const * const control,
         
         /* WARP_SIZE threads per row implementation
          * using registers to accumulate partial row sums */
-        k_dual_sparse_matvec_full_opt_csr <<< blocks, control->gpu_block_size,
-                                          sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE), s >>>
-                ( A->start, A->end, A->j, A->val, x, b, A->n );
+        float * const vf = CM_Float_Vals( control, A, s );
+
+        if ( vf != NULL )
+        {
+            k_dual_sparse_matvec_full_opt_csr_f <<< blocks, control->gpu_block_size,
+                                              sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE), s >>>
+                    ( A->start, A->end, A->j, vf, x, b, A->n );
+        }
+        else
+        {
+            k_dual_sparse_matvec_full_opt_csr <<< blocks, control->gpu_block_size,
+                                              sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE), s >>>
+                    ( A->start, A->end, A->j, A->val, x, b, A->n );
+        }
     }
     hipCheckError( );
 }
@@ -777,6 +1080,17 @@ static void Sparse_MatVec_Comm_Part1( const reax_system * const system,
         int block_size, hipStream_t s )
 {
 #if !defined(GPU_DEVICE_PACK)
+    /* charge matrix columns point at native atoms: no ghost entry is read */
+    if ( gpu_ghost_src_ok == TRUE )
+    {
+        return;
+    }
+
+    if ( GPU_Dist_Self( system, mpi_data, (void *) x, buf_type, block_size, s ) == TRUE )
+    {
+        return;
+    }
+
     sHipHostMallocCheck( &workspace->scratch[5], &workspace->scratch_size[5],
             sizeof(real) * n, hipHostMallocPortable, TRUE, SAFE_ZONE,
             __FILE__, __LINE__ );
@@ -842,9 +1156,20 @@ static void Sparse_MatVec_local( control_params const * const control,
 
         /* WARP_SIZE threads per row implementation
          * using registers to accumulate partial row sums */
-        k_sparse_matvec_full_opt_csr <<< blocks, control->gpu_block_size,
-                                     sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE), s >>>
-             ( A->start, A->end, A->j, A->val, x, b, A->n );
+        float * const vf = CM_Float_Vals( control, A, s );
+
+        if ( vf != NULL )
+        {
+            k_sparse_matvec_full_opt_csr_f <<< blocks, control->gpu_block_size,
+                                         sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE), s >>>
+                 ( A->start, A->end, A->j, vf, x, b, A->n );
+        }
+        else
+        {
+            k_sparse_matvec_full_opt_csr <<< blocks, control->gpu_block_size,
+                                         sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE), s >>>
+                 ( A->start, A->end, A->j, A->val, x, b, A->n );
+        }
     }
     hipCheckError( );
 }
@@ -1554,6 +1879,617 @@ int GPU_SDM( reax_system const * const system, control_params const * const cont
 }
 
 
+/* Fused portion of one dual CG iteration with the Jacobi preconditioner:
+ *   x = x + alpha * d,  r = r - alpha * q,  q = p = Hdia_inv * r,
+ *   sums = { r.p (s), r.p (t), p.p (s), p.p (t) }
+ * Each block sums its entries in a fixed order and adds its partial sums
+ * to the four accumulators atomically. */
+GPU_GLOBAL void k_dual_cg_fused_update( rvec2 * const x, rvec2 * const r,
+        rvec2 * const q, rvec2 * const p, rvec2 const * const d,
+        real const * const Hdia_inv, real a0, real a1, real * const sums, int n )
+{
+    extern __shared__ real sdata[];
+    int i, j;
+    real r0, r1, p0, p1, s0, s1, s2, s3;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < n )
+    {
+        x[i][0] += a0 * d[i][0];
+        x[i][1] += a1 * d[i][1];
+        r0 = r[i][0] - a0 * q[i][0];
+        r1 = r[i][1] - a1 * q[i][1];
+        r[i][0] = r0;
+        r[i][1] = r1;
+        p0 = Hdia_inv[i] * r0;
+        p1 = Hdia_inv[i] * r1;
+        q[i][0] = p0;
+        q[i][1] = p1;
+        p[i][0] = p0;
+        p[i][1] = p1;
+        sdata[4 * threadIdx.x] = r0 * p0;
+        sdata[4 * threadIdx.x + 1] = r1 * p1;
+        sdata[4 * threadIdx.x + 2] = p0 * p0;
+        sdata[4 * threadIdx.x + 3] = p1 * p1;
+    }
+    else
+    {
+        sdata[4 * threadIdx.x] = 0.0;
+        sdata[4 * threadIdx.x + 1] = 0.0;
+        sdata[4 * threadIdx.x + 2] = 0.0;
+        sdata[4 * threadIdx.x + 3] = 0.0;
+    }
+
+    __syncthreads( );
+
+    if ( threadIdx.x == 0 )
+    {
+        s0 = 0.0;
+        s1 = 0.0;
+        s2 = 0.0;
+        s3 = 0.0;
+        for ( j = 0; j < blockDim.x; ++j )
+        {
+            s0 += sdata[4 * j];
+            s1 += sdata[4 * j + 1];
+            s2 += sdata[4 * j + 2];
+            s3 += sdata[4 * j + 3];
+        }
+        atomicAdd( &sums[0], s0 );
+        atomicAdd( &sums[1], s1 );
+        atomicAdd( &sums[2], s2 );
+        atomicAdd( &sums[3], s3 );
+    }
+}
+
+
+static void Dual_CG_Fused_Update( storage * const workspace, rvec2 * const x,
+        rvec2 const alpha, int n, real * const redux, int block_size, hipStream_t s )
+{
+    int blocks;
+    real *sums;
+
+    sHipCheckMalloc( &workspace->d_workspace->scratch[5],
+            &workspace->d_workspace->scratch_size[5],
+            sizeof(real) * 4, __FILE__, __LINE__ );
+    sums = (real *) workspace->d_workspace->scratch[5];
+    sHipMemsetAsync( sums, 0, sizeof(real) * 4, s, __FILE__, __LINE__ );
+
+    blocks = (n + block_size - 1) / block_size;
+
+    k_dual_cg_fused_update <<< blocks, block_size, sizeof(real) * 4 * block_size, s >>>
+        ( x, workspace->d_workspace->r2, workspace->d_workspace->q2,
+          workspace->d_workspace->p2, workspace->d_workspace->d2,
+          workspace->d_workspace->Hdia_inv, alpha[0], alpha[1], sums, n );
+    hipCheckError( );
+
+    sHipMemcpyAsync( redux, sums, sizeof(real) * 4, hipMemcpyDeviceToHost,
+            s, __FILE__, __LINE__ );
+    hipStreamSynchronize( s );
+}
+
+
+/* FSAI preconditioned CG, part 1: x += alpha d, r -= alpha q (if upd), p = 0,
+ * sums[2..3] = |D^{-1} r|^2 (the norm of the stopping test, as with Jacobi) */
+GPU_GLOBAL void k_dual_fsai_update( rvec2 * const x, rvec2 * const r,
+        rvec2 const * const q, rvec2 * const p, rvec2 const * const d,
+        real const * const Hdia_inv, real a0, real a1, int upd, real * const sums, int n )
+{
+    extern __shared__ real sdata[];
+    int i, j;
+    real r0, r1, s0, s1;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < n )
+    {
+        r0 = r[i][0];
+        r1 = r[i][1];
+        if ( upd == TRUE )
+        {
+            x[i][0] += a0 * d[i][0];
+            x[i][1] += a1 * d[i][1];
+            r0 -= a0 * q[i][0];
+            r1 -= a1 * q[i][1];
+            r[i][0] = r0;
+            r[i][1] = r1;
+        }
+        p[i][0] = 0.0;
+        p[i][1] = 0.0;
+        r0 *= Hdia_inv[i];
+        r1 *= Hdia_inv[i];
+        sdata[2 * threadIdx.x] = r0 * r0;
+        sdata[2 * threadIdx.x + 1] = r1 * r1;
+    }
+    else
+    {
+        sdata[2 * threadIdx.x] = 0.0;
+        sdata[2 * threadIdx.x + 1] = 0.0;
+    }
+
+    __syncthreads( );
+
+    if ( threadIdx.x == 0 )
+    {
+        s0 = 0.0;
+        s1 = 0.0;
+        for ( j = 0; j < blockDim.x; ++j )
+        {
+            s0 += sdata[2 * j];
+            s1 += sdata[2 * j + 1];
+        }
+        atomicAdd( &sums[2], s0 );
+        atomicAdd( &sums[3], s1 );
+    }
+}
+
+
+/* part 2: t = G r (one thread per row), sums[0..1] = t.t = r.(G^T G r) */
+GPU_GLOBAL void k_dual_fsai_gather( int const * const col, real const * const val,
+        int K, rvec2 const * const r, rvec2 * const t, real * const sums, int n )
+{
+    extern __shared__ real sdata[];
+    int i, j, k, c;
+    real v, t0, t1, s0, s1;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < n )
+    {
+        t0 = 0.0;
+        t1 = 0.0;
+        for ( k = 0; k < K; ++k )
+        {
+            v = val[(size_t) k * n + i];
+            if ( v != 0.0 )
+            {
+                c = col[(size_t) k * n + i];
+                t0 += v * r[c][0];
+                t1 += v * r[c][1];
+            }
+        }
+        t[i][0] = t0;
+        t[i][1] = t1;
+        sdata[2 * threadIdx.x] = t0 * t0;
+        sdata[2 * threadIdx.x + 1] = t1 * t1;
+    }
+    else
+    {
+        sdata[2 * threadIdx.x] = 0.0;
+        sdata[2 * threadIdx.x + 1] = 0.0;
+    }
+
+    __syncthreads( );
+
+    if ( threadIdx.x == 0 )
+    {
+        s0 = 0.0;
+        s1 = 0.0;
+        for ( j = 0; j < blockDim.x; ++j )
+        {
+            s0 += sdata[2 * j];
+            s1 += sdata[2 * j + 1];
+        }
+        atomicAdd( &sums[0], s0 );
+        atomicAdd( &sums[1], s1 );
+    }
+}
+
+
+/* part 3: p += G^T t (p zeroed in part 1) */
+GPU_GLOBAL void k_dual_fsai_scatter( int const * const col, real const * const val,
+        int K, rvec2 const * const t, rvec2 * const p, int n )
+{
+    int i, k, c;
+    real v, t0, t1;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    t0 = t[i][0];
+    t1 = t[i][1];
+    for ( k = 0; k < K; ++k )
+    {
+        v = val[(size_t) k * n + i];
+        if ( v != 0.0 )
+        {
+            c = col[(size_t) k * n + i];
+            atomicAdd( &p[c][0], v * t0 );
+            atomicAdd( &p[c][1], v * t1 );
+        }
+    }
+}
+
+
+/* vector updates (if upd), p = G^T G r and the sums r.p and |D^{-1} r|^2 */
+static void Dual_FSAI_Step( storage * const workspace, rvec2 * const x,
+        rvec2 const alpha, int upd, int n, real * const redux, int block_size,
+        hipStream_t s )
+{
+    int blocks;
+    real *sums;
+
+    sHipCheckMalloc( &workspace->d_workspace->scratch[5],
+            &workspace->d_workspace->scratch_size[5],
+            sizeof(real) * 4, __FILE__, __LINE__ );
+    sums = (real *) workspace->d_workspace->scratch[5];
+    sHipMemsetAsync( sums, 0, sizeof(real) * 4, s, __FILE__, __LINE__ );
+
+    blocks = (n + block_size - 1) / block_size;
+
+    k_dual_fsai_update <<< blocks, block_size, sizeof(real) * 2 * block_size, s >>>
+        ( x, workspace->d_workspace->r2, workspace->d_workspace->q2,
+          workspace->d_workspace->p2, workspace->d_workspace->d2,
+          workspace->d_workspace->Hdia_inv, alpha[0], alpha[1], upd, sums, n );
+    k_dual_fsai_gather <<< blocks, block_size, sizeof(real) * 2 * block_size, s >>>
+        ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
+          workspace->d_workspace->q2, sums, n );
+    k_dual_fsai_scatter <<< blocks, block_size, 0, s >>>
+        ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->q2,
+          workspace->d_workspace->p2, n );
+    hipCheckError( );
+
+    sHipMemcpyAsync( redux, sums, sizeof(real) * 4, hipMemcpyDeviceToHost,
+            s, __FILE__, __LINE__ );
+    hipStreamSynchronize( s );
+}
+
+
+/* step 55: matrix-vector product b = A x with the dot product x.b
+ * accumulated on the device (dq += x.b, per block one atomic add) */
+template <typename VT>
+GPU_GLOBAL void k_dual_matvec_dot( int const * const row_ptr_start,
+        int const * const row_ptr_end, int const * const col_ind, VT const * const vals,
+        rvec2 const * const x, rvec2 * const b, real * const dq, int n )
+{
+    extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
+    __shared__ real sd[2 * 32];
+    int pj, si, ei, warp_id, lane_id, w, itr, j, col_ind_l;
+    real vals_l, s0, s1;
+    rvec2 sum;
+
+    warp_id = (blockDim.x * blockIdx.x + threadIdx.x) / warpSize;
+    lane_id = threadIdx.x % warpSize;
+    w = threadIdx.x / warpSize;
+    sum[0] = 0.0;
+    sum[1] = 0.0;
+
+    if ( warp_id < n )
+    {
+        si = row_ptr_start[warp_id];
+        ei = row_ptr_end[warp_id];
+
+        /* partial sums per thread */
+        pj = si + lane_id;
+        for ( itr = 0; itr < (ei - si + warpSize - 1) / warpSize; ++itr )
+        {
+            if ( pj < ei )
+            {
+                vals_l = vals[pj];
+                col_ind_l = col_ind[pj];
+
+                sum[0] += vals_l * x[col_ind_l][0];
+                sum[1] += vals_l * x[col_ind_l][1];
+            }
+
+            pj += warpSize;
+        }
+    }
+
+    sum[0] = hipcub::WarpReduce<double>(temp_storage[w]).Sum(sum[0]);
+    sum[1] = hipcub::WarpReduce<double>(temp_storage[w]).Sum(sum[1]);
+
+    if ( lane_id == 0 )
+    {
+        if ( warp_id < n )
+        {
+            b[warp_id][0] = sum[0];
+            b[warp_id][1] = sum[1];
+            sd[2 * w] = sum[0] * x[warp_id][0];
+            sd[2 * w + 1] = sum[1] * x[warp_id][1];
+        }
+        else
+        {
+            sd[2 * w] = 0.0;
+            sd[2 * w + 1] = 0.0;
+        }
+    }
+
+    __syncthreads( );
+
+    if ( threadIdx.x == 0 )
+    {
+        s0 = 0.0;
+        s1 = 0.0;
+        for ( j = 0; j < (int) (blockDim.x / warpSize); ++j )
+        {
+            s0 += sd[2 * j];
+            s1 += sd[2 * j + 1];
+        }
+        atomicAdd( &dq[0], s0 );
+        atomicAdd( &dq[1], s1 );
+    }
+}
+
+
+/* step 55: out[0..1] += a.b (both components), result stays on the device */
+GPU_GLOBAL void k_dual_dot_dev( rvec2 const * const a, rvec2 const * const b,
+        real * const out, int n )
+{
+    extern __shared__ real sdata[];
+    int i, j;
+    real s0, s1;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < n )
+    {
+        sdata[2 * threadIdx.x] = a[i][0] * b[i][0];
+        sdata[2 * threadIdx.x + 1] = a[i][1] * b[i][1];
+    }
+    else
+    {
+        sdata[2 * threadIdx.x] = 0.0;
+        sdata[2 * threadIdx.x + 1] = 0.0;
+    }
+
+    __syncthreads( );
+
+    if ( threadIdx.x == 0 )
+    {
+        s0 = 0.0;
+        s1 = 0.0;
+        for ( j = 0; j < blockDim.x; ++j )
+        {
+            s0 += sdata[2 * j];
+            s1 += sdata[2 * j + 1];
+        }
+        atomicAdd( &out[0], s0 );
+        atomicAdd( &out[1], s1 );
+    }
+}
+
+
+/* step 55: k_dual_fsai_update with the step lengths taken from the device:
+ * alpha = sc[0..1] / sc[2..3] (r.p of the previous iteration over d.q),
+ * rn_out[0..1] += |D^{-1} r|^2 */
+GPU_GLOBAL void k_dual_fsai_update_dev( rvec2 * const x, rvec2 * const r,
+        rvec2 const * const q, rvec2 * const p, rvec2 const * const d,
+        real const * const Hdia_inv, real const * const sc, int upd,
+        real * const rn_out, int n )
+{
+    extern __shared__ real sdata[];
+    int i, j;
+    real r0, r1, s0, s1, a0, a1;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < n )
+    {
+        r0 = r[i][0];
+        r1 = r[i][1];
+        if ( upd == TRUE )
+        {
+            a0 = sc[0] / sc[2];
+            a1 = sc[1] / sc[3];
+            x[i][0] += a0 * d[i][0];
+            x[i][1] += a1 * d[i][1];
+            r0 -= a0 * q[i][0];
+            r1 -= a1 * q[i][1];
+            r[i][0] = r0;
+            r[i][1] = r1;
+        }
+        p[i][0] = 0.0;
+        p[i][1] = 0.0;
+        r0 *= Hdia_inv[i];
+        r1 *= Hdia_inv[i];
+        sdata[2 * threadIdx.x] = r0 * r0;
+        sdata[2 * threadIdx.x + 1] = r1 * r1;
+    }
+    else
+    {
+        sdata[2 * threadIdx.x] = 0.0;
+        sdata[2 * threadIdx.x + 1] = 0.0;
+    }
+
+    __syncthreads( );
+
+    if ( threadIdx.x == 0 )
+    {
+        s0 = 0.0;
+        s1 = 0.0;
+        for ( j = 0; j < blockDim.x; ++j )
+        {
+            s0 += sdata[2 * j];
+            s1 += sdata[2 * j + 1];
+        }
+        atomicAdd( &rn_out[0], s0 );
+        atomicAdd( &rn_out[1], s1 );
+    }
+}
+
+
+/* step 55: d = p + beta d with beta = sig_new / sig_old read on the device */
+GPU_GLOBAL void k_dual_cg_dir_dev( rvec2 * const d, rvec2 const * const p,
+        real const * const sig_old, real const * const sig_new, int n )
+{
+    int i;
+    real b0, b1;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    b0 = sig_new[0] / sig_old[0];
+    b1 = sig_new[1] / sig_old[1];
+    d[i][0] = 1.0 * p[i][0] + b0 * d[i][0];
+    d[i][1] = 1.0 * p[i][1] + b1 * d[i][1];
+}
+
+
+static int cg_chain_pred = 0;
+static real *d_cgs = NULL;
+static real *h_cgs = NULL;
+static int cgs_cap = 0;
+
+
+/* step 55: FSAI preconditioned dual CG without a host round trip inside an
+ * iteration. All scalars of iteration k live on the device in
+ * cgs[2 + 6 k ...] = { r.p (2), d.q (2), |D^{-1} r|^2 (2) }, cgs[0..1] = b.b.
+ * The host queues one iteration less than the previous solve needed, reads
+ * the residual norms of all queued iterations in one copy and then goes on
+ * one iteration at a time: same iterations, same stopping test. */
+static int Dual_CG_Chained( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data,
+        sparse_matrix const * const H, rvec2 const * const b, real tol,
+        rvec2 * const x, hipStream_t s )
+{
+    int k, done, target, need, blocks, blocks_w, max_it, len;
+    const int bs = control->gpu_block_size;
+    const int n = system->n;
+    real *slot;
+    float *vf;
+
+    max_it = (int) control->cm_solver_max_iters;
+    len = 2 + 6 * (max_it + 2);
+
+    if ( d_cgs == NULL || cgs_cap < len )
+    {
+        if ( d_cgs != NULL )
+        {
+            hipStreamSynchronize( s );
+            hipFree( d_cgs );
+            hipHostFree( h_cgs );
+        }
+        hipMalloc( (void **) &d_cgs, sizeof(real) * len );
+        hipHostMalloc( (void **) &h_cgs, sizeof(real) * len );
+        hipCheckError( );
+        cgs_cap = len;
+    }
+
+    sHipMemsetAsync( d_cgs, 0, sizeof(real) * len, s, __FILE__, __LINE__ );
+
+    blocks = (n + bs - 1) / bs;
+    blocks_w = ((H->n * WARP_SIZE) / bs) + (((H->n * WARP_SIZE) % bs) == 0 ? 0 : 1);
+
+    Dual_Sparse_MatVec( system, control, data, workspace, mpi_data,
+            H, x, system->N, workspace->d_workspace->q2, s );
+
+    Vector_Sum_rvec2( workspace->d_workspace->r2, 1.0, 1.0, b,
+            -1.0, -1.0, workspace->d_workspace->q2, n, GPU_ARG );
+
+    slot = &d_cgs[2];
+    k_dual_dot_dev <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
+        ( b, b, &d_cgs[0], n );
+    k_dual_fsai_update_dev <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
+        ( x, workspace->d_workspace->r2, workspace->d_workspace->q2,
+          workspace->d_workspace->p2, workspace->d_workspace->d2,
+          workspace->d_workspace->Hdia_inv, slot, FALSE, &slot[4], n );
+    k_dual_fsai_gather <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
+        ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
+          workspace->d_workspace->q2, slot, n );
+    k_dual_fsai_scatter <<< blocks, bs, 0, s >>>
+        ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->q2,
+          workspace->d_workspace->p2, n );
+    hipCheckError( );
+
+    Vector_Sum_rvec2( workspace->d_workspace->d2,
+            1.0, 1.0, workspace->d_workspace->p2,
+            0.0, 0.0, workspace->d_workspace->p2, n, GPU_ARG );
+
+    vf = CM_Float_Vals( control, H, s );
+
+    done = 0;
+    need = -1;
+    target = (cg_chain_pred > 1) ? cg_chain_pred - 1 : 0;
+    if ( target > max_it )
+    {
+        target = max_it;
+    }
+
+    while ( TRUE )
+    {
+        for ( ; done < target; ++done )
+        {
+            slot = &d_cgs[2 + 6 * done];
+
+            if ( vf != NULL )
+            {
+                k_dual_matvec_dot<float> <<< blocks_w, bs,
+                        sizeof(hipcub::WarpReduce<double>::TempStorage) * (bs / WARP_SIZE), s >>>
+                    ( H->start, H->end, H->j, vf, workspace->d_workspace->d2,
+                      workspace->d_workspace->q2, &slot[2], H->n );
+            }
+            else
+            {
+                k_dual_matvec_dot<real> <<< blocks_w, bs,
+                        sizeof(hipcub::WarpReduce<double>::TempStorage) * (bs / WARP_SIZE), s >>>
+                    ( H->start, H->end, H->j, H->val, workspace->d_workspace->d2,
+                      workspace->d_workspace->q2, &slot[2], H->n );
+            }
+            k_dual_fsai_update_dev <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
+                ( x, workspace->d_workspace->r2, workspace->d_workspace->q2,
+                  workspace->d_workspace->p2, workspace->d_workspace->d2,
+                  workspace->d_workspace->Hdia_inv, slot, TRUE, &slot[10], n );
+            k_dual_fsai_gather <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
+                ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
+                  workspace->d_workspace->q2, &slot[6], n );
+            k_dual_fsai_scatter <<< blocks, bs, 0, s >>>
+                ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->q2,
+                  workspace->d_workspace->p2, n );
+            k_dual_cg_dir_dev <<< blocks, bs, 0, s >>>
+                ( workspace->d_workspace->d2, workspace->d_workspace->p2,
+                  slot, &slot[6], n );
+            hipCheckError( );
+        }
+
+        sHipMemcpyAsync( h_cgs, d_cgs, sizeof(real) * (2 + 6 * (done + 1)),
+                hipMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+        hipStreamSynchronize( s );
+
+        for ( k = 0; k <= done; ++k )
+        {
+            if ( SQRT( h_cgs[2 + 6 * k + 4] ) / SQRT( h_cgs[0] ) <= tol
+                    && SQRT( h_cgs[2 + 6 * k + 5] ) / SQRT( h_cgs[1] ) <= tol )
+            {
+                need = k;
+                break;
+            }
+        }
+
+        if ( need >= 0 || done >= max_it )
+        {
+            break;
+        }
+
+        target = done + 1;
+    }
+
+    cg_chain_pred = (need >= 0) ? need : done;
+
+    if ( need < 0 )
+    {
+        fprintf( stderr, "[WARNING] p%d: dual CG convergence failed (%d iters)\n",
+                system->my_rank, done );
+        fprintf( stderr, "    [INFO] Rel. residual error for s solve: %e\n",
+                SQRT( h_cgs[2 + 6 * done + 4] ) / SQRT( h_cgs[0] ) );
+        fprintf( stderr, "    [INFO] Rel. residual error for t solve: %e\n",
+                SQRT( h_cgs[2 + 6 * done + 5] ) / SQRT( h_cgs[1] ) );
+    }
+
+    return done;
+}
+
+
 /* Dual iteration for the Preconditioned Conjugate Gradient Method
  * for QEq (2 simultaneous solves) */
 int GPU_dual_CG( reax_system const * const system,
@@ -1567,9 +2503,22 @@ int GPU_dual_CG( reax_system const * const system,
     int ret;
     rvec2 tmp, alpha, beta, r_norm, b_norm, sig_old, sig_new;
     real redux[6];
+    /* step 46: FSAI preconditioner, both systems iterate until both converge */
+    const int fsai = (gpu_fsai_on == 1 && gpu_fsai_n == system->n
+            && control->cm_solver_pre_comp_type == JACOBI_PC) ? TRUE : FALSE;
 #if defined(LOG_PERFORMANCE)
     real time;
 #endif
+
+    /* step 55: iterations chained on the device (single process, ghost
+     * entries never read, full matrix) */
+    if ( fsai == TRUE && control->nprocs == 1
+            && gpu_ghost_src_ok == TRUE
+            && (H->format == SYM_FULL_MATRIX || H->format == FULL_MATRIX) )
+    {
+        return Dual_CG_Chained( system, control, data, workspace, mpi_data,
+                H, b, tol, x, s );
+    }
 
     Dual_Sparse_MatVec( system, control, data, workspace, mpi_data,
             H, x, system->N, workspace->d_workspace->q2, s );
@@ -1585,6 +2534,18 @@ int GPU_dual_CG( reax_system const * const system,
     Update_Timing_Info( &time, &data->timing.cm_solver_vector_ops );
 #endif
 
+    if ( fsai == TRUE )
+    {
+        tmp[0] = 0.0;
+        tmp[1] = 0.0;
+        Dual_FSAI_Step( workspace, x, tmp, FALSE, system->n, redux,
+                control->gpu_block_size, s );
+        Vector_Sum_rvec2( workspace->d_workspace->d2,
+                1.0, 1.0, workspace->d_workspace->p2,
+                0.0, 0.0, workspace->d_workspace->p2, system->n, GPU_ARG );
+    }
+    else
+    {
     dual_apply_preconditioner( system, workspace, control, data, mpi_data,
             workspace->d_workspace->r2, workspace->d_workspace->q2, fresh_pre, LEFT, s );
     dual_apply_preconditioner( system, workspace, control, data, mpi_data,
@@ -1598,6 +2559,7 @@ int GPU_dual_CG( reax_system const * const system,
             workspace->d_workspace->d2, system->n, &redux[0], &redux[1], GPU_ARG );
     Dot_local_rvec2( workspace, workspace->d_workspace->d2,
             workspace->d_workspace->d2, system->n, &redux[2], &redux[3], GPU_ARG );
+    }
     Dot_local_rvec2( workspace, b, b, system->n, &redux[4], &redux[5], GPU_ARG );
 
 #if defined(LOG_PERFORMANCE)
@@ -1620,7 +2582,9 @@ int GPU_dual_CG( reax_system const * const system,
 
     for ( i = 0; i < control->cm_solver_max_iters; ++i )
     {
-        if ( r_norm[0] / b_norm[0] <= tol || r_norm[1] / b_norm[1] <= tol )
+        if ( (fsai == TRUE)
+                ? (r_norm[0] / b_norm[0] <= tol && r_norm[1] / b_norm[1] <= tol)
+                : (r_norm[0] / b_norm[0] <= tol || r_norm[1] / b_norm[1] <= tol) )
         {
             break;
         }
@@ -1651,32 +2615,47 @@ int GPU_dual_CG( reax_system const * const system,
 
         alpha[0] = sig_new[0] / tmp[0];
         alpha[1] = sig_new[1] / tmp[1];
-        Vector_Add_rvec2( x, alpha[0], alpha[1],
-                workspace->d_workspace->d2, system->n, GPU_ARG );
-        Vector_Add_rvec2( workspace->d_workspace->r2, -1.0 * alpha[0], -1.0 * alpha[1],
-                workspace->d_workspace->q2, system->n, GPU_ARG );
+        if ( fsai == TRUE )
+        {
+            Dual_FSAI_Step( workspace, x, alpha, TRUE, system->n, redux,
+                    control->gpu_block_size, s );
+        }
+        else if ( control->cm_solver_pre_comp_type == JACOBI_PC )
+        {
+            /* one kernel and one readback for the vector updates, the Jacobi
+             * preconditioner and both dot products */
+            Dual_CG_Fused_Update( workspace, x, alpha, system->n, redux,
+                    control->gpu_block_size, s );
+        }
+        else
+        {
+            Vector_Add_rvec2( x, alpha[0], alpha[1],
+                    workspace->d_workspace->d2, system->n, GPU_ARG );
+            Vector_Add_rvec2( workspace->d_workspace->r2, -1.0 * alpha[0], -1.0 * alpha[1],
+                    workspace->d_workspace->q2, system->n, GPU_ARG );
 
 #if defined(LOG_PERFORMANCE)
-        Update_Timing_Info( &time, &data->timing.cm_solver_vector_ops );
+            Update_Timing_Info( &time, &data->timing.cm_solver_vector_ops );
 #endif
 
-        dual_apply_preconditioner( system, workspace, control, data, mpi_data,
-                workspace->d_workspace->r2, workspace->d_workspace->q2, FALSE, LEFT, s );
-        dual_apply_preconditioner( system, workspace, control, data, mpi_data,
-                workspace->d_workspace->q2, workspace->d_workspace->p2, FALSE, RIGHT, s );
+            dual_apply_preconditioner( system, workspace, control, data, mpi_data,
+                    workspace->d_workspace->r2, workspace->d_workspace->q2, FALSE, LEFT, s );
+            dual_apply_preconditioner( system, workspace, control, data, mpi_data,
+                    workspace->d_workspace->q2, workspace->d_workspace->p2, FALSE, RIGHT, s );
 
 #if defined(LOG_PERFORMANCE)
-        Update_Timing_Info( &time, &data->timing.cm_solver_pre_app );
+            Update_Timing_Info( &time, &data->timing.cm_solver_pre_app );
 #endif
 
-        Dot_local_rvec2( workspace, workspace->d_workspace->r2,
-                workspace->d_workspace->p2, system->n, &redux[0], &redux[1], GPU_ARG );
-        Dot_local_rvec2( workspace, workspace->d_workspace->p2,
-                workspace->d_workspace->p2, system->n, &redux[2], &redux[3], GPU_ARG );
+            Dot_local_rvec2( workspace, workspace->d_workspace->r2,
+                    workspace->d_workspace->p2, system->n, &redux[0], &redux[1], GPU_ARG );
+            Dot_local_rvec2( workspace, workspace->d_workspace->p2,
+                    workspace->d_workspace->p2, system->n, &redux[2], &redux[3], GPU_ARG );
 
 #if defined(LOG_PERFORMANCE)
-        Update_Timing_Info( &time, &data->timing.cm_solver_vector_ops );
+            Update_Timing_Info( &time, &data->timing.cm_solver_vector_ops );
 #endif
+        }
 
         ret = MPI_Allreduce( MPI_IN_PLACE, redux, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
         Check_MPI_Error( ret, __FILE__, __LINE__ );

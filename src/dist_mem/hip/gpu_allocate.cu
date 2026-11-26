@@ -112,6 +112,32 @@ static void GPU_Reallocate_List( reax_list * const list, size_t n, size_t max_in
 }
 
 
+/* Room to grow (step 77) for the interaction lists and the charge matrix when
+ * they are reallocated in GPU_Reallocate_Part2. The size estimates change by
+ * a small fraction at every reneighboring step, and the per-atom capacities
+ * no longer match the atoms once the atoms are reordered, so a list sized to
+ * exactly the estimated total was freed and allocated again (hipFree and
+ * hipMalloc, about 1 ms each per array) on most reneighboring steps. */
+#define LIST_GROWTH (1.05)
+
+
+/* Make sure that a list has n rows and room for at least max_intrs
+ * interactions. A list that is large enough keeps its storage (the row
+ * indices are set up again by the caller in either case); otherwise it is
+ * reallocated with LIST_GROWTH room to grow. */
+static void GPU_Reserve_List( reax_list * const list, int n, int max_intrs,
+        int type )
+{
+    if ( list->allocated == TRUE && list->type == type && list->n == n
+            && list->max_intrs >= max_intrs )
+    {
+        return;
+    }
+
+    GPU_Reallocate_List( list, n, (size_t) CEIL( max_intrs * LIST_GROWTH ), type );
+}
+
+
 static void GPU_Reallocate_System_Part1( reax_system * const system,
         control_params const * const control, storage * const workspace,
         int local_cap_old )
@@ -957,7 +983,7 @@ void GPU_Reallocate_Part1( reax_system * const system,
 
     realloc = workspace->realloc;
     g = &system->my_grid;
-    renbr = (data->step - data->prev_steps) % control->reneighbor == 0 ? TRUE : FALSE;
+    renbr = IS_RENBR_STEP( control, data );
 
     /* grid */
     if ( renbr == TRUE && realloc[RE_GCELL_ATOMS] > -1 )
@@ -995,7 +1021,7 @@ void GPU_Reallocate_Part2( reax_system * const system,
 
     realloc = workspace->realloc;
     H = &workspace->d_workspace->H;
-    renbr = (data->step - data->prev_steps) % control->reneighbor == 0 ? TRUE : FALSE;
+    renbr = IS_RENBR_STEP( control, data );
 
     /* IMPORTANT: LOOSE ZONES CHECKS ARE DISABLED FOR NOW BY &&'ing with FALSE!!! */
     nflag = FALSE;
@@ -1037,7 +1063,7 @@ void GPU_Reallocate_Part2( reax_system * const system,
     /* far neighbors */
     if ( renbr == TRUE && (Nflag == TRUE || realloc[RE_FAR_NBRS] == TRUE) )
     {
-        GPU_Reallocate_List( lists[FAR_NBRS], system->total_cap,
+        GPU_Reserve_List( lists[FAR_NBRS], system->total_cap,
                 system->total_far_nbrs, TYP_FAR_NEIGHBOR );
         GPU_Init_Neighbor_Indices( system, control, lists[FAR_NBRS] );
         realloc[RE_FAR_NBRS] = FALSE;
@@ -1046,11 +1072,22 @@ void GPU_Reallocate_Part2( reax_system * const system,
     /* charge matrix */
     if ( nflag == TRUE || realloc[RE_CM] == TRUE )
     {
-        format = H->format;
+        if ( H->allocated == TRUE && H->n_max == system->local_cap
+                && H->m >= system->total_cm_entries )
+        {
+            /* large enough: keep the storage (row indices are set up again
+             * when the matrix is computed) */
+            H->n = system->n;
+        }
+        else
+        {
+            format = H->format;
 
-        GPU_Deallocate_Matrix( H );
-        GPU_Allocate_Matrix( H, system->n, system->local_cap,
-                system->total_cm_entries, format, control->gpu_streams[0] );
+            GPU_Deallocate_Matrix( H );
+            GPU_Allocate_Matrix( H, system->n, system->local_cap,
+                    (int) CEIL( system->total_cm_entries * LIST_GROWTH ),
+                    format, control->gpu_streams[0] );
+        }
 
         realloc[RE_CM] = FALSE;
     }
@@ -1058,7 +1095,7 @@ void GPU_Reallocate_Part2( reax_system * const system,
     /* bonds list */
     if ( Nflag == TRUE || realloc[RE_BONDS] == TRUE )
     {
-        GPU_Reallocate_List( lists[BONDS], system->total_cap,
+        GPU_Reserve_List( lists[BONDS], system->total_cap,
                 system->total_bonds, TYP_BOND );
 
         realloc[RE_BONDS] = FALSE;
@@ -1068,7 +1105,7 @@ void GPU_Reallocate_Part2( reax_system * const system,
     if ( system->total_H_atoms > 0 && control->hbond_cut > 0.0
             && (Nflag == TRUE || realloc[RE_HBONDS] == TRUE) )
     {
-        GPU_Reallocate_List( lists[HBONDS], system->total_cap,
+        GPU_Reserve_List( lists[HBONDS], system->total_cap,
                 system->total_hbonds, TYP_HBOND );
 
         realloc[RE_HBONDS] = FALSE;
@@ -1077,7 +1114,7 @@ void GPU_Reallocate_Part2( reax_system * const system,
     /* 3-body list */
     if ( Nflag == TRUE || realloc[RE_THBODY] == TRUE )
     {
-        GPU_Reallocate_List( lists[THREE_BODIES], system->total_thbodies_indices,
+        GPU_Reserve_List( lists[THREE_BODIES], system->total_thbodies_indices,
                 system->total_thbodies, TYP_THREE_BODY );
 
         realloc[RE_THBODY] = FALSE;

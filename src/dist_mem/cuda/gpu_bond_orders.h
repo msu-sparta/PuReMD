@@ -56,7 +56,7 @@ GPU_DEVICE static inline void GPU_Compute_BOp( reax_list bond_list, real bo_cut,
 
     /* Only dln_BOp_xx wrt. dr_i is stored here, note that
      * dln_BOp_xx/dr_i = -dln_BOp_xx/dr_j and all others are 0 */
-    rvec_Scale( BL.dln_BOp_s[btop_i], -1.0 * BL.BO_s[btop_i] * Cln_BOp_s, BL.dvec[btop_i] );
+    /* step 64: dln_BOp_s is not read by any kernel, so it is no longer written */
     rvec_Scale( BL.dln_BOp_pi[btop_i], -1.0 * BL.BO_pi[btop_i] * Cln_BOp_pi, BL.dvec[btop_i] );
     rvec_Scale( BL.dln_BOp_pi2[btop_i], -1.0 * BL.BO_pi2[btop_i] * Cln_BOp_pi2, BL.dvec[btop_i] );
 

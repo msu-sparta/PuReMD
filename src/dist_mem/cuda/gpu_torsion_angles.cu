@@ -33,6 +33,8 @@
 #include "../vector.h"
 
 #include <cub/warp/warp_reduce.cuh>
+#include <cstdlib>
+#include <cstdio>
 
 
 #define MIN_SINE (1.0e-10)
@@ -517,13 +519,22 @@ GPU_GLOBAL void k_torsion_angles_part1_opt( reax_atom const * const my_atoms,
         const reax_list bond_list, const reax_list thb_list,
         real const * const Delta_boc, real * const CdDelta,
         rvec * const f, int n, int num_atom_types, 
-        real * const e_tor_g, real * const e_con_g )
+        real * const e_tor_g, real * const e_con_g,
+        int const * const thb_total )
 {
+    /* three-body list too small (deferred size check): do nothing,
+     * the host stops the run after this step */
+    if ( *thb_total > thb_list.max_intrs )
+    {
+        return;
+    }
+
     extern __shared__ cub::WarpReduce<double>::TempStorage temp_d[];
-    int i, j, k, l, pi, pj, pk, pl, pij, plk, thread_id, warp_id, lane_id, itr;
+    int i, j, k, l, pi, pj, pk, pl, pij, plk, thread_id, warp_id, lane_id, itr, m, num_pi, num_pl;
     int type_i, type_j, type_k, type_l;
     int start_j, end_j;
     int start_pj, end_pj, start_pk, end_pk;
+    int nb, base, cnt, pre, tmp, total, nbc, bsel, off, b, eb, cb, sh;
     real Delta_j, Delta_k;
     real r_ij, r_jk, r_kl, r_li;
     real BOA_ij, BOA_jk, BOA_kl;
@@ -575,52 +586,96 @@ GPU_GLOBAL void k_torsion_angles_part1_opt( reax_atom const * const my_atoms,
         start_j = Start_Index(j, &bond_list);
         end_j = End_Index(j, &bond_list);
 
-        for ( pk = start_j; pk < end_j; ++pk )
+        nb = end_j - start_j;
+
+        /* the bonds of atom j in chunks of one warp: lane b first counts the
+         * (i, l) pairs of bond pk = start_j + base + b, then the lanes are
+         * spread over all pairs of all these bonds, so a lane is idle only
+         * in the last pass */
+        for ( base = 0; base < nb; base += warpSize )
         {
-            k = BL.nbr[pk];
-            type_k = my_atoms[k].type;
+            cnt = 0;
 
-            if ( tbp[index_tbp(type_j, type_k, num_atom_types)].fbp_cnt_jk > 0 )
+            if ( base + lane_id < nb )
             {
-                BOA_jk = BL.BO[pk] - thb_cut;
+                pk = start_j + base + lane_id;
+                k = BL.nbr[pk];
+                type_k = my_atoms[k].type;
 
-                /* see if there are any 3-body interactions involving j and k
-                 * where j is the central atom. Otherwise there is no point in
-                 * trying to form a 4-body interaction out of this neighborhood */
-                if ( my_atoms[j].orig_id < my_atoms[k].orig_id
-                        && BL.BO[pk] > thb_cut
-                        && Num_Entries(pk, &thb_list) > 0 )
+                /* j < k, and 3-body interactions exist with j and with k
+                 * as the central atom */
+                if ( tbp[index_tbp(type_j, type_k, num_atom_types)].fbp_cnt_jk > 0
+                        && my_atoms[j].orig_id < my_atoms[k].orig_id
+                        && BL.BO[pk] > thb_cut )
                 {
-                    /* pj points to j on k's list */
-                    pj = BL.sym_index[pk];
+                    cnt = Num_Entries( pk, &thb_list )
+                        * Num_Entries( BL.sym_index[pk], &thb_list );
+                }
+            }
 
-                    /* do the same check as above:
-                     * are there any 3-body interactions
-                     * involving k and j where k is the central atom */
-                    if ( Num_Entries(pj, &thb_list) > 0 )
+            /* prefix sum of the pair counts over the lanes */
+            pre = cnt;
+            for ( sh = 1; sh < warpSize; sh <<= 1 )
+            {
+                tmp = __shfl_up_sync( FULL_LANE_MASK, pre, sh );
+                if ( lane_id >= sh )
+                {
+                    pre += tmp;
+                }
+            }
+            total = __shfl_sync( FULL_LANE_MASK, pre, warpSize - 1 );
+            pre -= cnt;
+            nbc = (nb - base < warpSize) ? nb - base : warpSize;
+
+            for ( itr = 0, m = lane_id; itr < (total + warpSize - 1) / warpSize;
+                    ++itr, m += warpSize )
+            {
+                /* the bond this lane's pair m belongs to */
+                bsel = -1;
+                off = 0;
+                for ( b = 0; b < nbc; ++b )
+                {
+                    eb = __shfl_sync( FULL_LANE_MASK, pre, b );
+                    cb = __shfl_sync( FULL_LANE_MASK, cnt, b );
+                    if ( m >= eb && m < eb + cb )
                     {
-                        Delta_k = Delta_boc[k];
-                        r_jk = BL.d[pk];
-                        CdDelta_k = 0.0;
-                        Cdbopi_jk = 0.0;
-                        Cdbo_jk = 0.0;
-                        rvec_MakeZero( f_k );
+                        bsel = b;
+                        off = m - eb;
+                    }
+                }
 
-                        start_pk = Start_Index( pk, &thb_list );
-                        end_pk = End_Index( pk, &thb_list );
-                        start_pj = Start_Index( pj, &thb_list );
-                        end_pj = End_Index( pj, &thb_list );        
+                if ( bsel < 0 )
+                {
+                    continue;
+                }
 
-                        exp_tor2_jk = EXP( -p_tor2 * BOA_jk );
-                        exp_cot2_jk = EXP( -p_cot2 * SQR(BOA_jk - 1.5) );
-                        exp_tor3_DjDk = EXP( -p_tor3 * (Delta_j + Delta_k) );
-                        exp_tor4_DjDk = EXP( p_tor4  * (Delta_j + Delta_k) );
-                        exp_tor34_inv = 1.0 / (1.0 + exp_tor3_DjDk + exp_tor4_DjDk);
-                        f11_DjDk = (2.0 + exp_tor3_DjDk) * exp_tor34_inv;
+                pk = start_j + base + bsel;
+                k = BL.nbr[pk];
+                type_k = my_atoms[k].type;
+                /* pj points to j on k's list */
+                pj = BL.sym_index[pk];
+                BOA_jk = BL.BO[pk] - thb_cut;
+                Delta_k = Delta_boc[k];
+                r_jk = BL.d[pk];
+                rvec_MakeZero( f_k );
 
-                        /* pick i up from j-k interaction where j is the central atom */
-                        for ( pi = start_pk; pi < end_pk; ++pi )
-                        {
+                start_pk = Start_Index( pk, &thb_list );
+                start_pj = Start_Index( pj, &thb_list );
+                end_pj = End_Index( pj, &thb_list );
+                num_pl = end_pj - start_pj;
+
+                exp_tor2_jk = EXP( -p_tor2 * BOA_jk );
+                exp_cot2_jk = EXP( -p_cot2 * SQR(BOA_jk - 1.5) );
+                exp_tor3_DjDk = EXP( -p_tor3 * (Delta_j + Delta_k) );
+                exp_tor4_DjDk = EXP( p_tor4  * (Delta_j + Delta_k) );
+                exp_tor34_inv = 1.0 / (1.0 + exp_tor3_DjDk + exp_tor4_DjDk);
+                f11_DjDk = (2.0 + exp_tor3_DjDk) * exp_tor34_inv;
+
+                /* i from the j-k interaction where j is the central atom,
+                 * l from the j-k interaction where k is the central atom */
+                pi = start_pk + off / num_pl;
+                pl = start_pj + off % num_pl;
+
                             /* pij is pointer to i on j's bond_list */
                             pij = TBL.pthb[pi];
                             i = TBL.thb[pi];
@@ -657,7 +712,7 @@ GPU_GLOBAL void k_torsion_angles_part1_opt( reax_atom const * const my_atoms,
                                     exp_cot2_ij = EXP( -p_cot2 * SQR(BOA_ij -1.5) );
 
                                     /* pick l up from j-k interaction where k is the central atom */
-                                    for ( itr = 0, pl = start_pj + lane_id; itr < (end_pj - start_pj + warpSize - 1) / warpSize; ++itr )
+                                    /* l is fixed by this lane's (i, l) pair */
                                     {
                                         if ( pl < end_pj )
                                         {
@@ -699,10 +754,18 @@ GPU_GLOBAL void k_torsion_angles_part1_opt( reax_atom const * const my_atoms,
 
                                                 /* omega and its derivative */
 //                                                cos_omega = Calculate_Omega( BL.dvec[pij], r_ij, BL.dvec[pk],
+                                                /* angle derivatives of i-j-k (j central) and j-k-l (k central),
+                                                 * recomputed here instead of read from the three-body list */
+                                                rvec tdi, tdj, tdk, udi, udj, udk;
+                                                Calculate_dCos_Theta( BL.dvec[pk], BL.d[pk], BL.dvec[pij], BL.d[pij],
+                                                        &tdi, &tdj, &tdk );
+                                                Calculate_dCos_Theta( BL.dvec[pj], BL.d[pj], BL.dvec[plk], BL.d[plk],
+                                                        &udi, &udj, &udk );
+
                                                 omega = Calculate_Omega( BL.dvec[pij], r_ij, BL.dvec[pk], r_jk,
                                                         BL.dvec[plk], r_kl, dvec_li, r_li, TBL.theta[pi],
-                                                        TBL.dcos_di[pi], TBL.dcos_dj[pi], TBL.dcos_dk[pi],
-                                                        TBL.theta[pl], TBL.dcos_di[pl], TBL.dcos_dj[pl], TBL.dcos_dk[pl],
+                                                        tdi, tdj, tdk,
+                                                        TBL.theta[pl], udi, udj, udk,
                                                         dcos_omega_di, dcos_omega_dj, dcos_omega_dk, dcos_omega_dl );
 
                                                 cos_omega = COS( omega );
@@ -784,11 +847,11 @@ GPU_GLOBAL void k_torsion_angles_part1_opt( reax_atom const * const my_atoms,
                                                 /* end 4-body conjugation energy */
 
                                                 /* forces */
-                                                Cdbopi_jk += CEtors2;
+                                                Cdbopi_jk = CEtors2;
                                                 CdDelta_j += CEtors3;
-                                                CdDelta_k += CEtors3;
+                                                CdDelta_k = CEtors3;
                                                 Cdbo_ij += (CEtors4 + CEconj1);
-                                                Cdbo_jk += (CEtors5 + CEconj2);
+                                                Cdbo_jk = (CEtors5 + CEconj2);
 #if defined(GPU_STREAM_SINGLE_ACCUM)
                                                 atomicAdd( &BL.Cdbo[plk], CEtors6 + CEconj3 );
 #else
@@ -796,17 +859,17 @@ GPU_GLOBAL void k_torsion_angles_part1_opt( reax_atom const * const my_atoms,
 #endif
 
                                                 /* dcos_theta_ijk */
-                                                rvec_ScaledAdd( f_i, CEtors7 + CEconj4, TBL.dcos_dk[pi] );
-                                                rvec_ScaledAdd( f_j, CEtors7 + CEconj4, TBL.dcos_dj[pi] );
-                                                rvec_ScaledAdd( f_k, CEtors7 + CEconj4, TBL.dcos_di[pi] );
+                                                rvec_ScaledAdd( f_i, CEtors7 + CEconj4, tdk );
+                                                rvec_ScaledAdd( f_j, CEtors7 + CEconj4, tdj );
+                                                rvec_ScaledAdd( f_k, CEtors7 + CEconj4, tdi );
 
                                                 /* dcos_theta_jkl */
-                                                rvec_ScaledAdd( f_j, CEtors8 + CEconj5, TBL.dcos_di[pl] );
-                                                rvec_ScaledAdd( f_k, CEtors8 + CEconj5, TBL.dcos_dj[pl] );
+                                                rvec_ScaledAdd( f_j, CEtors8 + CEconj5, udi );
+                                                rvec_ScaledAdd( f_k, CEtors8 + CEconj5, udj );
 #if defined(GPU_KERNEL_ATOMIC)
-                                                atomic_rvecScaledAdd( f[l], CEtors8 + CEconj5, TBL.dcos_dk[pl] );
+                                                atomic_rvecScaledAdd( f[l], CEtors8 + CEconj5, udk );
 #else
-                                                atomic_rvecScaledAdd( BL.f_tor[plk], CEtors8 + CEconj5, TBL.dcos_dk[pl] );
+                                                atomic_rvecScaledAdd( BL.f_tor[plk], CEtors8 + CEconj5, udk );
 #endif
 
                                                 /* dcos_omega */
@@ -818,65 +881,41 @@ GPU_GLOBAL void k_torsion_angles_part1_opt( reax_atom const * const my_atoms,
 #else
                                                 atomic_rvecScaledAdd( BL.f_tor[plk], CEtors9 + CEconj6, dcos_omega_dl );
 #endif
+
+#if defined(GPU_STREAM_SINGLE_ACCUM)
+                                                atomicAdd( &BL.Cdbo[pij], Cdbo_ij );
+#else
+                                                atomicAdd( &BL.Cdbo_tor[pij], Cdbo_ij );
+#endif
+#if defined(GPU_KERNEL_ATOMIC)
+                                                atomic_rvecAdd( f[i], f_i );
+#else
+                                                atomic_rvecAdd( BL.f_tor[pij], f_i );
+#endif
+                                                /* bond j-k and atom k: one lane per torsion, so add directly */
+#if defined(GPU_STREAM_SINGLE_ACCUM)
+                                                atomicAdd( &BL.Cdbo[pk], Cdbo_jk );
+                                                atomicAdd( &BL.Cdbopi[pk], Cdbopi_jk );
+#else
+                                                atomicAdd( &BL.Cdbo_tor[pk], Cdbo_jk );
+                                                atomicAdd( &BL.Cdbopi_tor[pk], Cdbopi_jk );
+#endif
+#if defined(GPU_KERNEL_ATOMIC)
+                                                atomicAdd( &CdDelta[k], CdDelta_k );
+                                                atomic_rvecAdd( f[k], f_k );
+#else
+                                                atomicAdd( &BL.CdDelta_tor[pk], CdDelta_k );
+                                                atomic_rvecAdd( BL.f_tor[pk], f_k );
+#endif
                                             } // pl check ends
                                         }
 
-                                        pl += warpSize;
                                     } // pl loop ends
 
-                                    Cdbo_ij = cub::WarpReduce<double>(temp_d[warp_id]).Sum(Cdbo_ij);
-                                    f_i[0] = cub::WarpReduce<double>(temp_d[warp_id]).Sum(f_i[0]);
-                                    f_i[1] = cub::WarpReduce<double>(temp_d[warp_id]).Sum(f_i[1]);
-                                    f_i[2] = cub::WarpReduce<double>(temp_d[warp_id]).Sum(f_i[2]);
-
-                                    if ( lane_id == 0 )
-                                    {
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-                                        atomicAdd( &BL.Cdbo[pij], Cdbo_ij );
-#else
-                                        atomicAdd( &BL.Cdbo_tor[pij], Cdbo_ij );
-#endif
-#if defined(GPU_KERNEL_ATOMIC)
-                                        atomic_rvecAdd( f[i], f_i );
-#else
-                                        atomic_rvecAdd( BL.f_tor[pij], f_i );
-#endif
-                                    }
                                 } // pi check ends
                             }
                         } // pi loop ends
-
-                        Cdbopi_jk = cub::WarpReduce<double>(temp_d[warp_id]).Sum(Cdbopi_jk);
-                        CdDelta_k = cub::WarpReduce<double>(temp_d[warp_id]).Sum(CdDelta_k);
-                        Cdbo_jk = cub::WarpReduce<double>(temp_d[warp_id]).Sum(Cdbo_jk);
-                        f_k[0] = cub::WarpReduce<double>(temp_d[warp_id]).Sum(f_k[0]);
-                        f_k[1] = cub::WarpReduce<double>(temp_d[warp_id]).Sum(f_k[1]);
-                        f_k[2] = cub::WarpReduce<double>(temp_d[warp_id]).Sum(f_k[2]);
-
-                        if ( lane_id == 0 )
-                        {
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-                            atomicAdd( &BL.Cdbo[pk], Cdbo_jk );
-#else
-                            atomicAdd( &BL.Cdbo_tor[pk], Cdbo_jk );
-#endif
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-                            atomicAdd( &BL.Cdbopi[pk], Cdbopi_jk );
-#else
-                            BL.Cdbopi_tor[pk] = Cdbopi_jk;
-#endif
-#if defined(GPU_KERNEL_ATOMIC)
-                            atomicAdd( &CdDelta[k], CdDelta_k );
-                            atomic_rvecAdd( f[k], f_k );
-#else
-                            atomicAdd( &BL.CdDelta_tor[pk], CdDelta_k );
-                            atomic_rvecAdd( BL.f_tor[pk], f_k );
-#endif
-                        }
-                    } // k-j neighbor check ends
-                } // j<k && j-k neighbor check ends
-            }
-        } // pk loop ends
+        } // bond chunk loop ends
 
         CdDelta_j = cub::WarpReduce<double>(temp_d[warp_id]).Sum(CdDelta_j);
         f_j[0] = cub::WarpReduce<double>(temp_d[warp_id]).Sum(f_j[0]);
@@ -906,6 +945,408 @@ GPU_GLOBAL void k_torsion_angles_part1_opt( reax_atom const * const my_atoms,
 
 #undef BL
 }
+
+
+#if defined(GPU_KERNEL_ATOMIC) && !defined(GPU_STREAM_SINGLE_ACCUM) && !defined(GPU_ATOMIC_EV)
+GPU_DEVICE static inline int Tor_Owner_Lane( int excl, int t )
+{
+    int lo, step, e;
+
+    /* largest lane s with excl_s <= t (excl is nondecreasing over the lanes) */
+    lo = 0;
+    for ( step = WARP_SIZE / 2; step > 0; step >>= 1 )
+    {
+        e = __shfl_sync( FULL_LANE_MASK, excl, lo + step );
+        if ( e <= t )
+        {
+            lo += step;
+        }
+    }
+
+    return lo;
+}
+
+
+/* List part of the packed torsion kernels: one warp per atom j. The torsions that
+ * pass all cutoffs are appended to a packed record array (j, pk, pi, pl);
+ * k_torsion_angles_quads then computes them with one thread per torsion, so that
+ * no lane idles through the torsion math. The warp walks the (bond j-k, row i,
+ * column l) triples of atom j with all lanes busy: the pair counts of the bonds
+ * are joined by a warp scan and each lane takes one triple per round (owner bond
+ * found by Tor_Owner_Lane, step 69). With rec_cap = 0 the kernel only counts. */
+GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
+        single_body_parameters const * const sbp, two_body_parameters const * const tbp,
+        three_body_header const * const thbh, four_body_header const * const fbph,
+        real thb_cut, const reax_list bond_list, const reax_list thb_list,
+        int n, int num_atom_types, real * const e_tor_g, real * const e_con_g,
+        int const * const thb_total, int * const rec_cnt, int * const rec_j,
+        int * const rec_pk, int * const rec_pi, int * const rec_pl, int rec_cap )
+{
+#define BL (bond_list.bond_list_gpu)
+#define TBL (thb_list.three_body_list_gpu)
+    /* three-body list too small (deferred size check): do nothing,
+     * the host stops the run after this step */
+    if ( *thb_total > thb_list.max_intrs )
+    {
+        return;
+    }
+
+    const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int j = thread_id / warpSize;
+
+    if ( j >= n )
+    {
+        return;
+    }
+
+    const int lane_id = thread_id % warpSize;
+
+    /* per-atom energies are summed by the torsion kernel with atomic adds */
+    if ( lane_id == 0 )
+    {
+        e_tor_g[j] = 0.0;
+        e_con_g[j] = 0.0;
+    }
+
+    const int type_j = my_atoms[j].type;
+
+    if ( sbp[type_j].fbp_cnt_j <= 0 )
+    {
+        return;
+    }
+
+    const int start_j = Start_Index( j, &bond_list );
+    const int nb = End_Index( j, &bond_list ) - start_j;
+
+    for ( int base = 0; base < nb; base += warpSize )
+    {
+        int pk = 0, np_i = 0, np_l = 0, start_pk = 0, start_pj = 0, type_k = 0;
+
+        if ( base + lane_id < nb )
+        {
+            pk = start_j + base + lane_id;
+            const int k = BL.nbr[pk];
+            type_k = my_atoms[k].type;
+
+            /* j < k, and 3-body interactions exist with j and with k
+             * as the central atom */
+            if ( tbp[index_tbp(type_j, type_k, num_atom_types)].fbp_cnt_jk > 0
+                    && my_atoms[j].orig_id < my_atoms[k].orig_id
+                    && BL.BO[pk] > thb_cut )
+            {
+                const int pj = BL.sym_index[pk];
+
+                start_pk = Start_Index( pk, &thb_list );
+                np_i = Num_Entries( pk, &thb_list );
+                start_pj = Start_Index( pj, &thb_list );
+                np_l = Num_Entries( pj, &thb_list );
+                if ( np_l <= 0 )
+                {
+                    np_i = 0;
+                }
+            }
+        }
+
+        /* join the pair counts of the bonds of this round */
+        const int cnt = np_i * np_l;
+        int incl = cnt;
+        for ( int s = 1; s < WARP_SIZE; s <<= 1 )
+        {
+            const int v = __shfl_up_sync( FULL_LANE_MASK, incl, s );
+            if ( lane_id >= s )
+            {
+                incl += v;
+            }
+        }
+        const int excl = incl - cnt;
+        const int total = __shfl_sync( FULL_LANE_MASK, incl, WARP_SIZE - 1 );
+
+        for ( int t0 = 0; t0 < total; t0 += WARP_SIZE )
+        {
+            const int t = t0 + lane_id;
+            const int src = Tor_Owner_Lane( excl, t );
+            const int o_pk = __shfl_sync( FULL_LANE_MASK, pk, src );
+            const int o_np_l = __shfl_sync( FULL_LANE_MASK, np_l, src );
+            const int o_start_pk = __shfl_sync( FULL_LANE_MASK, start_pk, src );
+            const int o_start_pj = __shfl_sync( FULL_LANE_MASK, start_pj, src );
+            const int o_type_k = __shfl_sync( FULL_LANE_MASK, type_k, src );
+            const int o_excl = __shfl_sync( FULL_LANE_MASK, excl, src );
+            int hit = 0, pi = 0, pl = 0;
+
+            if ( t < total )
+            {
+                const int r = t - o_excl;
+                const int ci = r / o_np_l;
+                const int cl = r - ci * o_np_l;
+
+                pi = o_start_pk + ci;
+                /* pij is pointer to i on j's bond_list */
+                const int pij = TBL.pthb[pi];
+                const int i = TBL.thb[pi];
+                const int type_i = my_atoms[i].type;
+
+                if ( thbh[index_thbp(type_i, type_j, o_type_k, num_atom_types)].fbp_cnt_ijk > 0
+                        && BL.BO[pij] > thb_cut )
+                {
+                    pl = o_start_pj + cl;
+                    const int l = TBL.thb[pl];
+                    /* a pointer to l on k's bond_list! */
+                    const int plk = TBL.pthb[pl];
+                    const int type_l = my_atoms[l].type;
+
+                    if ( i != l
+                            && fbph[ index_fbp(type_i, type_j, o_type_k, type_l, num_atom_types) ].cnt > 0
+                            && BL.BO[plk] > thb_cut
+                            && BL.BO[pij] * BL.BO[o_pk] * BL.BO[plk] > thb_cut )
+                    {
+                        hit = 1;
+                    }
+                }
+            }
+
+            const lane_mask_t en = __ballot_sync( FULL_LANE_MASK, hit == 1 );
+
+            if ( en != 0 )
+            {
+                int slot = 0;
+
+                if ( lane_id == 0 )
+                {
+                    slot = atomicAdd( rec_cnt, LANE_POPC( en ) );
+                }
+                slot = __shfl_sync( FULL_LANE_MASK, slot, 0 );
+
+                if ( hit == 1 )
+                {
+                    const int r = slot + LANE_POPC( en & LANE_LT_MASK( lane_id ) );
+
+                    if ( r < rec_cap )
+                    {
+                        rec_j[r] = j;
+                        rec_pk[r] = o_pk;
+                        rec_pi[r] = pi;
+                        rec_pl[r] = pl;
+                    }
+                }
+            }
+        }
+    }
+#undef BL
+}
+
+
+/* Energy and forces of the torsions recorded by k_torsion_angles_list, one thread
+ * per torsion; all sums go through atomic adds. */
+#ifndef LB_TORQ
+#define LB_TORQ (2)
+#endif
+
+GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_TORQ) k_torsion_angles_quads( reax_atom const * const my_atoms,
+        real const * const gp_l, four_body_header const * const fbph, real thb_cut,
+        const reax_list bond_list, const reax_list thb_list,
+        real const * const Delta_boc, real * const CdDelta, rvec * const f,
+        int num_atom_types, real * const e_tor_g, real * const e_con_g,
+        int const * const rec_cnt, int const * const rec_j, int const * const rec_pk,
+        int const * const rec_pi, int const * const rec_pl, int rec_cap, int nthreads )
+{
+#define BL (bond_list.bond_list_gpu)
+#define TBL (thb_list.three_body_list_gpu)
+    const int nrec = (*rec_cnt < rec_cap) ? *rec_cnt : rec_cap;
+    real const p_tor2 = gp_l[23];
+    real const p_tor3 = gp_l[24];
+    real const p_tor4 = gp_l[25];
+    real const p_cot2 = gp_l[27];
+
+    for ( int r = blockIdx.x * blockDim.x + threadIdx.x; r < nrec; r += nthreads )
+    {
+        const int j = rec_j[r];
+        const int pk = rec_pk[r];
+        const int pi = rec_pi[r];
+        const int pl = rec_pl[r];
+        const int k = BL.nbr[pk];
+        /* pj points to j on k's list */
+        const int pj = BL.sym_index[pk];
+        /* pij is pointer to i on j's bond_list, plk to l on k's bond_list */
+        const int pij = TBL.pthb[pi];
+        const int i = TBL.thb[pi];
+        const int plk = TBL.pthb[pl];
+        const int l = TBL.thb[pl];
+        const int type_i = my_atoms[i].type;
+        const int type_j = my_atoms[j].type;
+        const int type_k = my_atoms[k].type;
+        const int type_l = my_atoms[l].type;
+        four_body_parameters const * const fbp = &fbph[
+            index_fbp(type_i, type_j, type_k, type_l, num_atom_types) ].prm[0];
+        const real BOA_jk = BL.BO[pk] - thb_cut;
+        const real BOA_ij = BL.BO[pij] - thb_cut;
+        const real BOA_kl = BL.BO[plk] - thb_cut;
+        const real Delta_j = Delta_boc[j];
+        const real Delta_k = Delta_boc[k];
+        const real r_jk = BL.d[pk];
+        const real r_ij = BL.d[pij];
+        const real r_kl = BL.d[plk];
+        real tan_ijk_i, tan_jkl_i;
+        rvec dvec_li, f_i, f_j, f_k, f_l;
+        rvec dcos_omega_di, dcos_omega_dj, dcos_omega_dk, dcos_omega_dl;
+
+        const real exp_tor2_jk = EXP( -p_tor2 * BOA_jk );
+        const real exp_cot2_jk = EXP( -p_cot2 * SQR(BOA_jk - 1.5) );
+        const real exp_tor3_DjDk = EXP( -p_tor3 * (Delta_j + Delta_k) );
+        const real exp_tor4_DjDk = EXP( p_tor4  * (Delta_j + Delta_k) );
+        const real exp_tor34_inv = 1.0 / (1.0 + exp_tor3_DjDk + exp_tor4_DjDk);
+        const real f11_DjDk = (2.0 + exp_tor3_DjDk) * exp_tor34_inv;
+
+        const real theta_ijk = TBL.theta[pi];
+        const real sin_ijk = SIN( theta_ijk );
+        const real cos_ijk = COS( theta_ijk );
+        if ( sin_ijk >= 0.0 && sin_ijk <= MIN_SINE )
+        {
+            tan_ijk_i = cos_ijk / MIN_SINE;
+        }
+        else if ( sin_ijk <= 0.0 && sin_ijk >= -MIN_SINE )
+        {
+            tan_ijk_i = cos_ijk / -MIN_SINE;
+        }
+        else
+        {
+            tan_ijk_i = cos_ijk / sin_ijk;
+        }
+
+        const real exp_tor2_ij = EXP( -p_tor2 * BOA_ij );
+        const real exp_cot2_ij = EXP( -p_cot2 * SQR(BOA_ij -1.5) );
+
+        const real theta_jkl = TBL.theta[pl];
+        const real sin_jkl = SIN( theta_jkl );
+        const real cos_jkl = COS( theta_jkl );
+        if ( sin_jkl >= 0.0 && sin_jkl <= MIN_SINE )
+        {
+            tan_jkl_i = cos_jkl / MIN_SINE;
+        }
+        else if ( sin_jkl <= 0.0 && sin_jkl >= -MIN_SINE )
+        {
+            tan_jkl_i = cos_jkl / -MIN_SINE;
+        }
+        else
+        {
+            tan_jkl_i = cos_jkl / sin_jkl;
+        }
+
+        rvec_ScaledSum( dvec_li, 1.0, my_atoms[i].x,
+                -1.0, my_atoms[l].x );
+        const real r_li = norm3d( dvec_li[0], dvec_li[1], dvec_li[2] );
+
+        /* omega and its derivative; the angle derivatives of i-j-k (j central) and
+         * j-k-l (k central) are recomputed here instead of read from the three-body list */
+        rvec tdi, tdj, tdk, udi, udj, udk;
+        Calculate_dCos_Theta( BL.dvec[pk], BL.d[pk], BL.dvec[pij], BL.d[pij],
+                &tdi, &tdj, &tdk );
+        Calculate_dCos_Theta( BL.dvec[pj], BL.d[pj], BL.dvec[plk], BL.d[plk],
+                &udi, &udj, &udk );
+        const real omega = Calculate_Omega( BL.dvec[pij], r_ij, BL.dvec[pk], r_jk,
+                BL.dvec[plk], r_kl, dvec_li, r_li, theta_ijk,
+                tdi, tdj, tdk,
+                theta_jkl, udi, udj, udk,
+                dcos_omega_di, dcos_omega_dj, dcos_omega_dk, dcos_omega_dl );
+        const real cos_omega = COS( omega );
+        const real cos2omega = COS( 2.0 * omega );
+        const real cos3omega = COS( 3.0 * omega );
+
+        /* torsion energy */
+        const real exp_tor1 = EXP( fbp->p_tor1
+                * SQR(2.0 - BL.BO_pi[pk] - f11_DjDk) );
+        const real exp_tor2_kl = EXP( -p_tor2 * BOA_kl );
+        const real exp_cot2_kl = EXP( -p_cot2 * SQR(BOA_kl - 1.5) );
+        const real fn10 = (1.0 - exp_tor2_ij) * (1.0 - exp_tor2_jk) *
+            (1.0 - exp_tor2_kl);
+
+        const real CV = 0.5 * ( fbp->V1 * (1.0 + cos_omega)
+                + fbp->V2 * exp_tor1 * (1.0 - cos2omega)
+                + fbp->V3 * (1.0 + cos3omega) );
+
+        const real e_tor_ = fn10 * sin_ijk * sin_jkl * CV;
+
+        const real dfn11 = (-p_tor3 * exp_tor3_DjDk
+                + (p_tor3 * exp_tor3_DjDk - p_tor4 * exp_tor4_DjDk)
+                * (2.0 + exp_tor3_DjDk) * exp_tor34_inv) * exp_tor34_inv;
+
+        const real CEtors1 = sin_ijk * sin_jkl * CV;
+
+        const real CEtors2 = -fn10 * 2.0 * fbp->p_tor1 * fbp->V2 * exp_tor1
+            * (2.0 - BL.BO_pi[pk] - f11_DjDk)
+            * (1.0 - SQR(cos_omega)) * sin_ijk * sin_jkl;
+        const real CEtors3 = CEtors2 * dfn11;
+
+        const real CEtors4 = CEtors1 * p_tor2 * exp_tor2_ij
+            * (1.0 - exp_tor2_jk) * (1.0 - exp_tor2_kl);
+        const real CEtors5 = CEtors1 * p_tor2 * (1.0 - exp_tor2_ij)
+            * exp_tor2_jk * (1.0 - exp_tor2_kl);
+        const real CEtors6 = CEtors1 * p_tor2 * (1.0 - exp_tor2_ij)
+            * (1.0 - exp_tor2_jk) * exp_tor2_kl;
+
+        const real cmn = -fn10 * CV;
+        const real CEtors7 = cmn * sin_jkl * tan_ijk_i;
+        const real CEtors8 = cmn * sin_ijk * tan_jkl_i;
+        const real CEtors9 = fn10 * sin_ijk * sin_jkl
+            * (0.5 * fbp->V1 - 2.0 * fbp->V2 * exp_tor1 * cos_omega
+                    + 1.5 * fbp->V3 * (cos2omega + 2.0 * SQR(cos_omega)));
+
+        /* 4-body conjugation energy */
+        const real fn12 = exp_cot2_ij * exp_cot2_jk * exp_cot2_kl;
+        const real e_con_ = fbp->p_cot1 * fn12
+            * (1.0 + (SQR(cos_omega) - 1.0) * sin_ijk * sin_jkl);
+
+        const real Cconj = -2.0 * fn12 * fbp->p_cot1 * p_cot2
+            * (1.0 + (SQR(cos_omega) - 1.0) * sin_ijk * sin_jkl);
+
+        const real CEconj1 = Cconj * (BOA_ij - 1.5);
+        const real CEconj2 = Cconj * (BOA_jk - 1.5);
+        const real CEconj3 = Cconj * (BOA_kl - 1.5);
+
+        const real CEconj4 = -fbp->p_cot1 * fn12
+            * (SQR(cos_omega) - 1.0) * sin_jkl * tan_ijk_i;
+        const real CEconj5 = -fbp->p_cot1 * fn12
+            * (SQR(cos_omega) - 1.0) * sin_ijk * tan_jkl_i;
+        const real CEconj6 = 2.0 * fbp->p_cot1 * fn12
+            * cos_omega * sin_ijk * sin_jkl;
+
+        /* forces */
+        rvec_MakeZero( f_i );
+        rvec_MakeZero( f_j );
+        rvec_MakeZero( f_k );
+        rvec_MakeZero( f_l );
+
+        /* dcos_theta_ijk */
+        rvec_ScaledAdd( f_i, CEtors7 + CEconj4, tdk );
+        rvec_ScaledAdd( f_j, CEtors7 + CEconj4, tdj );
+        rvec_ScaledAdd( f_k, CEtors7 + CEconj4, tdi );
+
+        /* dcos_theta_jkl */
+        rvec_ScaledAdd( f_j, CEtors8 + CEconj5, udi );
+        rvec_ScaledAdd( f_k, CEtors8 + CEconj5, udj );
+        rvec_ScaledAdd( f_l, CEtors8 + CEconj5, udk );
+
+        /* dcos_omega */
+        rvec_ScaledAdd( f_i, CEtors9 + CEconj6, dcos_omega_di );
+        rvec_ScaledAdd( f_j, CEtors9 + CEconj6, dcos_omega_dj );
+        rvec_ScaledAdd( f_k, CEtors9 + CEconj6, dcos_omega_dk );
+        rvec_ScaledAdd( f_l, CEtors9 + CEconj6, dcos_omega_dl );
+
+        atomicAdd( &BL.Cdbopi_tor[pk], CEtors2 );
+        atomicAdd( &CdDelta[j], CEtors3 );
+        atomicAdd( &CdDelta[k], CEtors3 );
+        atomicAdd( &BL.Cdbo_tor[pij], CEtors4 + CEconj1 );
+        atomicAdd( &BL.Cdbo_tor[pk], CEtors5 + CEconj2 );
+        atomicAdd( &BL.Cdbo_tor[plk], CEtors6 + CEconj3 );
+        atomic_rvecAdd( f[i], f_i );
+        atomic_rvecAdd( f[j], f_j );
+        atomic_rvecAdd( f[k], f_k );
+        atomic_rvecAdd( f[l], f_l );
+        atomicAdd( &e_tor_g[j], e_tor_ );
+        atomicAdd( &e_con_g[j], e_con_ );
+    }
+#undef BL
+}
+#endif
 
 
 GPU_GLOBAL void k_torsion_angles_virial_part1( reax_atom const * const my_atoms,
@@ -1324,6 +1765,20 @@ GPU_GLOBAL void k_torsion_angles_part2( real * const CdDelta, rvec * const f,
 #endif
 
 
+/* packed torsion kernels (atomic-accumulation builds) */
+static int tor_rec_cap = 0;
+static int *d_tor_cnt = NULL;
+static int *tor_cnt_pinned = NULL;
+static int *d_tor_rec_j = NULL;
+static size_t tor_rec_j_size = 0;
+static int *d_tor_rec_pk = NULL;
+static size_t tor_rec_pk_size = 0;
+static int *d_tor_rec_pi = NULL;
+static size_t tor_rec_pi_size = 0;
+static int *d_tor_rec_pl = NULL;
+static size_t tor_rec_pl_size = 0;
+
+
 void GPU_Compute_Torsion_Angles( reax_system const * const system,
         control_params const * const control, simulation_data * const data,
         storage * const workspace, reax_list **lists,
@@ -1386,25 +1841,107 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
 //#endif
 //            );
 
-        k_torsion_angles_part1_opt <<< control->blocks_warp_n, control->gpu_block_size,
-                                   sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                   control->gpu_streams[3] >>>
-            ( system->d_my_atoms, system->reax_param.gp.d_l, system->reax_param.d_sbp,
-              system->reax_param.d_tbp, system->reax_param.d_thbp, system->reax_param.d_fbp,
-              control->thb_cut, *(lists[BONDS]), *(lists[THREE_BODIES]),
-              workspace->d_workspace->Delta_boc,
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-              workspace->d_workspace->CdDelta, workspace->d_workspace->f,
+#if defined(GPU_KERNEL_ATOMIC) && !defined(GPU_STREAM_SINGLE_ACCUM) && !defined(GPU_ATOMIC_EV)
+        if ( d_tor_cnt == NULL )
+        {
+            sCudaMalloc( (void **) &d_tor_cnt, sizeof(int), __FILE__, __LINE__ );
+            cudaHostAlloc( (void **) &tor_cnt_pinned, sizeof(int), cudaHostAllocPortable );
+            cudaCheckError( );
+            *tor_cnt_pinned = -1;
+        }
+
+        {
+            /* packed torsion kernels: the list kernel records the torsions that pass all
+             * cutoffs, the second kernel computes them with one thread per torsion */
+            int nthreads, blocks_rec, pass, need;
+
+            /* the number of torsions of this step is known only on the device. The record
+             * arrays are sized from the count of the previous step (copied back without
+             * waiting) with 50% room; on the first step, or if the previous step did not
+             * fit, the list kernel first only counts and the host waits for the count */
+            need = (*tor_cnt_pinned < 0 || *tor_cnt_pinned > tor_rec_cap) ? 1 : 0;
+            if ( need == 0 && (int) (1.3 * (real) *tor_cnt_pinned) + 1024 > tor_rec_cap )
+            {
+                tor_rec_cap = (int) (1.5 * (real) *tor_cnt_pinned) + 4096;
+            }
+
+            for ( pass = (need == 1) ? 0 : 1; pass < 2; ++pass )
+            {
+                if ( pass == 1 )
+                {
+                    sCudaCheckMalloc( (void **) &d_tor_rec_j, &tor_rec_j_size,
+                            sizeof(int) * tor_rec_cap, __FILE__, __LINE__ );
+                    sCudaCheckMalloc( (void **) &d_tor_rec_pk, &tor_rec_pk_size,
+                            sizeof(int) * tor_rec_cap, __FILE__, __LINE__ );
+                    sCudaCheckMalloc( (void **) &d_tor_rec_pi, &tor_rec_pi_size,
+                            sizeof(int) * tor_rec_cap, __FILE__, __LINE__ );
+                    sCudaCheckMalloc( (void **) &d_tor_rec_pl, &tor_rec_pl_size,
+                            sizeof(int) * tor_rec_cap, __FILE__, __LINE__ );
+                }
+
+                sCudaMemsetAsync( d_tor_cnt, 0, sizeof(int),
+                        control->gpu_streams[3], __FILE__, __LINE__ );
+
+                k_torsion_angles_list <<< control->blocks_warp_n, control->gpu_block_size,
+                                        0, control->gpu_streams[3] >>>
+                    ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_tbp,
+                      system->reax_param.d_thbp, system->reax_param.d_fbp,
+                      control->thb_cut, *(lists[BONDS]), *(lists[THREE_BODIES]),
+                      system->n, system->reax_param.num_atom_types, spad, &spad[system->n],
+                      system->d_total_thbodies, d_tor_cnt, d_tor_rec_j, d_tor_rec_pk,
+                      d_tor_rec_pi, d_tor_rec_pl, (pass == 1) ? tor_rec_cap : 0 );
+                cudaCheckError( );
+
+                if ( pass == 0 )
+                {
+                    sCudaMemcpyAsync( tor_cnt_pinned, d_tor_cnt, sizeof(int),
+                            cudaMemcpyDeviceToHost, control->gpu_streams[3], __FILE__, __LINE__ );
+                    cudaStreamSynchronize( control->gpu_streams[3] );
+                    tor_rec_cap = (int) (1.5 * (real) *tor_cnt_pinned) + 4096;
+                }
+            }
+
+            nthreads = (int) (1.1 * (real) *tor_cnt_pinned) + 1024;
+            blocks_rec = (nthreads + control->gpu_block_size - 1) / control->gpu_block_size;
+            nthreads = blocks_rec * control->gpu_block_size;
+
+            k_torsion_angles_quads <<< blocks_rec, control->gpu_block_size,
+                                   0, control->gpu_streams[3] >>>
+                ( system->d_my_atoms, system->reax_param.gp.d_l, system->reax_param.d_fbp,
+                  control->thb_cut, *(lists[BONDS]), *(lists[THREE_BODIES]),
+                  workspace->d_workspace->Delta_boc,
+                  workspace->d_workspace->CdDelta_tor, workspace->d_workspace->f_tor,
+                  system->reax_param.num_atom_types, spad, &spad[system->n],
+                  d_tor_cnt, d_tor_rec_j, d_tor_rec_pk, d_tor_rec_pi, d_tor_rec_pl,
+                  tor_rec_cap, nthreads );
+            cudaCheckError( );
+
+            sCudaMemcpyAsync( tor_cnt_pinned, d_tor_cnt, sizeof(int),
+                    cudaMemcpyDeviceToHost, control->gpu_streams[3], __FILE__, __LINE__ );
+        }
 #else
-              workspace->d_workspace->CdDelta_tor, workspace->d_workspace->f_tor,
+        {
+            k_torsion_angles_part1_opt <<< control->blocks_warp_n, control->gpu_block_size,
+                                       sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                                       control->gpu_streams[3] >>>
+                ( system->d_my_atoms, system->reax_param.gp.d_l, system->reax_param.d_sbp,
+                  system->reax_param.d_tbp, system->reax_param.d_thbp, system->reax_param.d_fbp,
+                  control->thb_cut, *(lists[BONDS]), *(lists[THREE_BODIES]),
+                  workspace->d_workspace->Delta_boc,
+    #if defined(GPU_STREAM_SINGLE_ACCUM)
+                  workspace->d_workspace->CdDelta, workspace->d_workspace->f,
+    #else
+                  workspace->d_workspace->CdDelta_tor, workspace->d_workspace->f_tor,
+    #endif
+                  system->n, system->reax_param.num_atom_types, 
+    #if defined(GPU_ATOMIC_EV)
+                  &data->d_my_en[E_TOR], &data->d_my_en[E_CON]
+    #else
+                  spad, &spad[system->n]
+    #endif
+                  , system->d_total_thbodies );
+        }
 #endif
-              system->n, system->reax_param.num_atom_types, 
-#if defined(GPU_ATOMIC_EV)
-              &data->d_my_en[E_TOR], &data->d_my_en[E_CON]
-#else
-              spad, &spad[system->n]
-#endif
-            );
 
 //        k_torsion_angles_part1_no_cache_opt <<< control->blocks_warp_n, control->gpu_block_size,
 //                                   sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),

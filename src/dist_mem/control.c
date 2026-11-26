@@ -73,6 +73,19 @@ void Read_Control_File( const char * const control_file, control_params * const 
     out_control->energy_update_freq = 1;
 
     control->reneighbor = 1;
+    control->reneighbor_disp = 1;
+    control->bond_cand = 1;
+    control->bond_cand_skin = 0.5;
+    control->vdw_cand = 1;
+    control->dist_otf = 1;
+    control->hbond_cand = 1;
+    control->nonb_single = 0;
+    control->cm_single = 0;
+    control->qeq_fsai = 1;
+    control->fsai_rcut = 4.5;
+    control->fsai_k = 32;
+    control->fsai_every = 0;
+    control->renbr_now = TRUE;
     control->bond_cut = 5.0;
     control->vlist_cut = control->nonb_cut;
     control->bg_cut = 0.3;
@@ -278,6 +291,66 @@ void Read_Control_File( const char * const control_file, control_params * const 
             {
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
                 out_control->energy_update_freq = ival;
+            }
+            else if ( strncmp(tmp[0], "qeq_fsai", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->qeq_fsai = ival;
+            }
+            else if ( strncmp(tmp[0], "fsai_rcut", MAX_LINE) == 0 )
+            {
+                val = sstrtod( tmp[1], __FILE__, __LINE__ );
+                control->fsai_rcut = val;
+            }
+            else if ( strncmp(tmp[0], "fsai_k", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->fsai_k = ival;
+            }
+            else if ( strncmp(tmp[0], "fsai_every", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->fsai_every = ival;
+            }
+            else if ( strncmp(tmp[0], "vdw_cand", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->vdw_cand = ival;
+            }
+            else if ( strncmp(tmp[0], "dist_otf", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->dist_otf = ival;
+            }
+            else if ( strncmp(tmp[0], "cm_single", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->cm_single = ival;
+            }
+            else if ( strncmp(tmp[0], "nonb_single", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->nonb_single = ival;
+            }
+            else if ( strncmp(tmp[0], "hbond_cand", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->hbond_cand = ival;
+            }
+            else if ( strncmp(tmp[0], "bond_cand_skin", MAX_LINE) == 0 )
+            {
+                val = sstrtod( tmp[1], __FILE__, __LINE__ );
+                control->bond_cand_skin = val;
+            }
+            else if ( strncmp(tmp[0], "bond_cand", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->bond_cand = ival;
+            }
+            else if ( strncmp(tmp[0], "reneighbor_disp", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->reneighbor_disp = ival;
             }
             else if ( strncmp(tmp[0], "reneighbor", MAX_LINE) == 0 )
             {

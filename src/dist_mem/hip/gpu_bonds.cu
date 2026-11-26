@@ -151,7 +151,12 @@ GPU_GLOBAL void k_bonds( reax_atom const * const my_atoms, real const * const gp
 }
 
 
-GPU_GLOBAL void k_bonds_opt( reax_atom const * const my_atoms, real const * const gp_l, 
+/* step 59: register cap through launch bounds (blocks of at most
+ * GPU_BLOCK_SIZE threads, LB_BONDS blocks per SM) */
+#ifndef LB_BONDS
+#define LB_BONDS (5)
+#endif
+GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS) k_bonds_opt( reax_atom const * const my_atoms, real const * const gp_l, 
         single_body_parameters const * const sbp, two_body_parameters const * const tbp, 
         real const * const total_bond_order, real const * const Delta, real * const CdDelta,
         reax_list bond_list, int n, int num_atom_types, real *e_bond_g )
