@@ -1150,11 +1150,19 @@ static void GPU_Save_Reference_Positions( reax_system const * const system,
 static int GPU_Displacement_Exceeded( reax_system const * const system,
         control_params const * const control )
 {
-    int flag[2], bchk;
+    int flag[2], bchk, exceeded, ret;
     real half_skin;
 
+    /* mgpu fix: with several ranks the rebuild decision must be the same on
+     * every rank (a rebuild step exchanges atoms between all ranks), so the
+     * local decision is reduced over all ranks */
     if ( xref_n != system->n ) {
-        return TRUE;
+        exceeded = TRUE;
+        if ( control->nprocs > 1 ) {
+            ret = MPI_Allreduce( MPI_IN_PLACE, &exceeded, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        return exceeded;
     }
 
     flag[0] = 0;
@@ -1178,7 +1186,13 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
 
     gpu_bond_cand_host_flag = (bchk == TRUE) ? ((flag[1] != 0) ? 1 : 0) : -1;
 
-    return (flag[0] != 0) ? TRUE : FALSE;
+    exceeded = (flag[0] != 0) ? TRUE : FALSE;
+    if ( control->nprocs > 1 ) {
+        ret = MPI_Allreduce( MPI_IN_PLACE, &exceeded, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+    }
+
+    return exceeded;
 }
 
 
