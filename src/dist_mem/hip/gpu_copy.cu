@@ -1108,3 +1108,147 @@ extern "C" void GPU_Fsai_Src_Setup( reax_system const * const system,
 
     gpu_fsai_src_ok = TRUE;
 }
+
+
+/*****************************************************************************
+ * mgpu step 3a: halo Coll of an rvec2 vector (FSAI across ranks) and the switch.
+ *****************************************************************************/
+int gpu_fsai_xr = FALSE;
+
+
+extern "C" int GPU_Fsai_Cross_Rank( control_params const * const control )
+{
+    static int enabled = -1;
+    char const *e;
+
+    if ( enabled < 0 )
+    {
+        e = getenv( "PUREMD_FSAI_XRANK" );
+        enabled = (e == NULL || atoi( e ) != 0) ? 1 : 0;
+    }
+
+    return (enabled == 1 && control->nprocs > 1 && gpu_halo_ok == TRUE) ? TRUE : FALSE;
+}
+
+
+GPU_GLOBAL void k_halo_add_rvec2( rvec2 * const p, rvec2 const * const buf,
+        int const * const index, int k )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        p[index[i]][0] += buf[i][0];
+        p[index[i]][1] += buf[i][1];
+    }
+}
+
+
+GPU_GLOBAL void k_halo_self_add_rvec2( rvec2 * const p, int const * const index,
+        int str, int k )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        p[index[i]][0] += p[str + i][0];
+        p[index[i]][1] += p[str + i][1];
+    }
+}
+
+
+/* Coll of an rvec2 vector on the device (same order as Coll)
+ *
+ * returns: TRUE if the ghost entries were folded into their owners */
+extern "C" int GPU_Halo_Coll_Rvec2( reax_system const * const system,
+        mpi_datatypes * const mpi_data, rvec2 * const p, int block_size,
+        hipStream_t s )
+{
+    int d, k, dir, ret, nreq, blocks;
+    size_t const es = sizeof(rvec2);
+    MPI_Request req[4];
+    MPI_Comm const comm = mpi_data->comm_mesh3D;
+
+    if ( gpu_halo_ok == FALSE )
+    {
+        return FALSE;
+    }
+
+    for ( d = 2; d >= 0; --d )
+    {
+        if ( halo_self[2 * d] == TRUE )
+        {
+            for ( k = 0; k < 2; ++k )
+            {
+                int src = 2 * d + 1 - k;
+
+                if ( halo_scnt[src] > 0 )
+                {
+                    blocks = (halo_scnt[src] + block_size - 1) / block_size;
+                    k_halo_self_add_rvec2 <<< blocks, block_size, 0, s >>>
+                        ( p, halo_idx[src], halo_rstr[2 * d + k], halo_scnt[src] );
+                    hipCheckError( );
+                }
+            }
+            continue;
+        }
+
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            Halo_Grow_Device( &halo_drbuf[dir], &halo_drbuf_size[dir], es * (halo_scnt[dir] + 1) );
+            if ( halo_cuda_aware == 0 )
+            {
+                Halo_Grow_Host( &halo_hsbuf[dir], &halo_hsbuf_size[dir], es * (halo_rcnt[dir] + 1) );
+                Halo_Grow_Host( &halo_hrbuf[dir], &halo_hrbuf_size[dir], es * (halo_scnt[dir] + 1) );
+                if ( halo_rcnt[dir] > 0 )
+                {
+                    hipMemcpyAsync( halo_hsbuf[dir], &p[halo_rstr[dir]], es * halo_rcnt[dir],
+                            hipMemcpyDeviceToHost, s );
+                }
+            }
+        }
+        hipStreamSynchronize( s );
+        hipCheckError( );
+
+        nreq = 0;
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            ret = MPI_Irecv( (halo_cuda_aware == 0) ? halo_hrbuf[dir] : halo_drbuf[dir],
+                    (int) (es * halo_scnt[dir]), MPI_BYTE, halo_rank[dir],
+                    HALO_TAG + 2 * d + 1 - k, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            ret = MPI_Isend( (halo_cuda_aware == 0) ? halo_hsbuf[dir] : (void *) &p[halo_rstr[dir]],
+                    (int) (es * halo_rcnt[dir]), MPI_BYTE, halo_rank[dir],
+                    HALO_TAG + dir, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        ret = MPI_Waitall( nreq, req, MPI_STATUSES_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            if ( halo_scnt[dir] == 0 )
+            {
+                continue;
+            }
+            if ( halo_cuda_aware == 0 )
+            {
+                hipMemcpyAsync( halo_drbuf[dir], halo_hrbuf[dir], es * halo_scnt[dir],
+                        hipMemcpyHostToDevice, s );
+            }
+            blocks = (halo_scnt[dir] + block_size - 1) / block_size;
+            k_halo_add_rvec2 <<< blocks, block_size, 0, s >>>
+                ( p, (rvec2 *) halo_drbuf[dir], halo_idx[dir], halo_scnt[dir] );
+            hipCheckError( );
+        }
+    }
+
+    return TRUE;
+}

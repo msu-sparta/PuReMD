@@ -284,6 +284,123 @@ void Setup_Boundary_Cutoffs( reax_system * const system, control_params * const 
 }
 
 
+/* mgpu step 2c: choose or check the process grid (see Setup_Environment) */
+static void Setup_Process_Grid( reax_system * const system, control_params * const control )
+{
+    int d, px, py, pz, auto_grid, ok;
+    int best[3];
+    real gc, cost, best_cost, len;
+    int np, my_rank;
+
+    MPI_Comm_rank( MPI_COMM_WORLD, &my_rank );
+    MPI_Comm_size( MPI_COMM_WORLD, &np );
+    control->nprocs = np;
+    gc = system->bndry_cuts.ghost_cutoff;
+
+    auto_grid = FALSE;
+    if ( control->procs_by_dim[0] <= 0 || control->procs_by_dim[1] <= 0
+            || control->procs_by_dim[2] <= 0
+            || control->procs_by_dim[0] * control->procs_by_dim[1]
+            * control->procs_by_dim[2] != np )
+    {
+        auto_grid = TRUE;
+    }
+
+    if ( auto_grid == TRUE )
+    {
+        best_cost = -1.0;
+        best[0] = best[1] = best[2] = 0;
+
+        for ( px = 1; px <= np; ++px )
+        {
+            if ( np % px != 0 )
+            {
+                continue;
+            }
+            for ( py = 1; py <= np / px; ++py )
+            {
+                if ( (np / px) % py != 0 )
+                {
+                    continue;
+                }
+                pz = np / px / py;
+
+                ok = TRUE;
+                cost = 1.0;
+                for ( d = 0; d < 3; ++d )
+                {
+                    int const pd = (d == 0) ? px : ((d == 1) ? py : pz);
+
+                    len = system->big_box.box_norms[d] / pd;
+                    if ( pd > 1 && len < gc )
+                    {
+                        ok = FALSE;
+                    }
+                    cost *= len + 2.0 * gc;
+                }
+
+                if ( ok == TRUE && (best_cost < 0.0 || cost < best_cost * (1.0 - 1.0e-12)) )
+                {
+                    best_cost = cost;
+                    best[0] = px;
+                    best[1] = py;
+                    best[2] = pz;
+                }
+            }
+        }
+
+        if ( best_cost < 0.0 )
+        {
+            if ( my_rank == MASTER_NODE )
+            {
+                fprintf( stderr, "[ERROR] no process grid for %d ranks keeps every local box"
+                        " at least the ghost cutoff (%.3f A) for box %.3f x %.3f x %.3f A."
+                        " Use fewer ranks. Terminating...\n", np, gc,
+                        system->big_box.box_norms[0], system->big_box.box_norms[1],
+                        system->big_box.box_norms[2] );
+            }
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+        }
+
+        if ( my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[INFO] proc_by_dim %d %d %d chosen automatically for %d ranks"
+                    " (was %d %d %d; local box %.2f x %.2f x %.2f A, ghost cutoff %.2f A)\n",
+                    best[0], best[1], best[2], np, control->procs_by_dim[0],
+                    control->procs_by_dim[1], control->procs_by_dim[2],
+                    system->big_box.box_norms[0] / best[0],
+                    system->big_box.box_norms[1] / best[1],
+                    system->big_box.box_norms[2] / best[2], gc );
+        }
+
+        for ( d = 0; d < 3; ++d )
+        {
+            control->procs_by_dim[d] = best[d];
+        }
+    }
+    else
+    {
+        for ( d = 0; d < 3; ++d )
+        {
+            len = system->big_box.box_norms[d] / control->procs_by_dim[d];
+            if ( control->procs_by_dim[d] > 1 && len < gc )
+            {
+                if ( my_rank == MASTER_NODE )
+                {
+                    fprintf( stderr, "[ERROR] proc_by_dim %d %d %d: the local box along dimension %d"
+                            " (%.3f A) is thinner than the ghost cutoff (%.3f A), which would need"
+                            " ghost atoms from beyond the nearest neighbor rank. Use proc_by_dim 0 0 0"
+                            " for an automatic grid. Terminating...\n",
+                            control->procs_by_dim[0], control->procs_by_dim[1],
+                            control->procs_by_dim[2], d, len, gc );
+                }
+                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+            }
+        }
+    }
+}
+
+
 void Setup_Environment( reax_system * const system, control_params * const control,
         mpi_datatypes * const mpi_data )
 {
@@ -292,6 +409,10 @@ void Setup_Environment( reax_system * const system, control_params * const contr
 #if defined(DEBUG_FOCUS)
     char temp[100];
 #endif
+
+    /* mgpu step 2c: automatic process grid / domain-size check */
+    Setup_Boundary_Cutoffs( system, control );
+    Setup_Process_Grid( system, control );
 
     /* initialize communicator - 3D mesh with wrap-arounds = 3D torus */
     ret = MPI_Cart_create( MPI_COMM_WORLD, 3, control->procs_by_dim, periodic, 1,

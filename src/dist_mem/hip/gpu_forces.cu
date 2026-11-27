@@ -852,7 +852,7 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         real const * const tap_coef, reax_list far_nbr_list, int num_atom_types,
         int const * const ghost_src, real rcut, real cutoff, int K, int * const col,
-        real * const val, int n )
+        real * const val, int n, int gid_order )
 {
     __shared__ double sL[FSAI_WPB][FSAI_KMAX][FSAI_KMAX + 1];
     __shared__ double sd[FSAI_WPB][FSAI_KMAX];
@@ -880,6 +880,7 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
         tc[k] = tap_coef[k];
     }
     rvec_Copy( x_i, my_atoms[i].x );
+    const int oid_i = my_atoms[i].orig_id;
     if ( lane == 0 ) {
         sfail[w] = FALSE;
     }
@@ -895,7 +896,8 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
         if ( pj < pe ) {
             j = far_nbr_list.far_nbr_list.nbr[pj];
             js = (ghost_src != NULL) ? ghost_src[j] : j;
-            if ( js < i ) {
+            /* several ranks (mgpu step 3a): global order, ghosts included */
+            if ( (gid_order != 0) ? (my_atoms[j].orig_id < oid_i) : (js < i) ) {
                 r = norm3d( my_atoms[j].x[0] - x_i[0], my_atoms[j].x[1] - x_i[1],
                         my_atoms[j].x[2] - x_i[2] );
                 ok = (r <= rcut) ? 1 : 0;
@@ -3412,15 +3414,18 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 sHipCheckMalloc( (void **) &gpu_fsai_val, &fsai_val_size,
                         sizeof(real) * (size_t) FSAI_KMAX * system->n, __FILE__, __LINE__ );
 
+                gpu_fsai_xr = GPU_Fsai_Cross_Rank( control );
+
                 k_fsai_build_warp <<< (system->n + FSAI_WPB - 1) / FSAI_WPB,
                                   WARP_SIZE * FSAI_WPB, 0, control->gpu_streams[5] >>>
                     ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_tbp,
                       workspace->d_workspace->tap_coef, *(lists[FAR_NBRS]),
                       system->reax_param.num_atom_types,
                       (gpu_ghost_src_ok == TRUE) ? gpu_ghost_src
-                      : ((gpu_fsai_src_ok == TRUE) ? gpu_fsai_src : NULL),
+                      : ((gpu_fsai_xr == TRUE) ? NULL
+                      : ((gpu_fsai_src_ok == TRUE) ? gpu_fsai_src : NULL)),
                       control->fsai_rcut, control->nonb_cut, gpu_fsai_K, gpu_fsai_col, gpu_fsai_val,
-                      system->n );
+                      system->n, (gpu_fsai_xr == TRUE) ? 1 : 0 );
 
                 gpu_fsai_n = system->n;
                 fsai_age = 0;

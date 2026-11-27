@@ -40,6 +40,12 @@ void GPU_Halo_Setup( reax_system const * const, control_params const * const,
 
 extern int *gpu_fsai_src;
 extern int gpu_fsai_src_ok;
+extern int gpu_fsai_xr;
+
+int GPU_Fsai_Cross_Rank( control_params const * const );
+
+int GPU_Halo_Coll_Rvec2( reax_system const * const, mpi_datatypes * const,
+        rvec2 * const, int, hipStream_t );
 
 void GPU_Fsai_Src_Setup( reax_system const * const, control_params const * const,
         mpi_datatypes * const );

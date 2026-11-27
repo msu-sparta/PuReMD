@@ -2119,7 +2119,8 @@ GPU_GLOBAL void k_dual_fsai_scatter( int const * const col, real const * const v
 
 
 /* vector updates (if upd), p = G^T G r and the sums r.p and |D^{-1} r|^2 */
-static void Dual_FSAI_Step( storage * const workspace, rvec2 * const x,
+static void Dual_FSAI_Step( reax_system const * const system,
+        mpi_datatypes * const mpi_data, storage * const workspace, rvec2 * const x,
         rvec2 const alpha, int upd, int n, real * const redux, int block_size,
         cudaStream_t s )
 {
@@ -2138,6 +2139,14 @@ static void Dual_FSAI_Step( storage * const workspace, rvec2 * const x,
         ( x, workspace->d_workspace->r2, workspace->d_workspace->q2,
           workspace->d_workspace->p2, workspace->d_workspace->d2,
           workspace->d_workspace->Hdia_inv, alpha[0], alpha[1], upd, sums, n );
+    if ( gpu_fsai_xr == TRUE && system->N > n )
+    {
+        /* columns of other ranks (mgpu step 3a): ghost entries of r, zero ghost p */
+        GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->r2,
+                RVEC2_PTR_TYPE, block_size, s );
+        sCudaMemsetAsync( &workspace->d_workspace->p2[n], 0,
+                sizeof(rvec2) * (system->N - n), s, __FILE__, __LINE__ );
+    }
     k_dual_fsai_gather <<< blocks, block_size, sizeof(real) * 2 * block_size, s >>>
         ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
           workspace->d_workspace->q2, sums, n );
@@ -2146,6 +2155,10 @@ static void Dual_FSAI_Step( storage * const workspace, rvec2 * const x,
           workspace->d_workspace->p2, n );
     cudaCheckError( );
 
+    if ( gpu_fsai_xr == TRUE && system->N > n )
+    {
+        GPU_Halo_Coll_Rvec2( system, mpi_data, workspace->d_workspace->p2, block_size, s );
+    }
     sCudaMemcpyAsync( redux, sums, sizeof(real) * 4, cudaMemcpyDeviceToHost,
             s, __FILE__, __LINE__ );
     cudaStreamSynchronize( s );
@@ -2550,7 +2563,7 @@ int GPU_dual_CG( reax_system const * const system,
     {
         tmp[0] = 0.0;
         tmp[1] = 0.0;
-        Dual_FSAI_Step( workspace, x, tmp, FALSE, system->n, redux,
+        Dual_FSAI_Step( system, mpi_data, workspace, x, tmp, FALSE, system->n, redux,
                 control->gpu_block_size, s );
         Vector_Sum_rvec2( workspace->d_workspace->d2,
                 1.0, 1.0, workspace->d_workspace->p2,
@@ -2629,7 +2642,7 @@ int GPU_dual_CG( reax_system const * const system,
         alpha[1] = sig_new[1] / tmp[1];
         if ( fsai == TRUE )
         {
-            Dual_FSAI_Step( workspace, x, alpha, TRUE, system->n, redux,
+            Dual_FSAI_Step( system, mpi_data, workspace, x, alpha, TRUE, system->n, redux,
                     control->gpu_block_size, s );
         }
         else if ( control->cm_solver_pre_comp_type == JACOBI_PC )
