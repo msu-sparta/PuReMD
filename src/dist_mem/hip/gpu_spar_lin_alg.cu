@@ -25,6 +25,7 @@
 #if defined(GPU_DEVICE_PACK)
   #include "gpu_basic_comm.h"
 #endif
+#include "gpu_copy.h"
 #include "gpu_dense_lin_alg.h"
 #include "gpu_helpers.h"
 #include "gpu_utils.h"
@@ -885,6 +886,12 @@ static void Dual_Sparse_MatVec_Comm_Part1( const reax_system * const system,
         return;
     }
 
+    /* several ranks: only the boundary entries cross the host (mgpu step 2a) */
+    if ( GPU_Halo_Dist( system, mpi_data, (void *) x, buf_type, block_size, s ) == TRUE )
+    {
+        return;
+    }
+
     sHipHostMallocCheck( &workspace->scratch[5], &workspace->scratch_size[5],
             sizeof(rvec2) * n, hipHostMallocNumaUser | hipHostMallocPortable, TRUE, SAFE_ZONE,
             __FILE__, __LINE__ );
@@ -1087,6 +1094,12 @@ static void Sparse_MatVec_Comm_Part1( const reax_system * const system,
     }
 
     if ( GPU_Dist_Self( system, mpi_data, (void *) x, buf_type, block_size, s ) == TRUE )
+    {
+        return;
+    }
+
+    /* several ranks: only the boundary entries cross the host (mgpu step 2a) */
+    if ( GPU_Halo_Dist( system, mpi_data, (void *) x, buf_type, block_size, s ) == TRUE )
     {
         return;
     }

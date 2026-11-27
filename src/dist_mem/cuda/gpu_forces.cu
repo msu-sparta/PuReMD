@@ -4,6 +4,7 @@
 #include "gpu_bonds.h"
 #include "gpu_bond_orders.h"
 #include "gpu_charges.h"
+#include "gpu_copy.h"
 #include "gpu_helpers.h"
 #include "gpu_hydrogen_bonds.h"
 #include "gpu_list.h"
@@ -3415,7 +3416,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                     ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_tbp,
                       workspace->d_workspace->tap_coef, *(lists[FAR_NBRS]),
                       system->reax_param.num_atom_types,
-                      (gpu_ghost_src_ok == TRUE) ? gpu_ghost_src : NULL,
+                      (gpu_ghost_src_ok == TRUE) ? gpu_ghost_src
+                      : ((gpu_fsai_src_ok == TRUE) ? gpu_fsai_src : NULL),
                       control->fsai_rcut, control->nonb_cut, gpu_fsai_K, gpu_fsai_col, gpu_fsai_val,
                       system->n );
 
@@ -3901,6 +3903,14 @@ static void GPU_Compute_Total_Force( reax_system * const system, control_params 
 
     /* single rank, periodic: fold the ghost forces back on the device */
     if ( GPU_Coll_Forces_Self( system, control, workspace, mpi_data ) == TRUE )
+    {
+        GPU_Total_Forces_Part2( system, control, workspace );
+        return;
+    }
+
+    /* several ranks: fold the ghost forces back on the device (mgpu step 2a) */
+    if ( GPU_Halo_Coll_Forces( system, mpi_data, workspace->d_workspace->f,
+                control->gpu_block_size, control->gpu_streams[0] ) == TRUE )
     {
         GPU_Total_Forces_Part2( system, control, workspace );
         return;

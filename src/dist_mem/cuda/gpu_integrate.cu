@@ -1234,6 +1234,10 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
         if ( renbr == FALSE
                 && GPU_Comm_Positions_Self( system, control, mpi_data ) == TRUE ) {
             host_comm = FALSE;
+        } else if ( renbr == FALSE
+                && GPU_Halo_Positions( system, control, mpi_data ) == TRUE ) {
+            /* several ranks: ghost positions on the device (mgpu step 2a) */
+            host_comm = FALSE;
         } else if ( renbr == TRUE
                 && GPU_Comm_Atoms_Self( system, control, workspace, mpi_data ) == TRUE ) {
             host_comm = FALSE;

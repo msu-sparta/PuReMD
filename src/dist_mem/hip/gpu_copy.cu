@@ -6,6 +6,8 @@
 
 #include "../list.h"
 #include "../vector.h"
+#include "../basic_comm.h"
+#include "../comm_tools.h"
 
 
 /* Copy grid info from host to device */
@@ -392,6 +394,717 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
             gpu_ghost_src_ok = TRUE;
         }
     }
+    else
+    {
+        /* several ranks: device halo exchange (mgpu step 2a) */
+        GPU_Halo_Setup( system, control, mpi_data );
+        /* FSAI pattern through periodic self-images (mgpu step 2b) */
+        GPU_Fsai_Src_Setup( system, control, mpi_data );
+    }
 
     hipStreamSynchronize( control->gpu_streams[0] );
+}
+
+
+/*****************************************************************************
+ * mgpu step 2a: device-resident halo exchange for several MPI ranks.
+ *
+ * Same staged pattern, buffers, message order and arithmetic as Dist / Coll
+ * (basic_comm.c) and the position update of Comm_Atoms (comm_tools.c), but
+ * only the boundary entries cross PCIe: per dimension, the egress entries
+ * are packed on the device, the small packed buffers are exchanged with MPI
+ * (through pinned host buffers, or device buffers with CUDA-aware MPI), and
+ * the received entries are unpacked on the device. Neighbors that are this
+ * rank itself (periodic images) are filled on the device without MPI.
+ *
+ * The index lists are refreshed after every rebuild of the ghost region
+ * (GPU_Copy_Self_Ghost_Index_Host_to_Device). Environment variables:
+ *   PUREMD_GPU_HALO=0          use the host path instead
+ *   PUREMD_HALO_CUDA_AWARE=1   pass device buffers to MPI
+ *****************************************************************************/
+
+int gpu_halo_ok = FALSE;
+static int halo_enabled = -1;
+static int halo_cuda_aware = 0;
+/* egress counts and device index lists (out_buffers[i]) */
+static int halo_scnt[6];
+static int *halo_idx[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+static size_t halo_idx_size[6] = { 0, 0, 0, 0, 0, 0 };
+/* ghost ranges received from my_nbrs[i] */
+static int halo_rstr[6], halo_rcnt[6], halo_rank[6], halo_self[6];
+/* packed buffers */
+static void *halo_dsbuf[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+static void *halo_drbuf[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+static void *halo_hsbuf[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+static void *halo_hrbuf[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+static size_t halo_dsbuf_size[6] = { 0, 0, 0, 0, 0, 0 };
+static size_t halo_drbuf_size[6] = { 0, 0, 0, 0, 0, 0 };
+static size_t halo_hsbuf_size[6] = { 0, 0, 0, 0, 0, 0 };
+static size_t halo_hrbuf_size[6] = { 0, 0, 0, 0, 0, 0 };
+static hipEvent_t halo_pos_ev;
+static int halo_pos_ev_ok = FALSE;
+
+#define HALO_TAG (7000)
+#define HALO_KIND_REAL (0)
+#define HALO_KIND_RVEC2 (1)
+#define HALO_KIND_POS (2)
+
+
+static void Halo_Grow_Device( void ** const p, size_t * const cap, size_t need )
+{
+    if ( need > *cap )
+    {
+        if ( *p != NULL )
+        {
+            hipFree( *p );
+        }
+        need = (size_t) (need * 1.2) + 1024;
+        hipMalloc( p, need );
+        hipCheckError( );
+        *cap = need;
+    }
+}
+
+
+static void Halo_Grow_Host( void ** const p, size_t * const cap, size_t need )
+{
+    if ( need > *cap )
+    {
+        if ( *p != NULL )
+        {
+            hipHostFree( *p );
+        }
+        need = (size_t) (need * 1.2) + 1024;
+        hipHostMalloc( p, need, hipHostMallocNumaUser | hipHostMallocPortable );
+        hipCheckError( );
+        *cap = need;
+    }
+}
+
+
+GPU_GLOBAL void k_halo_pack_real( real const * const x, real * const buf,
+        int const * const index, int k )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        buf[i] = x[index[i]];
+    }
+}
+
+
+GPU_GLOBAL void k_halo_pack_rvec2( rvec2 const * const x, rvec2 * const buf,
+        int const * const index, int k )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        buf[i][0] = x[index[i]][0];
+        buf[i][1] = x[index[i]][1];
+    }
+}
+
+
+GPU_GLOBAL void k_halo_pack_pos( reax_atom const * const atoms, rvec * const buf,
+        int const * const index, int k )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        buf[i][0] = atoms[index[i]].x[0];
+        buf[i][1] = atoms[index[i]].x[1];
+        buf[i][2] = atoms[index[i]].x[2];
+    }
+}
+
+
+/* Unpack_Position_Updates: copy, then shift along dim (dx = 0 if not periodic) */
+GPU_GLOBAL void k_halo_unpack_pos( reax_atom * const atoms, rvec const * const buf,
+        int str, int k, int dim, real dx )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        atoms[str + i].x[0] = buf[i][0];
+        atoms[str + i].x[1] = buf[i][1];
+        atoms[str + i].x[2] = buf[i][2];
+        atoms[str + i].x[dim] += dx;
+    }
+}
+
+
+GPU_GLOBAL void k_halo_self_real( real * const x, int const * const index,
+        int str, int k )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        x[str + i] = x[index[i]];
+    }
+}
+
+
+GPU_GLOBAL void k_halo_self_rvec2( rvec2 * const x, int const * const index,
+        int str, int k )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        x[str + i][0] = x[index[i]][0];
+        x[str + i][1] = x[index[i]][1];
+    }
+}
+
+
+GPU_GLOBAL void k_halo_self_pos( reax_atom * const atoms, int const * const index,
+        int str, int k, int dim, real dx )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        atoms[str + i].x[0] = atoms[index[i]].x[0];
+        atoms[str + i].x[1] = atoms[index[i]].x[1];
+        atoms[str + i].x[2] = atoms[index[i]].x[2];
+        atoms[str + i].x[dim] += dx;
+    }
+}
+
+
+/* rvec_unpacker of Coll: f[index[i]] += buf[i] (entries of one list are distinct) */
+GPU_GLOBAL void k_halo_add_rvec( rvec * const f, rvec const * const buf,
+        int const * const index, int k )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        f[index[i]][0] += buf[i][0];
+        f[index[i]][1] += buf[i][1];
+        f[index[i]][2] += buf[i][2];
+    }
+}
+
+
+GPU_GLOBAL void k_halo_self_add_rvec( rvec * const f, int const * const index,
+        int str, int k )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k )
+    {
+        f[index[i]][0] += f[str + i][0];
+        f[index[i]][1] += f[str + i][1];
+        f[index[i]][2] += f[str + i][2];
+    }
+}
+
+
+/* Keep the egress index lists and ghost ranges of the current ghost region.
+ * Called after each rebuild of the ghost region on the host. */
+extern "C" void GPU_Halo_Setup( reax_system const * const system,
+        control_params const * const control, mpi_datatypes * const mpi_data )
+{
+    int i, cnt, ghosts, ok;
+    char const *e;
+
+    gpu_halo_ok = FALSE;
+
+    if ( halo_enabled < 0 )
+    {
+        e = getenv( "PUREMD_GPU_HALO" );
+        halo_enabled = (e == NULL || atoi( e ) != 0) ? 1 : 0;
+        e = getenv( "PUREMD_HALO_CUDA_AWARE" );
+        halo_cuda_aware = (e != NULL && atoi( e ) != 0) ? 1 : 0;
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[INFO] device halo exchange: %s%s\n",
+                    halo_enabled ? "on" : "off",
+                    (halo_enabled && halo_cuda_aware) ? " (CUDA-aware MPI)" : "" );
+        }
+    }
+
+    if ( halo_enabled == 0 || control->nprocs < 2 )
+    {
+        return;
+    }
+
+    ok = TRUE;
+    ghosts = 0;
+    for ( i = 0; i < 6; ++i )
+    {
+        cnt = mpi_data->out_buffers[i].cnt;
+        halo_scnt[i] = cnt;
+        halo_rstr[i] = system->my_nbrs[i].atoms_str;
+        halo_rcnt[i] = system->my_nbrs[i].atoms_cnt;
+        halo_rank[i] = system->my_nbrs[i].rank;
+        halo_self[i] = (system->my_nbrs[i].rank == system->my_rank) ? TRUE : FALSE;
+        ghosts += halo_rcnt[i];
+
+        if ( cnt < 0 || halo_rcnt[i] < 0 || (halo_rcnt[i] > 0
+                    && (halo_rstr[i] < system->n || halo_rstr[i] + halo_rcnt[i] > system->N)) )
+        {
+            ok = FALSE;
+        }
+
+        if ( cnt > 0 )
+        {
+            Halo_Grow_Device( (void **) &halo_idx[i], &halo_idx_size[i], sizeof(int) * cnt );
+            hipMemcpyAsync( halo_idx[i], mpi_data->out_buffers[i].index,
+                    sizeof(int) * cnt, hipMemcpyHostToDevice, control->gpu_streams[0] );
+            hipCheckError( );
+        }
+    }
+
+    /* the two neighbors of a dimension are both this rank or both other ranks */
+    for ( i = 0; i < 3; ++i )
+    {
+        if ( halo_self[2 * i] != halo_self[2 * i + 1] )
+        {
+            ok = FALSE;
+        }
+    }
+    if ( ghosts != system->N - system->n )
+    {
+        ok = FALSE;
+    }
+
+    hipStreamSynchronize( control->gpu_streams[0] );
+
+    gpu_halo_ok = ok;
+}
+
+
+static void Halo_Pack( int kind, void * const x, int dir, hipStream_t s,
+        int block_size )
+{
+    int k = halo_scnt[dir];
+    int blocks = (k + block_size - 1) / block_size;
+    size_t es = (kind == HALO_KIND_REAL) ? sizeof(real)
+        : ((kind == HALO_KIND_RVEC2) ? sizeof(rvec2) : sizeof(rvec));
+
+    Halo_Grow_Device( &halo_dsbuf[dir], &halo_dsbuf_size[dir], es * (k + 1) );
+
+    if ( k == 0 )
+    {
+        return;
+    }
+
+    if ( kind == HALO_KIND_REAL )
+    {
+        k_halo_pack_real <<< blocks, block_size, 0, s >>>
+            ( (real *) x, (real *) halo_dsbuf[dir], halo_idx[dir], k );
+    }
+    else if ( kind == HALO_KIND_RVEC2 )
+    {
+        k_halo_pack_rvec2 <<< blocks, block_size, 0, s >>>
+            ( (rvec2 *) x, (rvec2 *) halo_dsbuf[dir], halo_idx[dir], k );
+    }
+    else
+    {
+        k_halo_pack_pos <<< blocks, block_size, 0, s >>>
+            ( (reax_atom *) x, (rvec *) halo_dsbuf[dir], halo_idx[dir], k );
+    }
+    hipCheckError( );
+}
+
+
+/* fill the ghosts received from neighbor dir with the entries of egress list src_dir */
+static void Halo_Self_Fill( int kind, void * const x, int dir, int src_dir,
+        int dim, real dx, hipStream_t s, int block_size )
+{
+    int k = halo_scnt[src_dir];
+    int blocks = (k + block_size - 1) / block_size;
+
+    if ( k == 0 )
+    {
+        return;
+    }
+
+    if ( kind == HALO_KIND_REAL )
+    {
+        k_halo_self_real <<< blocks, block_size, 0, s >>>
+            ( (real *) x, halo_idx[src_dir], halo_rstr[dir], k );
+    }
+    else if ( kind == HALO_KIND_RVEC2 )
+    {
+        k_halo_self_rvec2 <<< blocks, block_size, 0, s >>>
+            ( (rvec2 *) x, halo_idx[src_dir], halo_rstr[dir], k );
+    }
+    else
+    {
+        k_halo_self_pos <<< blocks, block_size, 0, s >>>
+            ( (reax_atom *) x, halo_idx[src_dir], halo_rstr[dir], k, dim, dx );
+    }
+    hipCheckError( );
+}
+
+
+/* Dist (and the position update of Comm_Atoms for kind HALO_KIND_POS) */
+static void Halo_Dist( reax_system const * const system, mpi_datatypes * const mpi_data,
+        int kind, void * const x, hipStream_t s, int block_size )
+{
+    int d, k, dir, ret, nreq, blocks;
+    size_t es;
+    real dx[2];
+    char *xb;
+    MPI_Request req[4];
+    MPI_Comm const comm = mpi_data->comm_mesh3D;
+
+    es = (kind == HALO_KIND_REAL) ? sizeof(real)
+        : ((kind == HALO_KIND_RVEC2) ? sizeof(rvec2) : sizeof(rvec));
+    xb = (char *) x;
+
+    for ( d = 0; d < 3; ++d )
+    {
+        for ( k = 0; k < 2; ++k )
+        {
+            dx[k] = system->my_nbrs[2 * d + k].prdc[d] * system->big_box.box_norms[d];
+        }
+
+        if ( halo_self[2 * d] == TRUE )
+        {
+            /* self branch of Dist: ghosts of nbr1 from egress list 2d+1, then
+             * ghosts of nbr2 from egress list 2d */
+            Halo_Self_Fill( kind, x, 2 * d, 2 * d + 1, d, dx[0], s, block_size );
+            Halo_Self_Fill( kind, x, 2 * d + 1, 2 * d, d, dx[1], s, block_size );
+            continue;
+        }
+
+        Halo_Pack( kind, x, 2 * d, s, block_size );
+        Halo_Pack( kind, x, 2 * d + 1, s, block_size );
+
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            if ( halo_cuda_aware == 0 )
+            {
+                Halo_Grow_Host( &halo_hsbuf[dir], &halo_hsbuf_size[dir], es * (halo_scnt[dir] + 1) );
+                Halo_Grow_Host( &halo_hrbuf[dir], &halo_hrbuf_size[dir], es * (halo_rcnt[dir] + 1) );
+                if ( halo_scnt[dir] > 0 )
+                {
+                    hipMemcpyAsync( halo_hsbuf[dir], halo_dsbuf[dir], es * halo_scnt[dir],
+                            hipMemcpyDeviceToHost, s );
+                }
+            }
+            if ( kind == HALO_KIND_POS )
+            {
+                Halo_Grow_Device( &halo_drbuf[dir], &halo_drbuf_size[dir], es * (halo_rcnt[dir] + 1) );
+            }
+        }
+        hipStreamSynchronize( s );
+        hipCheckError( );
+
+        /* nbr1 sends its egress list 2d+1 (tag 2d+1) to us, nbr2 its list 2d (tag 2d) */
+        nreq = 0;
+        for ( k = 0; k < 2; ++k )
+        {
+            void *rb;
+
+            dir = 2 * d + k;
+            if ( halo_cuda_aware == 0 )
+            {
+                rb = halo_hrbuf[dir];
+            }
+            else if ( kind == HALO_KIND_POS )
+            {
+                rb = halo_drbuf[dir];
+            }
+            else
+            {
+                rb = xb + es * halo_rstr[dir];
+            }
+            ret = MPI_Irecv( rb, (int) (es * halo_rcnt[dir]), MPI_BYTE, halo_rank[dir],
+                    HALO_TAG + 2 * d + 1 - k, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            ret = MPI_Isend( (halo_cuda_aware == 0) ? halo_hsbuf[dir] : halo_dsbuf[dir],
+                    (int) (es * halo_scnt[dir]), MPI_BYTE, halo_rank[dir],
+                    HALO_TAG + dir, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        ret = MPI_Waitall( nreq, req, MPI_STATUSES_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            if ( halo_rcnt[dir] == 0 )
+            {
+                continue;
+            }
+
+            if ( kind == HALO_KIND_POS )
+            {
+                if ( halo_cuda_aware == 0 )
+                {
+                    hipMemcpyAsync( halo_drbuf[dir], halo_hrbuf[dir], es * halo_rcnt[dir],
+                            hipMemcpyHostToDevice, s );
+                }
+                blocks = (halo_rcnt[dir] + block_size - 1) / block_size;
+                k_halo_unpack_pos <<< blocks, block_size, 0, s >>>
+                    ( (reax_atom *) x, (rvec *) halo_drbuf[dir], halo_rstr[dir],
+                      halo_rcnt[dir], d, dx[k] );
+                hipCheckError( );
+            }
+            else if ( halo_cuda_aware == 0 )
+            {
+                hipMemcpyAsync( xb + es * halo_rstr[dir], halo_hrbuf[dir],
+                        es * halo_rcnt[dir], hipMemcpyHostToDevice, s );
+            }
+        }
+        hipCheckError( );
+    }
+}
+
+
+/* Dist of a solver vector (REAL_PTR_TYPE or RVEC2_PTR_TYPE) on the device.
+ *
+ * returns: TRUE if the ghost entries were filled */
+extern "C" int GPU_Halo_Dist( reax_system const * const system,
+        mpi_datatypes * const mpi_data, void * const x, int buf_type,
+        int block_size, hipStream_t s )
+{
+    if ( gpu_halo_ok == FALSE
+            || (buf_type != REAL_PTR_TYPE && buf_type != RVEC2_PTR_TYPE) )
+    {
+        return FALSE;
+    }
+
+    Halo_Dist( system, mpi_data,
+            (buf_type == REAL_PTR_TYPE) ? HALO_KIND_REAL : HALO_KIND_RVEC2,
+            x, s, block_size );
+
+    return TRUE;
+}
+
+
+/* position update of Comm_Atoms on steps without a rebuild, on stream 0;
+ * the other streams wait for it on the device
+ *
+ * returns: TRUE if the ghost positions were updated */
+extern "C" int GPU_Halo_Positions( reax_system * const system,
+        control_params * const control, mpi_datatypes * const mpi_data )
+{
+    int i;
+
+    if ( gpu_halo_ok == FALSE )
+    {
+        return FALSE;
+    }
+
+    Halo_Dist( system, mpi_data, HALO_KIND_POS, (void *) system->d_my_atoms,
+            control->gpu_streams[0], control->gpu_block_size );
+
+    if ( halo_pos_ev_ok == FALSE )
+    {
+        hipEventCreateWithFlags( &halo_pos_ev, hipEventDisableTiming );
+        hipCheckError( );
+        halo_pos_ev_ok = TRUE;
+    }
+    hipEventRecord( halo_pos_ev, control->gpu_streams[0] );
+    for ( i = 1; i < MAX_GPU_STREAMS; ++i )
+    {
+        hipStreamWaitEvent( control->gpu_streams[i], halo_pos_ev, 0 );
+    }
+
+    return TRUE;
+}
+
+
+/* Coll of the force vector on the device (same order of additions as Coll)
+ *
+ * returns: TRUE if the ghost forces were folded into their owners */
+extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
+        mpi_datatypes * const mpi_data, rvec * const f, int block_size,
+        hipStream_t s )
+{
+    int d, k, dir, ret, nreq, blocks;
+    size_t const es = sizeof(rvec);
+    MPI_Request req[4];
+    MPI_Comm const comm = mpi_data->comm_mesh3D;
+
+    if ( gpu_halo_ok == FALSE )
+    {
+        return FALSE;
+    }
+
+    for ( d = 2; d >= 0; --d )
+    {
+        if ( halo_self[2 * d] == TRUE )
+        {
+            /* self branch of Coll: ghosts of nbr1 into egress list 2d+1, then
+             * ghosts of nbr2 into egress list 2d */
+            for ( k = 0; k < 2; ++k )
+            {
+                int src = 2 * d + 1 - k;
+
+                if ( halo_scnt[src] > 0 )
+                {
+                    blocks = (halo_scnt[src] + block_size - 1) / block_size;
+                    k_halo_self_add_rvec <<< blocks, block_size, 0, s >>>
+                        ( f, halo_idx[src], halo_rstr[2 * d + k], halo_scnt[src] );
+                    hipCheckError( );
+                }
+            }
+            continue;
+        }
+
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            Halo_Grow_Device( &halo_drbuf[dir], &halo_drbuf_size[dir], es * (halo_scnt[dir] + 1) );
+            if ( halo_cuda_aware == 0 )
+            {
+                Halo_Grow_Host( &halo_hsbuf[dir], &halo_hsbuf_size[dir], es * (halo_rcnt[dir] + 1) );
+                Halo_Grow_Host( &halo_hrbuf[dir], &halo_hrbuf_size[dir], es * (halo_scnt[dir] + 1) );
+                if ( halo_rcnt[dir] > 0 )
+                {
+                    hipMemcpyAsync( halo_hsbuf[dir], &f[halo_rstr[dir]], es * halo_rcnt[dir],
+                            hipMemcpyDeviceToHost, s );
+                }
+            }
+        }
+        hipStreamSynchronize( s );
+        hipCheckError( );
+
+        /* ghosts of nbr1 go back with tag 2d, of nbr2 with tag 2d+1;
+         * nbr1 returns our egress list 2d with tag 2d+1, nbr2 list 2d+1 with tag 2d */
+        nreq = 0;
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            ret = MPI_Irecv( (halo_cuda_aware == 0) ? halo_hrbuf[dir] : halo_drbuf[dir],
+                    (int) (es * halo_scnt[dir]), MPI_BYTE, halo_rank[dir],
+                    HALO_TAG + 2 * d + 1 - k, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            ret = MPI_Isend( (halo_cuda_aware == 0) ? halo_hsbuf[dir] : (void *) &f[halo_rstr[dir]],
+                    (int) (es * halo_rcnt[dir]), MPI_BYTE, halo_rank[dir],
+                    HALO_TAG + dir, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        ret = MPI_Waitall( nreq, req, MPI_STATUSES_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            if ( halo_scnt[dir] == 0 )
+            {
+                continue;
+            }
+            if ( halo_cuda_aware == 0 )
+            {
+                hipMemcpyAsync( halo_drbuf[dir], halo_hrbuf[dir], es * halo_scnt[dir],
+                        hipMemcpyHostToDevice, s );
+            }
+            blocks = (halo_scnt[dir] + block_size - 1) / block_size;
+            k_halo_add_rvec <<< blocks, block_size, 0, s >>>
+                ( f, (rvec *) halo_drbuf[dir], halo_idx[dir], halo_scnt[dir] );
+            hipCheckError( );
+        }
+    }
+
+    return TRUE;
+}
+
+
+/*****************************************************************************
+ * mgpu step 2b: ghost -> native map for the FSAI pattern with several ranks.
+ * Ghosts that are periodic images of this rank's own atoms (dimensions with
+ * a single rank) map to their native source, as gpu_ghost_src does for one
+ * rank; ghosts of other ranks map to themselves (index >= n), which keeps
+ * them out of the pattern. PUREMD_FSAI_SELF_IMAGES=0 turns this off.
+ *****************************************************************************/
+int *gpu_fsai_src = NULL;
+static size_t gpu_fsai_src_size = 0;
+int gpu_fsai_src_ok = FALSE;
+
+
+extern "C" void GPU_Fsai_Src_Setup( reax_system const * const system,
+        control_params const * const control, mpi_datatypes * const mpi_data )
+{
+    static int *h = NULL;
+    static int h_cap = 0;
+    static int enabled = -1;
+    int i, d, k, t, str, cnt, any;
+    int const *idx;
+    char const *e;
+
+    gpu_fsai_src_ok = FALSE;
+
+    if ( enabled < 0 )
+    {
+        e = getenv( "PUREMD_FSAI_SELF_IMAGES" );
+        enabled = (e == NULL || atoi( e ) != 0) ? 1 : 0;
+    }
+    if ( enabled == 0 || control->nprocs < 2 )
+    {
+        return;
+    }
+
+    any = FALSE;
+    for ( i = 0; i < 6; ++i )
+    {
+        if ( system->my_nbrs[i].rank == system->my_rank )
+        {
+            any = TRUE;
+        }
+    }
+    if ( any == FALSE )
+    {
+        return;
+    }
+
+    if ( system->N > h_cap )
+    {
+        h_cap = (int) (system->N * 1.2) + 1024;
+        h = (int *) realloc( h, sizeof(int) * h_cap );
+    }
+    for ( i = 0; i < system->N; ++i )
+    {
+        h[i] = i;
+    }
+
+    /* same order as the staged fill: later dimensions forward the ghosts of
+     * earlier ones */
+    for ( d = 0; d < 3; ++d )
+    {
+        for ( k = 0; k < 2; ++k )
+        {
+            if ( system->my_nbrs[2 * d + k].rank != system->my_rank )
+            {
+                continue;
+            }
+            str = system->my_nbrs[2 * d + k].atoms_str;
+            cnt = mpi_data->out_buffers[2 * d + 1 - k].cnt;
+            idx = mpi_data->out_buffers[2 * d + 1 - k].index;
+
+            for ( t = 0; t < cnt; ++t )
+            {
+                h[str + t] = h[idx[t]];
+            }
+        }
+    }
+
+    Halo_Grow_Device( (void **) &gpu_fsai_src, &gpu_fsai_src_size, sizeof(int) * system->N );
+    hipMemcpyAsync( gpu_fsai_src, h, sizeof(int) * system->N,
+            hipMemcpyHostToDevice, control->gpu_streams[0] );
+    hipCheckError( );
+    hipStreamSynchronize( control->gpu_streams[0] );
+
+    gpu_fsai_src_ok = TRUE;
 }

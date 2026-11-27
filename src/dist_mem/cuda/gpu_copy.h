@@ -35,6 +35,24 @@ void GPU_Copy_MPI_Data_Host_to_Device( control_params const * const, mpi_datatyp
 void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * const,
         control_params const * const, mpi_datatypes * const );
 
+void GPU_Halo_Setup( reax_system const * const, control_params const * const,
+        mpi_datatypes * const );
+
+extern int *gpu_fsai_src;
+extern int gpu_fsai_src_ok;
+
+void GPU_Fsai_Src_Setup( reax_system const * const, control_params const * const,
+        mpi_datatypes * const );
+
+int GPU_Halo_Dist( reax_system const * const, mpi_datatypes * const,
+        void * const, int, int, cudaStream_t );
+
+int GPU_Halo_Positions( reax_system * const, control_params * const,
+        mpi_datatypes * const );
+
+int GPU_Halo_Coll_Forces( reax_system const * const, mpi_datatypes * const,
+        rvec * const, int, cudaStream_t );
+
 #ifdef __cplusplus
 }
 #endif
