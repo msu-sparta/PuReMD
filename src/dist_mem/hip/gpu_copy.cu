@@ -421,6 +421,7 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
  * (GPU_Copy_Self_Ghost_Index_Host_to_Device). Environment variables:
  *   PUREMD_GPU_HALO=0          use the host path instead
  *   PUREMD_HALO_CUDA_AWARE=1   pass device buffers to MPI
+ *   PUREMD_HALO_BATCH=0        no batching (one pack kernel and message per list)
  *****************************************************************************/
 
 int gpu_halo_ok = FALSE;
@@ -443,6 +444,9 @@ static size_t halo_hsbuf_size[6] = { 0, 0, 0, 0, 0, 0 };
 static size_t halo_hrbuf_size[6] = { 0, 0, 0, 0, 0, 0 };
 static hipEvent_t halo_pos_ev;
 static int halo_pos_ev_ok = FALSE;
+/* mgpu step 3d: batched halo (CUDA-aware MPI only; PUREMD_HALO_BATCH=0 turns it off) */
+static int halo_batch = -1;
+static int halo_merge[3] = { FALSE, FALSE, FALSE };
 
 #define HALO_TAG (7000)
 #define HALO_KIND_REAL (0)
@@ -662,6 +666,32 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
         }
     }
 
+    if ( halo_batch < 0 )
+    {
+        e = getenv( "PUREMD_HALO_BATCH" );
+        halo_batch = (e == NULL || atoi( e ) != 0) ? 1 : 0;
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[INFO] device halo batching: %s\n",
+                    (halo_batch == 1 && halo_cuda_aware == 1) ? "on"
+                    : ((halo_batch == 1) ? "off (needs PUREMD_HALO_CUDA_AWARE=1)" : "off") );
+        }
+    }
+    {
+        int mg[3];
+
+        for ( i = 0; i < 3; ++i )
+        {
+            mg[i] = (halo_self[2 * i] == FALSE && halo_rank[2 * i] == halo_rank[2 * i + 1]
+                    && halo_rstr[2 * i + 1] == halo_rstr[2 * i] + halo_rcnt[2 * i]) ? 1 : 0;
+        }
+        MPI_Allreduce( MPI_IN_PLACE, mg, 3, MPI_INT, MPI_MIN, mpi_data->comm_mesh3D );
+        for ( i = 0; i < 3; ++i )
+        {
+            halo_merge[i] = (mg[i] == 1) ? TRUE : FALSE;
+        }
+    }
+
     /* the two neighbors of a dimension are both this rank or both other ranks */
     for ( i = 0; i < 3; ++i )
     {
@@ -746,6 +776,167 @@ static void Halo_Self_Fill( int kind, void * const x, int dir, int src_dir,
 }
 
 
+GPU_GLOBAL void k_halo_pack2_real( real const * const x, real * const buf,
+        int const * const i0, int k0, int const * const i1, int k1 )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < k0 )
+    {
+        buf[i] = x[i0[i]];
+    }
+    else if ( i < k0 + k1 )
+    {
+        buf[i] = x[i1[i - k0]];
+    }
+}
+
+
+GPU_GLOBAL void k_halo_pack2_rvec2( rvec2 const * const x, rvec2 * const buf,
+        int const * const i0, int k0, int const * const i1, int k1 )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j;
+
+    if ( i < k0 + k1 )
+    {
+        j = (i < k0) ? i0[i] : i1[i - k0];
+        buf[i][0] = x[j][0];
+        buf[i][1] = x[j][1];
+    }
+}
+
+
+GPU_GLOBAL void k_halo_pack2_pos( reax_atom const * const atoms, rvec * const buf,
+        int const * const i0, int k0, int const * const i1, int k1 )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j;
+
+    if ( i < k0 + k1 )
+    {
+        j = (i < k0) ? i0[i] : i1[i - k0];
+        buf[i][0] = atoms[j].x[0];
+        buf[i][1] = atoms[j].x[1];
+        buf[i][2] = atoms[j].x[2];
+    }
+}
+
+
+/* two received segments: buf[0, k0) -> atoms[str0 ...] shifted by dx0,
+ * buf[k0, k0 + k1) -> atoms[str1 ...] shifted by dx1 */
+GPU_GLOBAL void k_halo_unpack_pos2( reax_atom * const atoms, rvec const * const buf,
+        int str0, int k0, real dx0, int str1, int k1, real dx1, int dim )
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int t;
+    real dx;
+
+    if ( i < k0 + k1 )
+    {
+        t = (i < k0) ? str0 + i : str1 + (i - k0);
+        dx = (i < k0) ? dx0 : dx1;
+        atoms[t].x[0] = buf[i][0];
+        atoms[t].x[1] = buf[i][1];
+        atoms[t].x[2] = buf[i][2];
+        atoms[t].x[dim] += dx;
+    }
+}
+
+
+/* one dimension of Dist with other ranks: one pack kernel, and one message each way
+ * when both neighbors are the same rank */
+static void Halo_Dist_Dim_Batched( MPI_Comm comm, int kind, void * const x, int d,
+        real const * const dx, hipStream_t s, int block_size, size_t es )
+{
+    int a, b, ka, kb, k, dir, ret, nreq, blocks, r0, r1;
+    char * const xb = (char *) x;
+    char *sb, *rb;
+    MPI_Request req[4];
+
+    /* merged: the neighbor's ghosts of dir 2d (our list 2d+1) come first */
+    a = (halo_merge[d] == TRUE) ? 2 * d + 1 : 2 * d;
+    b = (halo_merge[d] == TRUE) ? 2 * d : 2 * d + 1;
+    ka = halo_scnt[a];
+    kb = halo_scnt[b];
+    r0 = halo_rcnt[2 * d];
+    r1 = halo_rcnt[2 * d + 1];
+
+    Halo_Grow_Device( &halo_dsbuf[2 * d], &halo_dsbuf_size[2 * d], es * (ka + kb + 1) );
+    if ( kind == HALO_KIND_POS )
+    {
+        Halo_Grow_Device( &halo_drbuf[2 * d], &halo_drbuf_size[2 * d], es * (r0 + r1 + 1) );
+    }
+    sb = (char *) halo_dsbuf[2 * d];
+
+    if ( ka + kb > 0 )
+    {
+        blocks = (ka + kb + block_size - 1) / block_size;
+        if ( kind == HALO_KIND_REAL )
+        {
+            k_halo_pack2_real <<< blocks, block_size, 0, s >>>
+                ( (real *) x, (real *) sb, halo_idx[a], ka, halo_idx[b], kb );
+        }
+        else if ( kind == HALO_KIND_RVEC2 )
+        {
+            k_halo_pack2_rvec2 <<< blocks, block_size, 0, s >>>
+                ( (rvec2 *) x, (rvec2 *) sb, halo_idx[a], ka, halo_idx[b], kb );
+        }
+        else
+        {
+            k_halo_pack2_pos <<< blocks, block_size, 0, s >>>
+                ( (reax_atom *) x, (rvec *) sb, halo_idx[a], ka, halo_idx[b], kb );
+        }
+        hipCheckError( );
+    }
+    hipStreamSynchronize( s );
+    hipCheckError( );
+
+    nreq = 0;
+    if ( halo_merge[d] == TRUE )
+    {
+        rb = (kind == HALO_KIND_POS) ? (char *) halo_drbuf[2 * d] : xb + es * halo_rstr[2 * d];
+        ret = MPI_Irecv( rb, (int) (es * (r0 + r1)), MPI_BYTE, halo_rank[2 * d],
+                HALO_TAG + 8 + d, comm, &req[nreq++] );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+        ret = MPI_Isend( sb, (int) (es * (ka + kb)), MPI_BYTE, halo_rank[2 * d],
+                HALO_TAG + 8 + d, comm, &req[nreq++] );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+    }
+    else
+    {
+        /* same tags and pairing as Halo_Dist */
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            rb = (kind == HALO_KIND_POS) ? (char *) halo_drbuf[2 * d] + es * ((k == 0) ? 0 : r0)
+                : xb + es * halo_rstr[dir];
+            ret = MPI_Irecv( rb, (int) (es * halo_rcnt[dir]), MPI_BYTE, halo_rank[dir],
+                    HALO_TAG + 2 * d + 1 - k, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            ret = MPI_Isend( sb + es * ((k == 0) ? 0 : ka), (int) (es * halo_scnt[dir]), MPI_BYTE,
+                    halo_rank[dir], HALO_TAG + dir, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+    }
+    ret = MPI_Waitall( nreq, req, MPI_STATUSES_IGNORE );
+    Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+    if ( kind == HALO_KIND_POS && r0 + r1 > 0 )
+    {
+        blocks = (r0 + r1 + block_size - 1) / block_size;
+        k_halo_unpack_pos2 <<< blocks, block_size, 0, s >>>
+            ( (reax_atom *) x, (rvec *) halo_drbuf[2 * d], halo_rstr[2 * d], r0, dx[0],
+              halo_rstr[2 * d + 1], r1, dx[1], d );
+        hipCheckError( );
+    }
+}
+
+
 /* Dist (and the position update of Comm_Atoms for kind HALO_KIND_POS) */
 static void Halo_Dist( reax_system const * const system, mpi_datatypes * const mpi_data,
         int kind, void * const x, hipStream_t s, int block_size )
@@ -774,6 +965,12 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
              * ghosts of nbr2 from egress list 2d */
             Halo_Self_Fill( kind, x, 2 * d, 2 * d + 1, d, dx[0], s, block_size );
             Halo_Self_Fill( kind, x, 2 * d + 1, 2 * d, d, dx[1], s, block_size );
+            continue;
+        }
+
+        if ( halo_batch == 1 && halo_cuda_aware == 1 )
+        {
+            Halo_Dist_Dim_Batched( comm, kind, x, d, dx, s, block_size, es );
             continue;
         }
 
@@ -955,6 +1152,41 @@ extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
                         ( f, halo_idx[src], halo_rstr[2 * d + k], halo_scnt[src] );
                     hipCheckError( );
                 }
+            }
+            continue;
+        }
+
+        if ( halo_batch == 1 && halo_cuda_aware == 1 && halo_merge[d] == TRUE )
+        {
+            int n0 = halo_scnt[2 * d], n1 = halo_scnt[2 * d + 1];
+
+            Halo_Grow_Device( &halo_drbuf[2 * d], &halo_drbuf_size[2 * d], es * (n0 + n1 + 1) );
+            hipStreamSynchronize( s );
+            hipCheckError( );
+            /* the neighbor returns [our list 2d+1 | our list 2d] in one message */
+            ret = MPI_Irecv( halo_drbuf[2 * d], (int) (es * (n0 + n1)), MPI_BYTE,
+                    halo_rank[2 * d], HALO_TAG + 16 + d, comm, &req[0] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            ret = MPI_Isend( (void *) &f[halo_rstr[2 * d]],
+                    (int) (es * (halo_rcnt[2 * d] + halo_rcnt[2 * d + 1])), MPI_BYTE,
+                    halo_rank[2 * d], HALO_TAG + 16 + d, comm, &req[1] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            ret = MPI_Waitall( 2, req, MPI_STATUSES_IGNORE );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            /* list 2d first, then list 2d+1, as Coll does */
+            if ( n0 > 0 )
+            {
+                blocks = (n0 + block_size - 1) / block_size;
+                k_halo_add_rvec <<< blocks, block_size, 0, s >>>
+                    ( f, ((rvec *) halo_drbuf[2 * d]) + n1, halo_idx[2 * d], n0 );
+                hipCheckError( );
+            }
+            if ( n1 > 0 )
+            {
+                blocks = (n1 + block_size - 1) / block_size;
+                k_halo_add_rvec <<< blocks, block_size, 0, s >>>
+                    ( f, (rvec *) halo_drbuf[2 * d], halo_idx[2 * d + 1], n1 );
+                hipCheckError( );
             }
             continue;
         }
@@ -1189,6 +1421,41 @@ extern "C" int GPU_Halo_Coll_Rvec2( reax_system const * const system,
                         ( p, halo_idx[src], halo_rstr[2 * d + k], halo_scnt[src] );
                     hipCheckError( );
                 }
+            }
+            continue;
+        }
+
+        if ( halo_batch == 1 && halo_cuda_aware == 1 && halo_merge[d] == TRUE )
+        {
+            int n0 = halo_scnt[2 * d], n1 = halo_scnt[2 * d + 1];
+
+            Halo_Grow_Device( &halo_drbuf[2 * d], &halo_drbuf_size[2 * d], es * (n0 + n1 + 1) );
+            hipStreamSynchronize( s );
+            hipCheckError( );
+            /* the neighbor returns [our list 2d+1 | our list 2d] in one message */
+            ret = MPI_Irecv( halo_drbuf[2 * d], (int) (es * (n0 + n1)), MPI_BYTE,
+                    halo_rank[2 * d], HALO_TAG + 16 + d, comm, &req[0] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            ret = MPI_Isend( (void *) &p[halo_rstr[2 * d]],
+                    (int) (es * (halo_rcnt[2 * d] + halo_rcnt[2 * d + 1])), MPI_BYTE,
+                    halo_rank[2 * d], HALO_TAG + 16 + d, comm, &req[1] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            ret = MPI_Waitall( 2, req, MPI_STATUSES_IGNORE );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            /* list 2d first, then list 2d+1, as Coll does */
+            if ( n0 > 0 )
+            {
+                blocks = (n0 + block_size - 1) / block_size;
+                k_halo_add_rvec2 <<< blocks, block_size, 0, s >>>
+                    ( p, ((rvec2 *) halo_drbuf[2 * d]) + n1, halo_idx[2 * d], n0 );
+                hipCheckError( );
+            }
+            if ( n1 > 0 )
+            {
+                blocks = (n1 + block_size - 1) / block_size;
+                k_halo_add_rvec2 <<< blocks, block_size, 0, s >>>
+                    ( p, (rvec2 *) halo_drbuf[2 * d], halo_idx[2 * d + 1], n1 );
+                hipCheckError( );
             }
             continue;
         }
