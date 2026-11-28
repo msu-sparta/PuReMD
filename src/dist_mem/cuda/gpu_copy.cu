@@ -424,7 +424,7 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
  *                              pinned host staging for neighbors on other nodes
  *   PUREMD_HALO_CUDA_AWARE=2   device buffers to MPI for all neighbors
  *   PUREMD_HALO_CUDA_AWARE=3   per dimension, the faster of the two (tuned in the first
- *                              ~170 steps)
+ *                              ~210 steps)
  *   PUREMD_HALO_BATCH=0        no batching (one pack kernel and message per list)
  *****************************************************************************/
 
@@ -454,10 +454,10 @@ static int halo_merge[3] = { FALSE, FALSE, FALSE };
 /* mgpu step 3e: 1 if dimension d passes device buffers to MPI */
 static int halo_ca_dim[3] = { 0, 0, 0 };
 /* mgpu step 3g: transport autotuning (PUREMD_HALO_CUDA_AWARE=3) */
-#define HALO_TUNE_SKIP (5)
+#define HALO_TUNE_SKIP (30)
 #define HALO_TUNE_STEPS (40)
-#define HALO_TRIAL_STEPS (15)
-#define HALO_TRIAL_ROUNDS (2)
+#define HALO_TRIAL_STEPS (10)
+#define HALO_TRIAL_ROUNDS (3)
 /* 0 =1 rule, 1 per-dimension timing, 2 trials, 3 done */
 static int halo_tune_phase = 0;
 static int halo_tune_pos = 0;
@@ -471,9 +471,11 @@ static int halo_trial_ncfg = 0;
 static int halo_trial_cfg[4][3];
 static int halo_trial_win = 0;
 static int halo_trial_wsteps = 0;
-static double halo_trial_t0 = 0.0;
-static double halo_trial_sum[4] = { 0.0, 0.0, 0.0, 0.0 };
-static double halo_trial_cnt[4] = { 0.0, 0.0, 0.0, 0.0 };
+/* mgpu step 3h: candidate kind of each trial, best window median, per-step samples */
+static int halo_trial_id[4] = { 0, 0, 0, 0 };
+static double halo_trial_best[4] = { -1.0, -1.0, -1.0, -1.0 };
+static double halo_trial_smp[HALO_TRIAL_STEPS];
+static double halo_trial_tlast = 0.0;
 
 
 static void Halo_Tune_Apply( void )
@@ -508,11 +510,14 @@ static void Halo_Tune_Print_Cfg( char * const b, int const * const c )
 /* called at every position halo (once per MD step, on all ranks) */
 static void Halo_Tune_Step( MPI_Comm comm, int rank )
 {
-    int d, c, c2, same, best, cand[4][3];
-    double tb[12], per, mh, md;
+    int d, c, c2, k, k2, best, cand[4][3], same[16], keep[4];
+    double tb[12], mh, md, now, med, t;
     char b[64];
+    static char const * const cand_name[4] = { "per-dimension timing", "all host",
+        "=1 rule", "all device" };
 
     ++halo_tune_pos;
+    now = MPI_Wtime( );
 
     if ( halo_tune_phase == 0 && halo_tune_pos > HALO_TUNE_SKIP )
     {
@@ -539,7 +544,7 @@ static void Halo_Tune_Step( MPI_Comm comm, int rank )
             }
         }
 
-        /* candidates: per-dimension result, all host, =1 rule, all device (distinct only) */
+        /* candidates: per-dimension result, all host, =1 rule (per rank), all device */
         for ( d = 0; d < 3; ++d )
         {
             cand[0][d] = halo_tune_choice[d];
@@ -547,59 +552,90 @@ static void Halo_Tune_Step( MPI_Comm comm, int rank )
             cand[2][d] = halo_self[2 * d] ? 0 : halo_tune_hyb[d];
             cand[3][d] = halo_self[2 * d] ? 0 : 1;
         }
+        /* a candidate is tried once if it equals an earlier one on every rank (collective,
+         * so all ranks hold the same trial list) */
+        for ( c = 0; c < 4; ++c )
+        {
+            for ( c2 = 0; c2 < 4; ++c2 )
+            {
+                same[4 * c + c2] = (cand[c][0] == cand[c2][0] && cand[c][1] == cand[c2][1]
+                        && cand[c][2] == cand[c2][2]) ? 1 : 0;
+            }
+        }
+        MPI_Allreduce( MPI_IN_PLACE, same, 16, MPI_INT, MPI_MIN, comm );
         halo_trial_ncfg = 0;
         for ( c = 0; c < 4; ++c )
         {
-            same = FALSE;
-            for ( c2 = 0; c2 < halo_trial_ncfg; ++c2 )
+            keep[c] = TRUE;
+            for ( c2 = 0; c2 < c; ++c2 )
             {
-                if ( halo_trial_cfg[c2][0] == cand[c][0] && halo_trial_cfg[c2][1] == cand[c][1]
-                        && halo_trial_cfg[c2][2] == cand[c][2] )
+                if ( keep[c2] == TRUE && same[4 * c + c2] == 1 )
                 {
-                    same = TRUE;
+                    keep[c] = FALSE;
                 }
             }
-            if ( same == FALSE )
+            if ( keep[c] == TRUE )
             {
                 for ( d = 0; d < 3; ++d )
                 {
                     halo_trial_cfg[halo_trial_ncfg][d] = cand[c][d];
                 }
+                halo_trial_id[halo_trial_ncfg] = c;
+                halo_trial_best[halo_trial_ncfg] = -1.0;
                 ++halo_trial_ncfg;
             }
         }
         halo_trial_win = 0;
         halo_trial_wsteps = 0;
-        halo_trial_t0 = MPI_Wtime( );
+        halo_trial_tlast = now;
         halo_tune_phase = (halo_trial_ncfg > 1) ? 2 : 3;
         Halo_Tune_Apply( );
     }
     else if ( halo_tune_phase == 2 )
     {
-        ++halo_trial_wsteps;
-        if ( halo_trial_wsteps >= HALO_TRIAL_STEPS )
+        /* wall time of the step that just ended; the first step after a switch is not used */
+        if ( halo_trial_wsteps > 0 )
         {
-            per = (MPI_Wtime( ) - halo_trial_t0) / halo_trial_wsteps;
-            MPI_Allreduce( MPI_IN_PLACE, &per, 1, MPI_DOUBLE, MPI_MAX, comm );
+            halo_trial_smp[halo_trial_wsteps - 1] = now - halo_trial_tlast;
+        }
+        halo_trial_tlast = now;
+        ++halo_trial_wsteps;
+        if ( halo_trial_wsteps > HALO_TRIAL_STEPS )
+        {
+            /* median step of the window (drops reneighbor steps), max over ranks */
+            for ( k = 1; k < HALO_TRIAL_STEPS; ++k )
+            {
+                t = halo_trial_smp[k];
+                for ( k2 = k - 1; k2 >= 0 && halo_trial_smp[k2] > t; --k2 )
+                {
+                    halo_trial_smp[k2 + 1] = halo_trial_smp[k2];
+                }
+                halo_trial_smp[k2 + 1] = t;
+            }
+            med = 0.5 * (halo_trial_smp[(HALO_TRIAL_STEPS - 1) / 2]
+                    + halo_trial_smp[HALO_TRIAL_STEPS / 2]);
+            MPI_Allreduce( MPI_IN_PLACE, &med, 1, MPI_DOUBLE, MPI_MAX, comm );
             c = halo_trial_win % halo_trial_ncfg;
-            halo_trial_sum[c] += per;
-            halo_trial_cnt[c] += 1.0;
+            /* best window over the rounds (drops slow phases of the machine) */
+            if ( halo_trial_best[c] < 0.0 || med < halo_trial_best[c] )
+            {
+                halo_trial_best[c] = med;
+            }
             ++halo_trial_win;
             if ( halo_trial_win >= HALO_TRIAL_ROUNDS * halo_trial_ncfg )
             {
                 best = 0;
                 for ( c = 0; c < halo_trial_ncfg; ++c )
                 {
-                    if ( halo_trial_sum[c] / halo_trial_cnt[c]
-                            < halo_trial_sum[best] / halo_trial_cnt[best] )
+                    if ( halo_trial_best[c] < halo_trial_best[best] )
                     {
                         best = c;
                     }
                     if ( rank == MASTER_NODE )
                     {
                         Halo_Tune_Print_Cfg( b, halo_trial_cfg[c] );
-                        fprintf( stderr, "[INFO] halo transport trial (%s): %.3f ms per step\n",
-                                b, 1.0e3 * halo_trial_sum[c] / halo_trial_cnt[c] );
+                        fprintf( stderr, "[INFO] halo transport trial %s (rank 0: %s): %.3f ms per step\n",
+                                cand_name[halo_trial_id[c]], b, 1.0e3 * halo_trial_best[c] );
                     }
                 }
                 for ( d = 0; d < 3; ++d )
@@ -610,12 +646,11 @@ static void Halo_Tune_Step( MPI_Comm comm, int rank )
                 if ( rank == MASTER_NODE )
                 {
                     Halo_Tune_Print_Cfg( b, halo_tune_choice );
-                    fprintf( stderr, "[INFO] halo transport chosen at step %d: %s\n",
-                            halo_tune_pos, b );
+                    fprintf( stderr, "[INFO] halo transport chosen at step %d: %s (rank 0: %s)\n",
+                            halo_tune_pos, cand_name[halo_trial_id[best]], b );
                 }
             }
             halo_trial_wsteps = 0;
-            halo_trial_t0 = MPI_Wtime( );
             Halo_Tune_Apply( );
         }
     }
