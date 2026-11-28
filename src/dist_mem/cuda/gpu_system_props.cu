@@ -158,27 +158,30 @@ GPU_GLOBAL void k_compute_inertial_tensor_blocks( real const * const input,
     extern __shared__ real t_s[];
     unsigned int i, index;
     int offset;
+    real a0, a1, a2, a3, a4, a5;
 
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i < n )
+    /* one block (power-of-two size); thread j sums entries j, j + blockDim.x, ... */
+    a0 = 0.0;
+    a1 = 0.0;
+    a2 = 0.0;
+    a3 = 0.0;
+    a4 = 0.0;
+    a5 = 0.0;
+    for ( i = threadIdx.x; i < n; i += blockDim.x )
     {
-        t_s[ 6 * i ] = input[ i * 6 ];
-        t_s[ 6 * i + 1 ] = input[ i * 6 + 1 ];
-        t_s[ 6 * i + 2 ] = input[ i * 6 + 2 ];
-        t_s[ 6 * i + 3 ] = input[ i * 6 + 3 ];
-        t_s[ 6 * i + 4 ] = input[ i * 6 + 4 ];
-        t_s[ 6 * i + 5 ] = input[ i * 6 + 5 ];
+        a0 += input[ i * 6 ];
+        a1 += input[ i * 6 + 1 ];
+        a2 += input[ i * 6 + 2 ];
+        a3 += input[ i * 6 + 3 ];
+        a4 += input[ i * 6 + 4 ];
+        a5 += input[ i * 6 + 5 ];
     }
-    else
-    {
-        t_s[ 6 * i ] = 0.0;
-        t_s[ 6 * i + 1 ] = 0.0;
-        t_s[ 6 * i + 2 ] = 0.0;
-        t_s[ 6 * i + 3 ] = 0.0;
-        t_s[ 6 * i + 4 ] = 0.0;
-        t_s[ 6 * i + 5 ] = 0.0;
-    }
+    t_s[ 6 * threadIdx.x ] = a0;
+    t_s[ 6 * threadIdx.x + 1 ] = a1;
+    t_s[ 6 * threadIdx.x + 2 ] = a2;
+    t_s[ 6 * threadIdx.x + 3 ] = a3;
+    t_s[ 6 * threadIdx.x + 4 ] = a4;
+    t_s[ 6 * threadIdx.x + 5 ] = a5;
     __syncthreads( );
 
     for ( offset = blockDim.x / 2; offset > 0; offset >>= 1 )
@@ -582,6 +585,7 @@ static void GPU_Compute_Inertial_Tensor( reax_system * const system,
         real * const t, rvec my_xcm )
 {
     real *spad;
+    int red_threads;
 
     sCudaCheckMalloc( &workspace->d_workspace->scratch[0],
             &workspace->d_workspace->scratch_size[0],
@@ -612,9 +616,15 @@ static void GPU_Compute_Inertial_Tensor( reax_system * const system,
           my_xcm[0], my_xcm[1], my_xcm[2], system->n );
     cudaCheckError( );
 
-    /* reduction of block-level partial sums for inertial tensor */
-    k_compute_inertial_tensor_blocks <<< 1, control->blocks_pow_2_n,
-                                     sizeof(real) * 6 * control->blocks_pow_2_n,
+    /* reduction of block-level partial sums for inertial tensor
+     * (one block of a power-of-two size <= 1024, mgpu fix) */
+    red_threads = 32;
+    while ( red_threads < control->blocks_n && red_threads < 1024 )
+    {
+        red_threads *= 2;
+    }
+    k_compute_inertial_tensor_blocks <<< 1, red_threads,
+                                     sizeof(real) * 6 * red_threads,
                                      control->gpu_streams[0] >>>
         ( spad, &spad[6 * control->blocks_n], control->blocks_n );
     cudaCheckError( );
