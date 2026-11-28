@@ -420,7 +420,9 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
  * The index lists are refreshed after every rebuild of the ghost region
  * (GPU_Copy_Self_Ghost_Index_Host_to_Device). Environment variables:
  *   PUREMD_GPU_HALO=0          use the host path instead
- *   PUREMD_HALO_CUDA_AWARE=1   pass device buffers to MPI
+ *   PUREMD_HALO_CUDA_AWARE=1   device buffers to MPI for neighbors on this node,
+ *                              pinned host staging for neighbors on other nodes
+ *   PUREMD_HALO_CUDA_AWARE=2   device buffers to MPI for all neighbors
  *   PUREMD_HALO_BATCH=0        no batching (one pack kernel and message per list)
  *****************************************************************************/
 
@@ -447,6 +449,8 @@ static int halo_pos_ev_ok = FALSE;
 /* mgpu step 3d: batched halo (CUDA-aware MPI only; PUREMD_HALO_BATCH=0 turns it off) */
 static int halo_batch = -1;
 static int halo_merge[3] = { FALSE, FALSE, FALSE };
+/* mgpu step 3e: 1 if dimension d passes device buffers to MPI */
+static int halo_ca_dim[3] = { 0, 0, 0 };
 
 #define HALO_TAG (7000)
 #define HALO_KIND_REAL (0)
@@ -625,7 +629,11 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
         e = getenv( "PUREMD_GPU_HALO" );
         halo_enabled = (e == NULL || atoi( e ) != 0) ? 1 : 0;
         e = getenv( "PUREMD_HALO_CUDA_AWARE" );
-        halo_cuda_aware = (e != NULL && atoi( e ) != 0) ? 1 : 0;
+        halo_cuda_aware = (e != NULL) ? atoi( e ) : 0;
+        if ( halo_cuda_aware < 0 || halo_cuda_aware > 2 )
+        {
+            halo_cuda_aware = 1;
+        }
         if ( system->my_rank == MASTER_NODE )
         {
             fprintf( stderr, "[INFO] device halo exchange: %s%s\n",
@@ -673,7 +681,7 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
         if ( system->my_rank == MASTER_NODE )
         {
             fprintf( stderr, "[INFO] device halo batching: %s\n",
-                    (halo_batch == 1 && halo_cuda_aware == 1) ? "on"
+                    (halo_batch == 1 && halo_cuda_aware >= 1) ? "on (dimensions with device buffers)"
                     : ((halo_batch == 1) ? "off (needs PUREMD_HALO_CUDA_AWARE=1)" : "off") );
         }
     }
@@ -690,6 +698,48 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
         {
             halo_merge[i] = (mg[i] == 1) ? TRUE : FALSE;
         }
+    }
+
+    /* mgpu step 3e: device buffers only toward neighbors on this node (=1) */
+    {
+        static int *node_of = NULL;
+        static int printed = FALSE;
+        int me, sz, leader, d2, k2, ca;
+        MPI_Comm shm;
+
+        MPI_Comm_rank( mpi_data->comm_mesh3D, &me );
+        if ( node_of == NULL )
+        {
+            MPI_Comm_size( mpi_data->comm_mesh3D, &sz );
+            MPI_Comm_split_type( mpi_data->comm_mesh3D, MPI_COMM_TYPE_SHARED, me,
+                    MPI_INFO_NULL, &shm );
+            leader = me;
+            MPI_Allreduce( MPI_IN_PLACE, &leader, 1, MPI_INT, MPI_MIN, shm );
+            MPI_Comm_free( &shm );
+            node_of = (int *) malloc( sizeof(int) * sz );
+            MPI_Allgather( &leader, 1, MPI_INT, node_of, 1, MPI_INT, mpi_data->comm_mesh3D );
+        }
+        for ( d2 = 0; d2 < 3; ++d2 )
+        {
+            ca = (halo_cuda_aware >= 1) ? 1 : 0;
+            for ( k2 = 0; k2 < 2; ++k2 )
+            {
+                if ( halo_cuda_aware == 1 && halo_self[2 * d2 + k2] == FALSE
+                        && node_of[halo_rank[2 * d2 + k2]] != node_of[me] )
+                {
+                    ca = 0;
+                }
+            }
+            halo_ca_dim[d2] = ca;
+        }
+        if ( printed == FALSE && system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[INFO] halo buffers per dimension (rank 0): x %s, y %s, z %s\n",
+                    halo_self[0] ? "self" : (halo_ca_dim[0] ? "device" : "host"),
+                    halo_self[2] ? "self" : (halo_ca_dim[1] ? "device" : "host"),
+                    halo_self[4] ? "self" : (halo_ca_dim[2] ? "device" : "host") );
+        }
+        printed = TRUE;
     }
 
     /* the two neighbors of a dimension are both this rank or both other ranks */
@@ -968,7 +1018,7 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
             continue;
         }
 
-        if ( halo_batch == 1 && halo_cuda_aware == 1 )
+        if ( halo_batch == 1 && halo_ca_dim[d] == 1 )
         {
             Halo_Dist_Dim_Batched( comm, kind, x, d, dx, s, block_size, es );
             continue;
@@ -980,7 +1030,7 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
         for ( k = 0; k < 2; ++k )
         {
             dir = 2 * d + k;
-            if ( halo_cuda_aware == 0 )
+            if ( halo_ca_dim[d] == 0 )
             {
                 Halo_Grow_Host( &halo_hsbuf[dir], &halo_hsbuf_size[dir], es * (halo_scnt[dir] + 1) );
                 Halo_Grow_Host( &halo_hrbuf[dir], &halo_hrbuf_size[dir], es * (halo_rcnt[dir] + 1) );
@@ -1005,7 +1055,7 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
             void *rb;
 
             dir = 2 * d + k;
-            if ( halo_cuda_aware == 0 )
+            if ( halo_ca_dim[d] == 0 )
             {
                 rb = halo_hrbuf[dir];
             }
@@ -1024,7 +1074,7 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
         for ( k = 0; k < 2; ++k )
         {
             dir = 2 * d + k;
-            ret = MPI_Isend( (halo_cuda_aware == 0) ? halo_hsbuf[dir] : halo_dsbuf[dir],
+            ret = MPI_Isend( (halo_ca_dim[d] == 0) ? halo_hsbuf[dir] : halo_dsbuf[dir],
                     (int) (es * halo_scnt[dir]), MPI_BYTE, halo_rank[dir],
                     HALO_TAG + dir, comm, &req[nreq++] );
             Check_MPI_Error( ret, __FILE__, __LINE__ );
@@ -1042,7 +1092,7 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
 
             if ( kind == HALO_KIND_POS )
             {
-                if ( halo_cuda_aware == 0 )
+                if ( halo_ca_dim[d] == 0 )
                 {
                     cudaMemcpyAsync( halo_drbuf[dir], halo_hrbuf[dir], es * halo_rcnt[dir],
                             cudaMemcpyHostToDevice, s );
@@ -1053,7 +1103,7 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
                       halo_rcnt[dir], d, dx[k] );
                 cudaCheckError( );
             }
-            else if ( halo_cuda_aware == 0 )
+            else if ( halo_ca_dim[d] == 0 )
             {
                 cudaMemcpyAsync( xb + es * halo_rstr[dir], halo_hrbuf[dir],
                         es * halo_rcnt[dir], cudaMemcpyHostToDevice, s );
@@ -1156,7 +1206,7 @@ extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
             continue;
         }
 
-        if ( halo_batch == 1 && halo_cuda_aware == 1 && halo_merge[d] == TRUE )
+        if ( halo_batch == 1 && halo_ca_dim[d] == 1 && halo_merge[d] == TRUE )
         {
             int n0 = halo_scnt[2 * d], n1 = halo_scnt[2 * d + 1];
 
@@ -1195,7 +1245,7 @@ extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
         {
             dir = 2 * d + k;
             Halo_Grow_Device( &halo_drbuf[dir], &halo_drbuf_size[dir], es * (halo_scnt[dir] + 1) );
-            if ( halo_cuda_aware == 0 )
+            if ( halo_ca_dim[d] == 0 )
             {
                 Halo_Grow_Host( &halo_hsbuf[dir], &halo_hsbuf_size[dir], es * (halo_rcnt[dir] + 1) );
                 Halo_Grow_Host( &halo_hrbuf[dir], &halo_hrbuf_size[dir], es * (halo_scnt[dir] + 1) );
@@ -1215,7 +1265,7 @@ extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
         for ( k = 0; k < 2; ++k )
         {
             dir = 2 * d + k;
-            ret = MPI_Irecv( (halo_cuda_aware == 0) ? halo_hrbuf[dir] : halo_drbuf[dir],
+            ret = MPI_Irecv( (halo_ca_dim[d] == 0) ? halo_hrbuf[dir] : halo_drbuf[dir],
                     (int) (es * halo_scnt[dir]), MPI_BYTE, halo_rank[dir],
                     HALO_TAG + 2 * d + 1 - k, comm, &req[nreq++] );
             Check_MPI_Error( ret, __FILE__, __LINE__ );
@@ -1223,7 +1273,7 @@ extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
         for ( k = 0; k < 2; ++k )
         {
             dir = 2 * d + k;
-            ret = MPI_Isend( (halo_cuda_aware == 0) ? halo_hsbuf[dir] : (void *) &f[halo_rstr[dir]],
+            ret = MPI_Isend( (halo_ca_dim[d] == 0) ? halo_hsbuf[dir] : (void *) &f[halo_rstr[dir]],
                     (int) (es * halo_rcnt[dir]), MPI_BYTE, halo_rank[dir],
                     HALO_TAG + dir, comm, &req[nreq++] );
             Check_MPI_Error( ret, __FILE__, __LINE__ );
@@ -1238,7 +1288,7 @@ extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
             {
                 continue;
             }
-            if ( halo_cuda_aware == 0 )
+            if ( halo_ca_dim[d] == 0 )
             {
                 cudaMemcpyAsync( halo_drbuf[dir], halo_hrbuf[dir], es * halo_scnt[dir],
                         cudaMemcpyHostToDevice, s );
@@ -1425,7 +1475,7 @@ extern "C" int GPU_Halo_Coll_Rvec2( reax_system const * const system,
             continue;
         }
 
-        if ( halo_batch == 1 && halo_cuda_aware == 1 && halo_merge[d] == TRUE )
+        if ( halo_batch == 1 && halo_ca_dim[d] == 1 && halo_merge[d] == TRUE )
         {
             int n0 = halo_scnt[2 * d], n1 = halo_scnt[2 * d + 1];
 
@@ -1464,7 +1514,7 @@ extern "C" int GPU_Halo_Coll_Rvec2( reax_system const * const system,
         {
             dir = 2 * d + k;
             Halo_Grow_Device( &halo_drbuf[dir], &halo_drbuf_size[dir], es * (halo_scnt[dir] + 1) );
-            if ( halo_cuda_aware == 0 )
+            if ( halo_ca_dim[d] == 0 )
             {
                 Halo_Grow_Host( &halo_hsbuf[dir], &halo_hsbuf_size[dir], es * (halo_rcnt[dir] + 1) );
                 Halo_Grow_Host( &halo_hrbuf[dir], &halo_hrbuf_size[dir], es * (halo_scnt[dir] + 1) );
@@ -1482,7 +1532,7 @@ extern "C" int GPU_Halo_Coll_Rvec2( reax_system const * const system,
         for ( k = 0; k < 2; ++k )
         {
             dir = 2 * d + k;
-            ret = MPI_Irecv( (halo_cuda_aware == 0) ? halo_hrbuf[dir] : halo_drbuf[dir],
+            ret = MPI_Irecv( (halo_ca_dim[d] == 0) ? halo_hrbuf[dir] : halo_drbuf[dir],
                     (int) (es * halo_scnt[dir]), MPI_BYTE, halo_rank[dir],
                     HALO_TAG + 2 * d + 1 - k, comm, &req[nreq++] );
             Check_MPI_Error( ret, __FILE__, __LINE__ );
@@ -1490,7 +1540,7 @@ extern "C" int GPU_Halo_Coll_Rvec2( reax_system const * const system,
         for ( k = 0; k < 2; ++k )
         {
             dir = 2 * d + k;
-            ret = MPI_Isend( (halo_cuda_aware == 0) ? halo_hsbuf[dir] : (void *) &p[halo_rstr[dir]],
+            ret = MPI_Isend( (halo_ca_dim[d] == 0) ? halo_hsbuf[dir] : (void *) &p[halo_rstr[dir]],
                     (int) (es * halo_rcnt[dir]), MPI_BYTE, halo_rank[dir],
                     HALO_TAG + dir, comm, &req[nreq++] );
             Check_MPI_Error( ret, __FILE__, __LINE__ );
@@ -1505,7 +1555,7 @@ extern "C" int GPU_Halo_Coll_Rvec2( reax_system const * const system,
             {
                 continue;
             }
-            if ( halo_cuda_aware == 0 )
+            if ( halo_ca_dim[d] == 0 )
             {
                 cudaMemcpyAsync( halo_drbuf[dir], halo_hrbuf[dir], es * halo_scnt[dir],
                         cudaMemcpyHostToDevice, s );
