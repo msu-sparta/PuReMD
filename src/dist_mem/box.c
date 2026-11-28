@@ -284,12 +284,99 @@ void Setup_Boundary_Cutoffs( reax_system * const system, control_params * const 
 }
 
 
+/* mgpu step 2d: per-axis atom histograms (fractional coordinates) filled by the
+ * geometry readers before Setup_Environment */
+#define GRID_HIST_BINS (8192)
+static double *grid_hist = NULL;
+static int grid_hist_n = 0;
+
+
+void Grid_Hist_Reset( void )
+{
+    int i;
+
+    if ( grid_hist == NULL )
+    {
+        grid_hist = (double *) malloc( sizeof(double) * 3 * GRID_HIST_BINS );
+    }
+    for ( i = 0; i < 3 * GRID_HIST_BINS; ++i )
+    {
+        grid_hist[i] = 0.0;
+    }
+    grid_hist_n = 0;
+}
+
+
+/* x: position already fitted into the periodic box */
+void Grid_Hist_Add( simulation_box const * const box, rvec x )
+{
+    int d, b;
+    real f;
+
+    if ( grid_hist == NULL )
+    {
+        return;
+    }
+    for ( d = 0; d < 3; ++d )
+    {
+        f = (x[d] - box->min[d]) / box->box_norms[d];
+        b = (int) (f * GRID_HIST_BINS);
+        if ( b < 0 )
+        {
+            b = 0;
+        }
+        else if ( b >= GRID_HIST_BINS )
+        {
+            b = GRID_HIST_BINS - 1;
+        }
+        grid_hist[d * GRID_HIST_BINS + b] += 1.0;
+    }
+    ++grid_hist_n;
+}
+
+
+/* load of p equal slabs along d: returns p * (max slab fraction); *empty set if a slab
+ * holds no atom */
+static real Grid_Slab_Imbalance( int d, int p, int * const empty )
+{
+    int b, k, kb;
+    real mx, cnt;
+
+    if ( grid_hist == NULL || grid_hist_n == 0 || p <= 1 )
+    {
+        return 1.0;
+    }
+    mx = 0.0;
+    for ( k = 0; k < p; ++k )
+    {
+        cnt = 0.0;
+        for ( b = 0; b < GRID_HIST_BINS; ++b )
+        {
+            kb = (int) (((long) b * p) / GRID_HIST_BINS);
+            if ( kb == k )
+            {
+                cnt += grid_hist[d * GRID_HIST_BINS + b];
+            }
+        }
+        if ( cnt == 0.0 )
+        {
+            *empty = TRUE;
+        }
+        if ( cnt > mx )
+        {
+            mx = cnt;
+        }
+    }
+    return p * mx / grid_hist_n;
+}
+
+
 /* mgpu step 2c: choose or check the process grid (see Setup_Environment) */
 static void Setup_Process_Grid( reax_system * const system, control_params * const control )
 {
-    int d, px, py, pz, auto_grid, ok;
+    int d, px, py, pz, auto_grid, ok, empty, pass;
     int best[3];
-    real gc, cost, best_cost, len;
+    real gc, cost, best_cost, len, imb, best_imb;
     int np, my_rank;
 
     MPI_Comm_rank( MPI_COMM_WORLD, &my_rank );
@@ -309,8 +396,11 @@ static void Setup_Process_Grid( reax_system * const system, control_params * con
     if ( auto_grid == TRUE )
     {
         best_cost = -1.0;
+        best_imb = 1.0;
         best[0] = best[1] = best[2] = 0;
 
+        /* pass 0: grids without an empty slab; pass 1 (only if none): any grid */
+        for ( pass = 0; pass < 2 && best_cost < 0.0; ++pass )
         for ( px = 1; px <= np; ++px )
         {
             if ( np % px != 0 )
@@ -327,6 +417,8 @@ static void Setup_Process_Grid( reax_system * const system, control_params * con
 
                 ok = TRUE;
                 cost = 1.0;
+                imb = 1.0;
+                empty = FALSE;
                 for ( d = 0; d < 3; ++d )
                 {
                     int const pd = (d == 0) ? px : ((d == 1) ? py : pz);
@@ -337,11 +429,18 @@ static void Setup_Process_Grid( reax_system * const system, control_params * con
                         ok = FALSE;
                     }
                     cost *= len + 2.0 * gc;
+                    imb *= Grid_Slab_Imbalance( d, pd, &empty );
                 }
+                if ( pass == 0 && empty == TRUE )
+                {
+                    ok = FALSE;
+                }
+                cost *= imb;
 
                 if ( ok == TRUE && (best_cost < 0.0 || cost < best_cost * (1.0 - 1.0e-12)) )
                 {
                     best_cost = cost;
+                    best_imb = imb;
                     best[0] = px;
                     best[1] = py;
                     best[2] = pz;
@@ -371,6 +470,12 @@ static void Setup_Process_Grid( reax_system * const system, control_params * con
                     system->big_box.box_norms[0] / best[0],
                     system->big_box.box_norms[1] / best[1],
                     system->big_box.box_norms[2] / best[2], gc );
+            if ( grid_hist_n > 0 )
+            {
+                fprintf( stderr, "[INFO] grid chosen from %d atom positions: estimated load"
+                        " imbalance %.3f%s\n", grid_hist_n, best_imb,
+                        (pass > 1) ? " (every grid has an empty slab)" : "" );
+            }
         }
 
         for ( d = 0; d < 3; ++d )

@@ -7,6 +7,11 @@
 static void compute_blocks( int *blocks, int block_size, int total_threads )
 {
     *blocks = (total_threads + (block_size - 1)) / block_size;
+    /* mgpu step 2d: a rank without atoms still launches valid (empty) kernels */
+    if ( *blocks < 1 )
+    {
+        *blocks = 1;
+    }
 }
 
 

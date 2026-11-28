@@ -69,6 +69,11 @@ void Scale_Box( reax_system * const, control_params * const,
 
 //real Metric_Product( rvec, rvec, simulation_box * const );
 
+/* mgpu step 2d: atom histograms for the automatic process grid */
+void Grid_Hist_Reset( void );
+
+void Grid_Hist_Add( simulation_box const * const, rvec );
+
 #ifdef __cplusplus
 }
 #endif

@@ -94,6 +94,29 @@ void Read_Geo_File( const char * const geo_file, reax_system * const system,
     /* initialize the box */
     Setup_Big_Box( box_x, box_y, box_z, alpha, beta, gamma, &system->big_box );
 
+    /* mgpu step 2d: atom histograms for the automatic process grid */
+    {
+        long pos;
+        int nn, k, ser;
+
+        pos = ftell( geo );
+        Grid_Hist_Reset( );
+        if ( fscanf( geo, " %d", &nn ) == 1 )
+        {
+            for ( k = 0; k < nn; ++k )
+            {
+                if ( fscanf( geo, CUSTOM_ATOM_FORMAT,
+                            &ser, element, name, &x[0], &x[1], &x[2] ) != 6 )
+                {
+                    break;
+                }
+                Fit_to_Periodic_Box( &system->big_box, &x );
+                Grid_Hist_Add( &system->big_box, x );
+            }
+        }
+        fseek( geo, pos, SEEK_SET );
+    }
+
     /* initialize the simulation environment */
     Setup_Environment( system, control, mpi_data );
 
@@ -309,6 +332,31 @@ void Read_PDB_File( const char * const pdb_file, reax_system * const system,
         fprintf( stderr, "[ERROR] Read_Box_Info: no CRYST line in the pdb file!" );
         fprintf( stderr, " Terminating...\n" );
         MPI_Abort( MPI_COMM_WORLD, INVALID_GEO );
+    }
+
+    /* mgpu step 2d: atom histograms for the automatic process grid */
+    {
+        char hl[MAX_LINE + 1], hx[9], hy[9], hz[9];
+        char *ep;
+
+        Grid_Hist_Reset( );
+        fseek( pdb, 0, SEEK_SET );
+        while ( fgets( hl, MAX_LINE, pdb ) )
+        {
+            if ( strncmp( hl, "ATOM", 4 ) == 0 || strncmp( hl, "HETATM", 6 ) == 0 )
+            {
+                strncpy( hx, hl + 30, 8 );
+                hx[8] = 0;
+                strncpy( hy, hl + 38, 8 );
+                hy[8] = 0;
+                strncpy( hz, hl + 46, 8 );
+                hz[8] = 0;
+                Make_Point( strtod( hx, &ep ), strtod( hy, &ep ), strtod( hz, &ep ), &x );
+                Fit_to_Periodic_Box( &system->big_box, &x );
+                Grid_Hist_Add( &system->big_box, x );
+            }
+        }
+        fseek( pdb, 0, SEEK_SET );
     }
 
     /* initialize the simulation environment */
