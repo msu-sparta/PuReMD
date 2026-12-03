@@ -1023,10 +1023,18 @@ GPU_GLOBAL void k_valence_angles_part1_opt( reax_atom const * const my_atoms,
 }
 
 
+/* lanes per atom in k_valence_angles_list_opt (logical warps, see gpu_helpers.h) */
+#ifndef LW_VAL_LIST
+  #define LW_VAL_LIST LW_SHORT_LIST(8)
+#endif
+
 /* List part of the valence angle kernel (see k_valence_angles_pairs): bond order
  * sums of atom j, the three-body lists, and the records of the angles with energy */
 /* step 66: register cap through launch bounds */
-GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( reax_atom const * const my_atoms,
+#ifndef LB_VAL_LIST
+#define LB_VAL_LIST (5)
+#endif
+GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_LIST) k_valence_angles_list_opt( reax_atom const * const my_atoms,
         real const * const gp_l, single_body_parameters const * const sbp,
         two_body_parameters const * const tbp, three_body_header const * const thbh,
         real thb_cut, real const * const total_bond_order, real const * const Delta_boc,
@@ -1070,9 +1078,8 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
 #define TBL (thb_list.three_body_list_gpu)
 
     thread_id = blockIdx.x * blockDim.x + threadIdx.x;
-    /* all threads within a warp are assigned the interactions
-     * for a unique atom */
-    j = thread_id / warpSize;
+    /* LW_VAL_LIST lanes of a warp are assigned the interactions of one atom */
+    j = thread_id / LW_VAL_LIST;
 
     if ( j >= N )
     {
@@ -1080,7 +1087,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
     }
 
     /* per-atom outputs of the pair kernel start from zero */
-    if ( threadIdx.x % warpSize == 0 )
+    if ( threadIdx.x % LW_VAL_LIST == 0 )
     {
         e_ang_g[j] = 0.0;
         e_pen_g[j] = 0.0;
@@ -1095,7 +1102,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
     {
         temp_d = (hipcub::WarpReduce<double>::TempStorage *) &temp_i[blockDim.x / warpSize];
         warp_id = threadIdx.x / warpSize;
-        lane_id = thread_id % warpSize;
+        lane_id = thread_id % LW_VAL_LIST;
         const real p_pen2 = gp_l[19];
         const real p_pen3 = gp_l[20];
         const real p_pen4 = gp_l[21];
@@ -1124,7 +1131,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
         /* a ghost atom j only needs its angles stored for the torsions: energies and
          * forces are computed for native j, so skip the per-atom terms, the
          * reductions and the per-bond derivative terms for ghosts */
-        const int nitr_j = (j < n) ? (end_j - start_j + warpSize - 1) / warpSize : 0;
+        const int nitr_j = (j < n) ? (end_j - start_j + LW_VAL_LIST - 1) / LW_VAL_LIST : 0;
         const real p_val3 = sbp[type_j].p_val3;
         const real p_val5 = sbp[type_j].p_val5;
 
@@ -1146,18 +1153,18 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
                 prod_SBO *= EXP( -temp );
             }
 
-            t += warpSize;
+            t += LW_VAL_LIST;
         }
 
         if ( j < n )
         {
-            SBOp = hipcub::WarpReduce<double>(temp_d[warp_id]).Sum(SBOp);
-            prod_SBO = hipcub::WarpReduce<double>(temp_d[warp_id]).Reduce(prod_SBO, Prod());
+            SBOp = LW_SUM( LW_VAL_LIST, temp_d[warp_id], SBOp );
+            prod_SBO = LW_PROD( LW_VAL_LIST, temp_d[warp_id], prod_SBO );
         }
 
         /* broadcast redux results from lane 0 */
-        SBOp = hipcub::ShuffleIndex<WARP_SIZE>( SBOp, 0, FULL_WARP_MASK );
-        prod_SBO = hipcub::ShuffleIndex<WARP_SIZE>( prod_SBO, 0, FULL_WARP_MASK );
+        SBOp = LW_LANE0( LW_VAL_LIST, SBOp );
+        prod_SBO = LW_LANE0( LW_VAL_LIST, prod_SBO );
 
         /* modifications to match Adri's code - 09/01/09 */
         if ( vlpex_j >= 0.0 )
@@ -1211,15 +1218,25 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
         lane_mask_t vm0, vm1;
         const int nb = end_j - start_j;
 
-        vm0 = __ballot_sync( FULL_WARP_MASK, (start_j + lane_id < end_j)
-                && (BL.BO[start_j + lane_id] - thb_cut >= 0.0) );
-        vm1 = __ballot_sync( FULL_WARP_MASK, (start_j + warpSize + lane_id < end_j)
-                && (BL.BO[start_j + warpSize + lane_id] - thb_cut >= 0.0) );
+        /* bit q of (vm0, vm1): bond q of atom j is above the cutoff, for the first
+         * 2 * WARP_SIZE bonds whatever the width of the logical warp */
+        vm0 = 0;
+        vm1 = 0;
         nvalid = 0;
-        for ( itr = 0, t = start_j + lane_id; itr < (nb + warpSize - 1) / warpSize; ++itr, t += warpSize )
+        for ( itr = 0, t = start_j + lane_id; itr < (nb + LW_VAL_LIST - 1) / LW_VAL_LIST; ++itr, t += LW_VAL_LIST )
         {
-            nvalid += LANE_POPC( __ballot_sync( FULL_WARP_MASK, (t < end_j)
-                        && (BL.BO[t] - thb_cut >= 0.0) ) );
+            const lane_mask_t vm = lw_ballot<LW_VAL_LIST>( (t < end_j)
+                    && (BL.BO[t] - thb_cut >= 0.0) );
+
+            if ( itr * LW_VAL_LIST < WARP_SIZE )
+            {
+                vm0 |= vm << (itr * LW_VAL_LIST);
+            }
+            else if ( itr * LW_VAL_LIST < 2 * WARP_SIZE )
+            {
+                vm1 |= vm << (itr * LW_VAL_LIST - WARP_SIZE);
+            }
+            nvalid += LANE_POPC( vm );
         }
 
         /* One lane per unordered pair of bonds (pi > pk) of atom j: the angle is
@@ -1229,10 +1246,10 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
         auto rank_of = [&]( int qq ) -> int
         {
             int rr;
-            if ( nb <= 2 * warpSize )
+            if ( nb <= 2 * WARP_SIZE )
             {
-                rr = (qq < warpSize) ? LANE_POPC( vm0 & LANE_LT_MASK( qq ) )
-                    : LANE_POPC( vm0 ) + LANE_POPC( vm1 & LANE_LT_MASK( qq - warpSize ) );
+                rr = (qq < WARP_SIZE) ? LANE_POPC( vm0 & LANE_LT_MASK( qq ) )
+                    : LANE_POPC( vm0 ) + LANE_POPC( vm1 & LANE_LT_MASK( qq - WARP_SIZE ) );
             }
             else
             {
@@ -1267,7 +1284,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
          * needed are appended to a packed record array, and k_valence_angles_pairs
          * computes them with one thread per record, so that no lane idles through the
          * angle math. */
-        for ( itr = 0, m = lane_id; itr < (npair + warpSize - 1) / warpSize; ++itr, m += warpSize )
+        for ( itr = 0, m = lane_id; itr < (npair + LW_VAL_LIST - 1) / LW_VAL_LIST; ++itr, m += LW_VAL_LIST )
         {
             int energy = 0;
 
@@ -1337,7 +1354,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
                 }
             }
 
-            const lane_mask_t en = __ballot_sync( FULL_WARP_MASK, energy == 1 );
+            const lane_mask_t en = lw_ballot<LW_VAL_LIST>( energy == 1 );
 
             if ( en != 0 )
             {
@@ -1347,7 +1364,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
                 {
                     base = atomicAdd( rec_cnt, LANE_POPC( en ) );
                 }
-                base = __shfl_sync( FULL_WARP_MASK, base, 0 );
+                base = lw_shfl<LW_VAL_LIST>( base, 0 );
 
                 if ( energy == 1 )
                 {
@@ -1365,7 +1382,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_valence_angles_list_opt( 
         }
 
         /* end of the three-body list of every bond of atom j, one bond per lane */
-        for ( itr = 0, t = start_j + lane_id; itr < (nb + warpSize - 1) / warpSize; ++itr, t += warpSize )
+        for ( itr = 0, t = start_j + lane_id; itr < (nb + LW_VAL_LIST - 1) / LW_VAL_LIST; ++itr, t += LW_VAL_LIST )
         {
             if ( t < end_j )
             {
@@ -2924,7 +2941,7 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
                     val_ap = d_vdw_pack;
                 }
 
-                k_valence_angles_list_opt <<< control->blocks_warp_N, control->gpu_block_size,
+                k_valence_angles_list_opt <<< LW_BLOCKS( system->N, LW_VAL_LIST, control->gpu_block_size ), control->gpu_block_size,
                                            (sizeof(hipcub::WarpScan<int>::TempStorage)
                                             + sizeof(hipcub::WarpReduce<double>::TempStorage)) * (control->gpu_block_size / WARP_SIZE),
                                            control->gpu_streams[3] >>>

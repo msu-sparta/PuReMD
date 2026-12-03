@@ -955,7 +955,10 @@ __device__ __forceinline__ static void vdwf_pair( vdw_atom const * const pk, vdw
 }
 
 
-GPU_GLOBAL void __launch_bounds__(256, 3) k_vdW_coulomb_energy_pack_fast( vdw_atom const * const pk,
+#ifndef LB_NB
+#define LB_NB (3)
+#endif
+GPU_GLOBAL void __launch_bounds__(256, LB_NB) k_vdW_coulomb_energy_pack_fast( vdw_atom const * const pk,
         vdw_pp const * const pp, real const * const gp_l, int vdw_type,
         real cutoff, double const * const tap_coef, double const * const dtap_coef, rvec * const f,
         reax_list far_nbr_list, int n, int num_atom_types,

@@ -151,6 +151,11 @@ GPU_GLOBAL void k_bonds( reax_atom const * const my_atoms, real const * const gp
 }
 
 
+/* lanes per atom in k_bonds_opt (logical warps, see gpu_helpers.h) */
+#ifndef LW_BONDS
+  #define LW_BONDS LW_SHORT_LIST(8)
+#endif
+
 /* step 59: register cap through launch bounds (blocks of at most
  * GPU_BLOCK_SIZE threads, LB_BONDS blocks per SM) */
 #ifndef LB_BONDS
@@ -172,9 +177,8 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS) k_bonds_opt( reax_at
 #define BL (bond_list.bond_list_gpu)
 
     thread_id = blockIdx.x * blockDim.x + threadIdx.x;
-    /* all threads within a warp are assigned the interactions
-     * for a unique atom */
-    i = thread_id / warpSize;
+    /* LW_BONDS lanes of a warp are assigned the interactions of one atom */
+    i = thread_id / LW_BONDS;
 
     if ( i >= n )
     {
@@ -182,7 +186,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS) k_bonds_opt( reax_at
     }
 
     warp_id = threadIdx.x / warpSize;
-    lane_id = thread_id % warpSize;
+    lane_id = thread_id % LW_BONDS;
     const real gp3 = gp_l[3];
     const real gp4 = gp_l[4];
     const real gp7 = gp_l[7];
@@ -199,7 +203,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS) k_bonds_opt( reax_at
     const int flag_i_C = GPU_strncmp( sbp[type_i].name, "C", sizeof(sbp[type_i].name) );
     const int flag_i_O = GPU_strncmp( sbp[type_i].name, "O", sizeof(sbp[type_i].name) );
 
-    for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr )
+    for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + LW_BONDS - 1) / LW_BONDS; ++itr )
     {
         if ( pj < end_i )
         {
@@ -269,11 +273,11 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS) k_bonds_opt( reax_at
             }
         }
 
-        pj += warpSize;
+        pj += LW_BONDS;
     }
 
-    CdDelta_i = hipcub::WarpReduce<double>(temp_d[warp_id]).Sum(CdDelta_i);
-    e_bond_ = hipcub::WarpReduce<double>(temp_d[warp_id]).Sum(e_bond_);
+    CdDelta_i = LW_SUM( LW_BONDS, temp_d[warp_id], CdDelta_i );
+    e_bond_ = LW_SUM( LW_BONDS, temp_d[warp_id], e_bond_ );
 
     if ( lane_id == 0 )
     {
@@ -337,7 +341,7 @@ void GPU_Compute_Bonds( reax_system const * const system,
 //        );
 //    hipCheckError( );
 
-    k_bonds_opt <<< control->blocks_warp_n, control->gpu_block_size,
+    k_bonds_opt <<< LW_BLOCKS( system->n, LW_BONDS, control->gpu_block_size ), control->gpu_block_size,
                 sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
                 control->gpu_streams[1] >>>
         ( system->d_my_atoms, system->reax_param.gp.d_l,

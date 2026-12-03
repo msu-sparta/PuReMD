@@ -1454,6 +1454,11 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
 /* Same as k_init_bonds_opt, but scans the bond candidates only, with positions
  * and types read from the compact atom records and the atom index of each
  * candidate from cand_j */
+/* lanes per atom in k_init_bonds_cand_pack (logical warps, see gpu_helpers.h) */
+#ifndef LW_BONDS_CAND
+  #define LW_BONDS_CAND LW_SHORT_LIST(16)
+#endif
+
 /* step 59: register cap through launch bounds (blocks of at most
  * GPU_BLOCK_SIZE threads, LB_BONDS_CAND blocks per SM) */
 #ifndef LB_BONDS_CAND
@@ -1482,14 +1487,14 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
     rvec dDeltap_self_i;
     rvec x_i, dv;
 
-    i = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
+    i = (blockIdx.x * blockDim.x + threadIdx.x) / LW_BONDS_CAND;
 
     if ( i >= N ) {
         return;
     }
 
     warp_id = threadIdx.x / warpSize;
-    lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
+    lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % LW_BONDS_CAND;
     temp22 = (cub::WarpReduce<double>::TempStorage *) &temp21[warp_id];
     type_i = pk[i].type;
     x_i[0] = pk[i].x[0];
@@ -1510,7 +1515,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
 //        bond_mark[i] = 1000;
     }
 
-    for ( itr = 0, c = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
+    for ( itr = 0, c = start_i + lane_id; itr < (end_i - start_i + LW_BONDS_CAND - 1) / LW_BONDS_CAND; ++itr ) {
         /* candidates hold far neighbor list positions, in far list order */
         pj = (c < end_i) ? cand[c] : 0;
         /* distance and displacement from the positions */
@@ -1564,7 +1569,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
 
         offset = (c < end_i && r_ij <= cutoff && BO >= bo_cut) ? 1 : 0;
         flag = (offset == 1) ? TRUE : FALSE;
-        const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
+        const lane_mask_t wmask = lw_ballot<LW_BONDS_CAND>( flag == TRUE );
         offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
 
         if ( flag == TRUE ) {
@@ -1588,13 +1593,13 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
         /* get btop_i from thread in last lane */
         btop_i += LANE_POPC( wmask );
 
-        c += warpSize;
+        c += LW_BONDS_CAND;
     }
 
-    total_bond_order_i = cub::WarpReduce<double>(temp22[warp_id]).Sum(total_bond_order_i);
-    dDeltap_self_i[0] = cub::WarpReduce<double>(temp22[warp_id]).Sum(dDeltap_self_i[0]);
-    dDeltap_self_i[1] = cub::WarpReduce<double>(temp22[warp_id]).Sum(dDeltap_self_i[1]);
-    dDeltap_self_i[2] = cub::WarpReduce<double>(temp22[warp_id]).Sum(dDeltap_self_i[2]);
+    total_bond_order_i = LW_SUM( LW_BONDS_CAND, temp22[warp_id], total_bond_order_i );
+    dDeltap_self_i[0] = LW_SUM( LW_BONDS_CAND, temp22[warp_id], dDeltap_self_i[0] );
+    dDeltap_self_i[1] = LW_SUM( LW_BONDS_CAND, temp22[warp_id], dDeltap_self_i[1] );
+    dDeltap_self_i[2] = LW_SUM( LW_BONDS_CAND, temp22[warp_id], dDeltap_self_i[2] );
 
     if ( lane_id == 0 )
     {
@@ -3197,7 +3202,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
 
             cudaStreamWaitEvent( control->gpu_streams[1], pack_ev, 0 );
 
-            k_init_bonds_cand_pack <<< control->blocks_warp_N, control->gpu_block_size,
+            k_init_bonds_cand_pack <<< LW_BLOCKS( system->N, LW_BONDS_CAND, control->gpu_block_size ), control->gpu_block_size,
                          (sizeof(cub::WarpScan<int>::TempStorage)
                           + sizeof(cub::WarpReduce<double>::TempStorage)) * (control->gpu_block_size / WARP_SIZE),
                          control->gpu_streams[1] >>>

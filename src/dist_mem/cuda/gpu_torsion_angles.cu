@@ -948,15 +948,21 @@ GPU_GLOBAL void k_torsion_angles_part1_opt( reax_atom const * const my_atoms,
 
 
 #if defined(GPU_KERNEL_ATOMIC) && !defined(GPU_STREAM_SINGLE_ACCUM) && !defined(GPU_ATOMIC_EV)
+/* lanes per atom in k_torsion_angles_list (logical warps, see gpu_helpers.h) */
+#ifndef LW_TOR_LIST
+  #define LW_TOR_LIST LW_SHORT_LIST(32)
+#endif
+
+
 GPU_DEVICE static inline int Tor_Owner_Lane( int excl, int t )
 {
     int lo, step, e;
 
     /* largest lane s with excl_s <= t (excl is nondecreasing over the lanes) */
     lo = 0;
-    for ( step = WARP_SIZE / 2; step > 0; step >>= 1 )
+    for ( step = LW_TOR_LIST / 2; step > 0; step >>= 1 )
     {
-        e = __shfl_sync( FULL_LANE_MASK, excl, lo + step );
+        e = lw_shfl<LW_TOR_LIST>( excl, lo + step );
         if ( e <= t )
         {
             lo += step;
@@ -992,14 +998,14 @@ GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
     }
 
     const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
-    const int j = thread_id / warpSize;
+    const int j = thread_id / LW_TOR_LIST;
 
     if ( j >= n )
     {
         return;
     }
 
-    const int lane_id = thread_id % warpSize;
+    const int lane_id = thread_id % LW_TOR_LIST;
 
     /* per-atom energies are summed by the torsion kernel with atomic adds */
     if ( lane_id == 0 )
@@ -1018,7 +1024,7 @@ GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
     const int start_j = Start_Index( j, &bond_list );
     const int nb = End_Index( j, &bond_list ) - start_j;
 
-    for ( int base = 0; base < nb; base += warpSize )
+    for ( int base = 0; base < nb; base += LW_TOR_LIST )
     {
         int pk = 0, np_i = 0, np_l = 0, start_pk = 0, start_pj = 0, type_k = 0;
 
@@ -1050,27 +1056,27 @@ GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
         /* join the pair counts of the bonds of this round */
         const int cnt = np_i * np_l;
         int incl = cnt;
-        for ( int s = 1; s < WARP_SIZE; s <<= 1 )
+        for ( int s = 1; s < LW_TOR_LIST; s <<= 1 )
         {
-            const int v = __shfl_up_sync( FULL_LANE_MASK, incl, s );
+            const int v = lw_shfl_up<LW_TOR_LIST>( incl, s );
             if ( lane_id >= s )
             {
                 incl += v;
             }
         }
         const int excl = incl - cnt;
-        const int total = __shfl_sync( FULL_LANE_MASK, incl, WARP_SIZE - 1 );
+        const int total = lw_shfl<LW_TOR_LIST>( incl, LW_TOR_LIST - 1 );
 
-        for ( int t0 = 0; t0 < total; t0 += WARP_SIZE )
+        for ( int t0 = 0; t0 < total; t0 += LW_TOR_LIST )
         {
             const int t = t0 + lane_id;
             const int src = Tor_Owner_Lane( excl, t );
-            const int o_pk = __shfl_sync( FULL_LANE_MASK, pk, src );
-            const int o_np_l = __shfl_sync( FULL_LANE_MASK, np_l, src );
-            const int o_start_pk = __shfl_sync( FULL_LANE_MASK, start_pk, src );
-            const int o_start_pj = __shfl_sync( FULL_LANE_MASK, start_pj, src );
-            const int o_type_k = __shfl_sync( FULL_LANE_MASK, type_k, src );
-            const int o_excl = __shfl_sync( FULL_LANE_MASK, excl, src );
+            const int o_pk = lw_shfl<LW_TOR_LIST>( pk, src );
+            const int o_np_l = lw_shfl<LW_TOR_LIST>( np_l, src );
+            const int o_start_pk = lw_shfl<LW_TOR_LIST>( start_pk, src );
+            const int o_start_pj = lw_shfl<LW_TOR_LIST>( start_pj, src );
+            const int o_type_k = lw_shfl<LW_TOR_LIST>( type_k, src );
+            const int o_excl = lw_shfl<LW_TOR_LIST>( excl, src );
             int hit = 0, pi = 0, pl = 0;
 
             if ( t < total )
@@ -1104,7 +1110,7 @@ GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
                 }
             }
 
-            const lane_mask_t en = __ballot_sync( FULL_LANE_MASK, hit == 1 );
+            const lane_mask_t en = lw_ballot<LW_TOR_LIST>( hit == 1 );
 
             if ( en != 0 )
             {
@@ -1114,7 +1120,7 @@ GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
                 {
                     slot = atomicAdd( rec_cnt, LANE_POPC( en ) );
                 }
-                slot = __shfl_sync( FULL_LANE_MASK, slot, 0 );
+                slot = lw_shfl<LW_TOR_LIST>( slot, 0 );
 
                 if ( hit == 1 )
                 {
@@ -1882,7 +1888,7 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
                 sCudaMemsetAsync( d_tor_cnt, 0, sizeof(int),
                         control->gpu_streams[3], __FILE__, __LINE__ );
 
-                k_torsion_angles_list <<< control->blocks_warp_n, control->gpu_block_size,
+                k_torsion_angles_list <<< LW_BLOCKS( system->n, LW_TOR_LIST, control->gpu_block_size ), control->gpu_block_size,
                                         0, control->gpu_streams[3] >>>
                     ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_tbp,
                       system->reax_param.d_thbp, system->reax_param.d_fbp,

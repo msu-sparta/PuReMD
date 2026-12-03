@@ -120,6 +120,12 @@ GPU_GLOBAL void k_atom_energy_part1( reax_atom const * const my_atoms,
 }
 
 
+/* lanes per atom in k_atom_energy_part1_opt and k_atom_energy_part2_opt (logical warps, see gpu_helpers.h) */
+#ifndef LW_AE
+  #define LW_AE LW_SHORT_LIST(8)
+#endif
+
+
 /* Compute lone pair term */
 GPU_GLOBAL void k_atom_energy_part1_opt( reax_atom const * const my_atoms,
         real const * const gp_l, single_body_parameters const * const sbp,
@@ -138,9 +144,8 @@ GPU_GLOBAL void k_atom_energy_part1_opt( reax_atom const * const my_atoms,
 #define BL (bond_list.bond_list_gpu)
 
     thread_id = blockIdx.x * blockDim.x + threadIdx.x;
-    /* all threads within a warp are assigned the interactions
-     * for a unique atom */
-    i = thread_id / warpSize;
+    /* LW_AE lanes of a warp are assigned the interactions of one atom */
+    i = thread_id / LW_AE;
 
     if ( i >= n )
     {
@@ -148,7 +153,7 @@ GPU_GLOBAL void k_atom_energy_part1_opt( reax_atom const * const my_atoms,
     }
 
     warp_id = threadIdx.x / warpSize;
-    lane_id = thread_id % warpSize;
+    lane_id = thread_id % LW_AE;
     p_lp3 = gp_l[5];
     type_i = my_atoms[i].type;
     start_i = Start_Index( i, &bond_list );
@@ -181,7 +186,7 @@ GPU_GLOBAL void k_atom_energy_part1_opt( reax_atom const * const my_atoms,
     if ( gp_l[5] > 0.001
             && GPU_strncmp( sbp[type_i].name, "C", sizeof(sbp[type_i].name) ) == 0 )
     {
-        for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr )
+        for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + LW_AE - 1) / LW_AE; ++itr )
         {
             if ( pj < end_i && my_atoms[i].orig_id < 
                     my_atoms[BL.nbr[pj]].orig_id )
@@ -208,12 +213,12 @@ GPU_GLOBAL void k_atom_energy_part1_opt( reax_atom const * const my_atoms,
                 }    
             }
 
-            pj += warpSize;
+            pj += LW_AE;
         }
     }
 
-    CdDelta_i = cub::WarpReduce<double>(temp1[warp_id]).Sum(CdDelta_i);
-    e_lp = cub::WarpReduce<double>(temp1[warp_id]).Sum(e_lp);
+    CdDelta_i = LW_SUM( LW_AE, temp1[warp_id], CdDelta_i );
+    e_lp = LW_SUM( LW_AE, temp1[warp_id], e_lp );
 
     if ( lane_id == 0 )
     {
@@ -380,7 +385,10 @@ GPU_GLOBAL void k_atom_energy_part2( reax_atom const * const my_atoms,
 
 /* Compute over- and under-coordination terms */
 /* step 66: register cap through launch bounds */
-GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_atom_energy_part2_opt( reax_atom const * const my_atoms,
+#ifndef LB_AE2
+#define LB_AE2 (5)
+#endif
+GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_AE2) k_atom_energy_part2_opt( reax_atom const * const my_atoms,
         real const * const gp_l, single_body_parameters const * const sbp,
         two_body_parameters const * const tbp,
         real const * const Delta, real const * const Delta_lp_temp,
@@ -402,9 +410,8 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_atom_energy_part2_opt( re
 #define BL (bond_list.bond_list_gpu)
 
     thread_id = blockIdx.x * blockDim.x + threadIdx.x;
-    /* all threads within a warp are assigned the interactions
-     * for a unique atom */
-    i = thread_id / warpSize;
+    /* LW_AE lanes of a warp are assigned the interactions of one atom */
+    i = thread_id / LW_AE;
 
     if ( i >= n )
     {
@@ -412,7 +419,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_atom_energy_part2_opt( re
     }
 
     warp_id = threadIdx.x / warpSize;
-    lane_id = thread_id % warpSize;
+    lane_id = thread_id % LW_AE;
     const real p_ovun3 = gp_l[32];
     const real p_ovun4 = gp_l[31];
     const real p_ovun6 = gp_l[6];
@@ -439,7 +446,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_atom_energy_part2_opt( re
         dfvl = 1.0;
     }
 
-    for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr )
+    for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + LW_AE - 1) / LW_AE; ++itr )
     {
         if ( pj < end_i )
         {
@@ -452,15 +459,15 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_atom_energy_part2_opt( re
                 * ( BL.BO_pi[pj] + BL.BO_pi2[pj] );
         }
 
-        pj += warpSize;
+        pj += LW_AE;
     }
 
-    sum_ovun1 = cub::WarpReduce<double>(temp2[warp_id]).Sum(sum_ovun1);
-    sum_ovun2 = cub::WarpReduce<double>(temp2[warp_id]).Sum(sum_ovun2);
+    sum_ovun1 = LW_SUM( LW_AE, temp2[warp_id], sum_ovun1 );
+    sum_ovun2 = LW_SUM( LW_AE, temp2[warp_id], sum_ovun2 );
     /* WarpReduce returns the sum in lane 0 only, and every lane uses these
      * sums for the per-bond coefficients below, so broadcast them */
-    sum_ovun1 = __shfl_sync( FULL_LANE_MASK, sum_ovun1, 0 );
-    sum_ovun2 = __shfl_sync( FULL_LANE_MASK, sum_ovun2, 0 );
+    sum_ovun1 = lw_shfl<LW_AE>( sum_ovun1, 0 );
+    sum_ovun2 = lw_shfl<LW_AE>( sum_ovun2, 0 );
 
     exp_ovun1 = p_ovun3 * EXP( p_ovun4 * sum_ovun2 );
     inv_exp_ovun1 = 1.0 / (1.0 + exp_ovun1);
@@ -520,7 +527,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_atom_energy_part2_opt( re
         CdDelta_i += CEover3 + CEunder3;
     }
 
-    CdDelta_i = cub::WarpReduce<double>(temp2[warp_id]).Sum(CdDelta_i);
+    CdDelta_i = LW_SUM( LW_AE, temp2[warp_id], CdDelta_i );
 
     if ( lane_id == 0 )
     {
@@ -531,7 +538,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_atom_energy_part2_opt( re
 #endif
     }
 
-    for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr )
+    for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + LW_AE - 1) / LW_AE; ++itr )
     {
         if ( pj < end_i )
         {
@@ -562,7 +569,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, 5) k_atom_energy_part2_opt( re
 #endif
         }
 
-        pj += warpSize;
+        pj += LW_AE;
     }
 
 #undef BL
@@ -648,7 +655,7 @@ void GPU_Compute_Atom_Energy( reax_system const * const system,
 //         );
 //    cudaCheckError( );
 
-    k_atom_energy_part1_opt <<< control->blocks_warp_n, control->gpu_block_size,
+    k_atom_energy_part1_opt <<< LW_BLOCKS( system->n, LW_AE, control->gpu_block_size ), control->gpu_block_size,
                             sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
                             control->gpu_streams[0] >>>
         ( system->d_my_atoms, system->reax_param.gp.d_l,
@@ -687,7 +694,7 @@ void GPU_Compute_Atom_Energy( reax_system const * const system,
 //         );
 //    cudaCheckError( );
 
-    k_atom_energy_part2_opt <<< control->blocks_warp_n, control->gpu_block_size,
+    k_atom_energy_part2_opt <<< LW_BLOCKS( system->n, LW_AE, control->gpu_block_size ), control->gpu_block_size,
                             sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
                             control->gpu_streams[0] >>>
         ( system->d_my_atoms, system->reax_param.gp.d_l,

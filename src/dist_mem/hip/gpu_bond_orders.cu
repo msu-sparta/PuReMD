@@ -698,6 +698,12 @@ GPU_GLOBAL void k_bond_order_part2_pre( reax_atom const * const my_atoms, real c
 }
 
 
+/* lanes per atom in k_bond_order_part2_pack (logical warps, see gpu_helpers.h) */
+#ifndef LW_BO2
+  #define LW_BO2 LW_SHORT_LIST(8)
+#endif
+
+
 /* step 63: k_bond_order_part2_pre with the atom types read from the compact atom
  * records and the correction parameters from the pair table bpp (one 48 byte record
  * instead of five fields spread over two_body_parameters), at most 64 registers */
@@ -719,16 +725,15 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
 #define BL (bond_list.bond_list_gpu)
 
     thread_id = blockIdx.x * blockDim.x + threadIdx.x;
-    /* all threads within a warp are assigned the interactions
-     * for a unique atom */
-    i = thread_id / warpSize;
+    /* LW_BO2 lanes of a warp are assigned the interactions of one atom */
+    i = thread_id / LW_BO2;
 
     if ( i >= N ) {
         return;
     }
 
     warp_id = threadIdx.x / warpSize;
-    lane_id = thread_id % warpSize;
+    lane_id = thread_id % LW_BO2;
 
     const real p_boc1 = gp_l[0];
     const real p_boc2 = gp_l[1];
@@ -742,7 +747,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
     end_i = End_Index( i, &bond_list );
     total_bond_order_i = 0.0;
 
-    for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
+    for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + LW_BO2 - 1) / LW_BO2; ++itr ) {
         if ( pj < end_i ) {
             j = BL.nbr[pj];
             type_j = ap[j].type;
@@ -891,10 +896,10 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
             /* NOTE: handle sym_index later in k_bond_order_part3 */
         }
 
-        pj += warpSize;
+        pj += LW_BO2;
     }
 
-    total_bond_order_i = hipcub::WarpReduce<double>(temp2[warp_id]).Sum(total_bond_order_i);
+    total_bond_order_i = LW_SUM( LW_BO2, temp2[warp_id], total_bond_order_i );
 
     if ( lane_id == 0 ) {
         total_bond_order[i] += total_bond_order_i;
@@ -1413,7 +1418,7 @@ void GPU_Compute_Bond_Orders( reax_system const * const system,
 
         hipStreamWaitEvent( control->gpu_streams[0], pack_ev, 0 );
 
-        k_bond_order_part2_pack <<< control->blocks_warp_N, control->gpu_block_size,
+        k_bond_order_part2_pack <<< LW_BLOCKS( system->N, LW_BO2, control->gpu_block_size ), control->gpu_block_size,
                            sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
                            control->gpu_streams[0] >>>
             ( system->d_my_atoms, system->reax_param.gp.d_l, system->reax_param.d_sbp, 
