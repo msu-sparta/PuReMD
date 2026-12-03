@@ -57,6 +57,27 @@ size_t vdw_pack_size = 0;
 /* incremented by gpu_forces.cu each time it packed positions, types and ids */
 int gpu_vdw_pack_gen = 0;
 static int vdw_pack_gen_seen = 0;
+/* Layout of the force accumulator of the nonbonded stream (f_vdw_clmb).
+ * The pair kernel adds the force on the second atom of every pair with atomic
+ * adds. On GPUs that serve atomic adds from memory instead of the cache (seen
+ * on AMD MI300A: one 64 byte write to memory per cache line that an atomic
+ * instruction touches), the number of lines matters more than the number of
+ * adds. The neighbors of an atom mostly have consecutive indices, so with one
+ * array per component (x at [j], y at [N + j], z at [2 N + j]) the lanes of a
+ * warp share a line among 8 atoms instead of 2.67 with the array of rvec.
+ * GPU_NB_F_SOA selects the layout that k_vdW_coulomb_energy_pack_fast writes;
+ * the other nonbonded kernels always write the array of rvec.
+ * gpu_f_vdw_clmb_soa tells the sum over the streams (k_reduction_stream_part1)
+ * what the current step used: 0 for the array of rvec, else the stride N.
+ * Default: on for AMD GPUs (measured on MI300A only), off elsewhere. */
+#ifndef GPU_NB_F_SOA
+  #if defined(__HIP_PLATFORM_AMD__)
+    #define GPU_NB_F_SOA (1)
+  #else
+    #define GPU_NB_F_SOA (0)
+  #endif
+#endif
+int gpu_f_vdw_clmb_soa = 0;
 /* step 51: pairs within the cutoff plus the bond candidate skin */
 extern int gpu_bond_cand_gen;
 extern real gpu_bond_cand_tight_skin;
@@ -887,7 +908,7 @@ __device__ __forceinline__ static void vdwf_pair( vdw_atom const * const pk, vdw
         int j, real r_ij, rvec x_i, real q_i, int orig_i, int type_i, int num_atom_types,
         int vdw_type, real p_vdW1, real p_vdW1i,
         double const * const tap_coef, double const * const dtap_coef,
-        rvec * const f, rvec f_i, real * e_vdW_, real * e_ele_ )
+        rvec * const f, int f_soa, rvec f_i, real * e_vdW_, real * e_ele_ )
 {
     rvec dv, temp;
     real tap, dtap, inv_r, self_coef, exp1, exp2, e_base, de_base, e_core, de_core;
@@ -951,8 +972,17 @@ __device__ __forceinline__ static void vdwf_pair( vdw_atom const * const pk, vdw
 
     rvec_Scale( temp, -(CEvd + CEclmb) * inv_r, dv );
     rvec_Add( f_i, temp );
-    rvec_Scale( temp, -1.0, temp );
-    atomic_rvecAdd( f[j], temp );
+    if ( f_soa > 0 ) {
+        /* one array per component, see GPU_NB_F_SOA */
+        real * const fs = (real *) f;
+
+        atomicAdd( &fs[j], -temp[0] );
+        atomicAdd( &fs[f_soa + j], -temp[1] );
+        atomicAdd( &fs[2 * f_soa + j], -temp[2] );
+    } else {
+        rvec_Scale( temp, -1.0, temp );
+        atomic_rvecAdd( f[j], temp );
+    }
 }
 
 
@@ -964,7 +994,7 @@ GPU_GLOBAL void __launch_bounds__(256, LB_NB) k_vdW_coulomb_energy_pack_fast( vd
         real cutoff, double const * const tap_coef, double const * const dtap_coef, rvec * const f,
         reax_list far_nbr_list, int n, int num_atom_types,
         real * const e_vdW_g, real * const e_ele_g,
-        int const * const cand, int const * const cand_end, int upd )
+        int const * const cand, int const * const cand_end, int upd, int f_soa )
 {
     extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
     __shared__ int q_j[VDWF_MAX_WARPS][2 * WARP_SIZE];
@@ -1024,7 +1054,7 @@ GPU_GLOBAL void __launch_bounds__(256, LB_NB) k_vdW_coulomb_energy_pack_fast( vd
         if ( qn >= WARP_SIZE ) {
             vdwf_pair( pk, pp, q_j[wb][lane_id], q_r[wb][lane_id], x_i, q_i, orig_i, type_i,
                     num_atom_types, vdw_type, p_vdW1, p_vdW1i, tap_coef, dtap_coef,
-                    f, f_i, &e_vdW_, &e_ele_ );
+                    f, f_soa, f_i, &e_vdW_, &e_ele_ );
             __syncwarp( );
             if ( lane_id < qn - WARP_SIZE ) {
                 q_j[wb][lane_id] = q_j[wb][WARP_SIZE + lane_id];
@@ -1038,7 +1068,7 @@ GPU_GLOBAL void __launch_bounds__(256, LB_NB) k_vdW_coulomb_energy_pack_fast( vd
     if ( lane_id < qn ) {
         vdwf_pair( pk, pp, q_j[wb][lane_id], q_r[wb][lane_id], x_i, q_i, orig_i, type_i,
                 num_atom_types, vdw_type, p_vdW1, p_vdW1i, tap_coef, dtap_coef,
-                f, f_i, &e_vdW_, &e_ele_ );
+                f, f_soa, f_i, &e_vdW_, &e_ele_ );
     }
 
     if ( upd ) {
@@ -1050,7 +1080,15 @@ GPU_GLOBAL void __launch_bounds__(256, LB_NB) k_vdW_coulomb_energy_pack_fast( vd
     f_i[2] = hipcub::WarpReduce<double>(temp_storage[wb]).Sum(f_i[2]);
 
     if ( lane_id == 0 ) {
-        atomic_rvecAdd( f[i], f_i );
+        if ( f_soa > 0 ) {
+            real * const fs = (real *) f;
+
+            atomicAdd( &fs[i], f_i[0] );
+            atomicAdd( &fs[f_soa + i], f_i[1] );
+            atomicAdd( &fs[2 * f_soa + i], f_i[2] );
+        } else {
+            atomic_rvecAdd( f[i], f_i );
+        }
 #if defined(GPU_ATOMIC_EV)
         if ( upd ) {
             atomicAdd( (double *) e_vdW_g, (double) e_vdW_ );
@@ -2014,6 +2052,7 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
 
     update_energy = (out_control->energy_update_freq > 0
             && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE;
+    gpu_f_vdw_clmb_soa = 0;
 
 #if defined(GPU_ATOMIC_EV)
 #if defined(FUSED_VDW_COULOMB)
@@ -2173,6 +2212,9 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
                 if ( control->nonb_single <= 0
                         && control->gpu_block_size <= WARP_SIZE * VDWF_MAX_WARPS
                         && control->gpu_block_size % WARP_SIZE == 0 ) {
+#if !defined(GPU_STREAM_SINGLE_ACCUM)
+                    gpu_f_vdw_clmb_soa = (GPU_NB_F_SOA) ? system->N : 0;
+#endif
                     k_vdW_coulomb_energy_pack_fast <<< control->blocks_warp_n, control->gpu_block_size,
                                                   sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
                                                   control->gpu_streams[5] >>>
@@ -2190,7 +2232,7 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
 #else
                           spad, &spad[system->n]
 #endif
-                          , nb_cand, nb_cand_end, update_energy );
+                          , nb_cand, nb_cand_end, update_energy, gpu_f_vdw_clmb_soa );
                 } else {
                     /* single precision pair math, or blocks too large for the fast kernel */
                     k_vdW_coulomb_energy_pack_opt <<< control->blocks_warp_n, control->gpu_block_size,

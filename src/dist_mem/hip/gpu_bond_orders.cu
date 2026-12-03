@@ -28,6 +28,8 @@ typedef struct
 } vdw_atom;
 extern vdw_atom *d_vdw_pack;
 extern int gpu_vdw_pack_gen;
+/* layout of f_vdw_clmb in the current step, see gpu_nonbonded.cu */
+extern int gpu_f_vdw_clmb_soa;
 extern hipEvent_t pack_ev;
 typedef struct
 {
@@ -1274,7 +1276,7 @@ GPU_GLOBAL void k_reduction_stream_part1( real const * const CdDelta_bonds,
 #else
         rvec const * const f_vdw, rvec const * const f_clmb,
 #endif
-        rvec const * const f_tor, rvec * const f, int N )
+        rvec const * const f_tor, rvec * const f, int N, int nb_soa )
 {
     int i;
 
@@ -1287,9 +1289,18 @@ GPU_GLOBAL void k_reduction_stream_part1( real const * const CdDelta_bonds,
     CdDelta[i] += CdDelta_bonds[i] + CdDelta_multi[i] + CdDelta_tor[i];
 
 #if defined(FUSED_VDW_COULOMB)
-    f[i][0] += f_hb[i][0] + f_vdw_clmb[i][0] + f_tor[i][0];
-    f[i][1] += f_hb[i][1] + f_vdw_clmb[i][1] + f_tor[i][1];
-    f[i][2] += f_hb[i][2] + f_vdw_clmb[i][2] + f_tor[i][2];
+    if ( nb_soa > 0 ) {
+        /* one array per component, see GPU_NB_F_SOA in gpu_nonbonded.cu */
+        real const * const fs = (real const *) f_vdw_clmb;
+
+        f[i][0] += f_hb[i][0] + fs[i] + f_tor[i][0];
+        f[i][1] += f_hb[i][1] + fs[nb_soa + i] + f_tor[i][1];
+        f[i][2] += f_hb[i][2] + fs[2 * nb_soa + i] + f_tor[i][2];
+    } else {
+        f[i][0] += f_hb[i][0] + f_vdw_clmb[i][0] + f_tor[i][0];
+        f[i][1] += f_hb[i][1] + f_vdw_clmb[i][1] + f_tor[i][1];
+        f[i][2] += f_hb[i][2] + f_vdw_clmb[i][2] + f_tor[i][2];
+    }
 #else
     f[i][0] += f_hb[i][0] + f_vdw[i][0] + f_clmb[i][0] + f_tor[i][0];
     f[i][1] += f_hb[i][1] + f_vdw[i][1] + f_clmb[i][1] + f_tor[i][1];
@@ -1484,7 +1495,13 @@ void GPU_Total_Forces_Part1( reax_system const * const system,
 #else
           workspace->d_workspace->f_vdw, workspace->d_workspace->f_clmb,
 #endif
-          workspace->d_workspace->f_tor, workspace->d_workspace->f, system->N );
+          workspace->d_workspace->f_tor, workspace->d_workspace->f, system->N,
+#if defined(FUSED_VDW_COULOMB)
+          (gpu_f_vdw_clmb_soa > 0) ? system->N : 0
+#else
+          0
+#endif
+        );
     hipCheckError( );
 
 //    k_reduction_stream_part2 <<< control->blocks_N, control->gpu_block_size,

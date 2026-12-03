@@ -2166,6 +2166,23 @@ static void Dual_FSAI_Step( reax_system const * const system,
 }
 
 
+/* GPU_MATVEC_DOT_FUSED: in k_dual_matvec_dot every block adds its part of the
+ * dot product to one address with atomic adds (2 adds per block, a block holds
+ * gpu_block_size / WARP_SIZE rows). Where atomic adds to one cache line are
+ * served one after the other by memory (AMD GPUs: about 9 ns per add on MI300A,
+ * against about 1 ns on NVIDIA H200), these adds cost as much as the product
+ * itself, and the plain product followed by k_dual_dot_dev (one block per
+ * gpu_block_size rows) is faster.
+ * Default: fused, except on the AMD backend of HIP (measured on MI300A only). */
+#ifndef GPU_MATVEC_DOT_FUSED
+  #if defined(__HIP_PLATFORM_AMD__)
+    #define GPU_MATVEC_DOT_FUSED (0)
+  #else
+    #define GPU_MATVEC_DOT_FUSED (1)
+  #endif
+#endif
+
+
 /* step 55: matrix-vector product b = A x with the dot product x.b
  * accumulated on the device (dq += x.b, per block one atomic add) */
 template <typename VT>
@@ -2448,6 +2465,7 @@ static int Dual_CG_Chained( reax_system const * const system,
         {
             slot = &d_cgs[2 + 6 * done];
 
+#if GPU_MATVEC_DOT_FUSED
             if ( vf != NULL )
             {
                 k_dual_matvec_dot<float> <<< blocks_w, bs,
@@ -2462,6 +2480,24 @@ static int Dual_CG_Chained( reax_system const * const system,
                     ( H->start, H->end, H->j, H->val, workspace->d_workspace->d2,
                       workspace->d_workspace->q2, &slot[2], H->n );
             }
+#else
+            if ( vf != NULL )
+            {
+                k_dual_sparse_matvec_full_opt_csr_f <<< blocks_w, bs,
+                        sizeof(hipcub::WarpReduce<double>::TempStorage) * (bs / WARP_SIZE), s >>>
+                    ( H->start, H->end, H->j, vf, workspace->d_workspace->d2,
+                      workspace->d_workspace->q2, H->n );
+            }
+            else
+            {
+                k_dual_sparse_matvec_full_opt_csr <<< blocks_w, bs,
+                        sizeof(hipcub::WarpReduce<double>::TempStorage) * (bs / WARP_SIZE), s >>>
+                    ( H->start, H->end, H->j, H->val, workspace->d_workspace->d2,
+                      workspace->d_workspace->q2, H->n );
+            }
+            k_dual_dot_dev <<< (H->n + bs - 1) / bs, bs, sizeof(real) * 2 * bs, s >>>
+                ( workspace->d_workspace->d2, workspace->d_workspace->q2, &slot[2], H->n );
+#endif
             k_dual_fsai_update_dev <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
                 ( x, workspace->d_workspace->r2, workspace->d_workspace->q2,
                   workspace->d_workspace->p2, workspace->d_workspace->d2,
