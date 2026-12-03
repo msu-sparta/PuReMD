@@ -224,6 +224,252 @@ GPU_DEVICE static inline real lw_prod( real v )
         ? cub::WarpReduce<double>( TMP ).Reduce( v, Prod() ) : lw_prod<LW>( v ))
 #define LW_LANE0(LW, v) (((LW) == WARP_SIZE) \
         ? cub::ShuffleIndex<WARP_SIZE>( v, 0, FULL_LANE_MASK ) : lw_shfl<LW>( v, 0 ))
+
+
+/* Record lists
+ *
+ * The valence and torsion list kernels append one record per angle or torsion
+ * that has an energy to packed arrays, and a second kernel computes the records
+ * with one thread each. An append reserves its records with an atomic add to a
+ * counter. With one counter all appends of a kernel go to one address, and atomic
+ * adds to one address are served one after the other (measured: about 9 ns each on
+ * MI300A, 3 ns on A100, 1.4 ns on H200), so the appends cap the list kernels.
+ *
+ * With GPU_REC_STRIPES > 1 the record arrays are cut into that many stripes with a
+ * counter each, one cache line apart, and block b of a list kernel appends to the
+ * stripe b mod GPU_REC_STRIPES. A stripe that is full continues in a spill segment
+ * behind the stripes, which has its own counter, so that an uneven load loses no
+ * records. The kernel that reads the records runs one group of blocks per stripe
+ * and one for the spill segment. GPU_REC_STRIPES must be a power of two; with 1
+ * there is the one counter and the one segment of before.
+ * Default: 64 on the AMD backend of HIP (measured on MI300A only), 1 elsewhere. */
+#ifndef GPU_REC_STRIPES
+  #if defined(__HIP_PLATFORM_AMD__)
+    #define GPU_REC_STRIPES (64)
+  #else
+    #define GPU_REC_STRIPES (1)
+  #endif
+#endif
+#if (GPU_REC_STRIPES) < 1 || ((GPU_REC_STRIPES) & ((GPU_REC_STRIPES) - 1)) != 0
+  #error "GPU_REC_STRIPES must be a power of two"
+#endif
+
+/* segments of a record list: the stripes, and the spill segment if there are
+ * several stripes */
+#if (GPU_REC_STRIPES) > 1
+  #define GPU_REC_SEGS ((GPU_REC_STRIPES) + 1)
+#else
+  #define GPU_REC_SEGS (1)
+#endif
+/* distance of the counters of two segments in ints (one cache line), and the
+ * number of ints of a counter array */
+#define GPU_REC_CNT_STRIDE (16)
+#define GPU_REC_CNT_INTS (GPU_REC_CNT_STRIDE * GPU_REC_SEGS)
+/* room of a stripe beyond its largest count of the previous step, in records: the
+ * arrays grow when less than 30% + GPU_REC_ROOM_MIN is left, to 50% +
+ * GPU_REC_ROOM_NEW; the reading kernel has 10% + GPU_REC_ROOM_MIN threads more */
+#if (GPU_REC_STRIPES) > 1
+  #define GPU_REC_ROOM_MIN (256)
+  #define GPU_REC_ROOM_NEW (1024)
+#else
+  #define GPU_REC_ROOM_MIN (1024)
+  #define GPU_REC_ROOM_NEW (4096)
+#endif
+
+/* capacities of the segments of a record list, in records */
+typedef struct
+{
+    /* of every stripe */
+    int seg_cap;
+    /* of the spill segment (0: none) */
+    int ovf_cap;
+} rec_layout;
+
+/* records of one thread of the reading kernel: off + q for q = first,
+ * first + stride, ... below num */
+typedef struct
+{
+    int first;
+    int num;
+    int stride;
+    int off;
+} rec_range;
+
+
+/* Reserves a record for every lane of the logical warp that has one (en: ballot of
+ * these lanes, not empty; hit: the calling lane is one of them). All lanes of the
+ * logical warp must call it together. Returns the index of the record of the
+ * calling lane, or -1 if it has none or the record does not fit (the counters
+ * count it all the same). */
+template <int LW>
+GPU_DEVICE static inline int rec_append( rec_layout const L, int * const rec_cnt,
+        lane_mask_t en, int lane_id, int hit )
+{
+    const int stripe = blockIdx.x & ((GPU_REC_STRIPES) - 1);
+    const int num = LANE_POPC( en );
+    int base = 0;
+#if (GPU_REC_STRIPES) > 1
+    int obase = 0;
+#endif
+
+    if ( lane_id == 0 )
+    {
+        base = atomicAdd( &rec_cnt[GPU_REC_CNT_STRIDE * stripe], num );
+
+#if (GPU_REC_STRIPES) > 1
+        /* the records of this reservation beyond the end of the stripe go to the
+         * spill segment: stripe position q is spill position obase + q */
+        if ( base + num > L.seg_cap && L.ovf_cap > 0 )
+        {
+            const int first = (base > L.seg_cap) ? base : L.seg_cap;
+
+            obase = atomicAdd( &rec_cnt[GPU_REC_CNT_STRIDE * (GPU_REC_STRIPES)],
+                    base + num - first ) - first;
+        }
+#endif
+    }
+    base = lw_shfl<LW>( base, 0 );
+#if (GPU_REC_STRIPES) > 1
+    if ( base + num > L.seg_cap )
+    {
+        obase = lw_shfl<LW>( obase, 0 );
+    }
+#endif
+
+    if ( hit == 0 )
+    {
+        return -1;
+    }
+
+    const int q = base + LANE_POPC( en & LANE_LT_MASK( lane_id ) );
+
+    if ( q < L.seg_cap )
+    {
+        return stripe * L.seg_cap + q;
+    }
+#if (GPU_REC_STRIPES) > 1
+    if ( obase + q < L.ovf_cap )
+    {
+        return (GPU_REC_STRIPES) * L.seg_cap + obase + q;
+    }
+#endif
+
+    return -1;
+}
+
+
+/* Records of the calling thread in the kernel that reads a record list: block b
+ * reads segment b mod GPU_REC_SEGS, and the threads of the blocks of a segment
+ * stride over its records. nthreads is the number of threads of the kernel, a
+ * multiple of GPU_REC_SEGS blocks (see Rec_Blocks). */
+GPU_DEVICE static inline rec_range rec_thread_range( rec_layout const L,
+        int const * const rec_cnt, int nthreads )
+{
+    rec_range R;
+    const int seg = blockIdx.x % GPU_REC_SEGS;
+    const int cap = (seg < (GPU_REC_STRIPES)) ? L.seg_cap : L.ovf_cap;
+    const int cnt = rec_cnt[GPU_REC_CNT_STRIDE * seg];
+
+    R.first = (blockIdx.x / GPU_REC_SEGS) * blockDim.x + threadIdx.x;
+    R.num = (cnt < cap) ? cnt : cap;
+    R.stride = nthreads / GPU_REC_SEGS;
+    R.off = seg * L.seg_cap;
+
+    return R;
+}
+
+
+/* Host side of the record lists. cnt: the counters of a step, copied from the device. */
+
+/* records that the arrays of a layout hold */
+static inline int Rec_Layout_Size( rec_layout L )
+{
+    return (GPU_REC_STRIPES) * L.seg_cap + L.ovf_cap;
+}
+
+
+/* largest number of records that the blocks of one stripe found */
+static inline int Rec_Count_Max( int const * const cnt )
+{
+    int s, m;
+
+    m = 0;
+    for ( s = 0; s < (GPU_REC_STRIPES); ++s )
+    {
+        if ( cnt[GPU_REC_CNT_STRIDE * s] > m )
+        {
+            m = cnt[GPU_REC_CNT_STRIDE * s];
+        }
+    }
+
+    return m;
+}
+
+
+/* number of records found */
+static inline int Rec_Count_Sum( int const * const cnt )
+{
+    int s, sum;
+
+    sum = 0;
+    for ( s = 0; s < (GPU_REC_STRIPES); ++s )
+    {
+        sum += cnt[GPU_REC_CNT_STRIDE * s];
+    }
+
+    return sum;
+}
+
+
+/* TRUE if records of the step did not fit into the arrays of layout L */
+static inline int Rec_Lost( int const * const cnt, rec_layout L )
+{
+#if (GPU_REC_STRIPES) > 1
+    if ( L.ovf_cap > 0 )
+    {
+        return (cnt[GPU_REC_CNT_STRIDE * (GPU_REC_STRIPES)] > L.ovf_cap) ? TRUE : FALSE;
+    }
+#endif
+
+    return (Rec_Count_Max( cnt ) > L.seg_cap) ? TRUE : FALSE;
+}
+
+
+/* Sizes a layout from the counts of a step; with force == FALSE the stripes grow
+ * only if their room has become small. The spill segment holds a quarter of all
+ * records. */
+static inline void Rec_Layout_Fit( rec_layout * const L, int const * const cnt, int force )
+{
+    const int m = Rec_Count_Max( cnt );
+
+    if ( force == TRUE || (int) (1.3 * (real) m) + GPU_REC_ROOM_MIN > L->seg_cap )
+    {
+        L->seg_cap = (int) (1.5 * (real) m) + GPU_REC_ROOM_NEW;
+    }
+#if (GPU_REC_STRIPES) > 1
+    if ( Rec_Count_Sum( cnt ) / 4 + GPU_REC_ROOM_NEW > L->ovf_cap )
+    {
+        L->ovf_cap = Rec_Count_Sum( cnt ) / 4 + GPU_REC_ROOM_NEW;
+    }
+#endif
+}
+
+
+/* blocks of bs threads of the kernel that reads a record list, for at least per
+ * threads in every segment */
+static inline int Rec_Blocks_Per( int per, int bs )
+{
+    return GPU_REC_SEGS * (((per > 0 ? per : 1) + bs - 1) / bs);
+}
+
+
+/* the same from the counts of the previous step: 10% more threads per segment than
+ * its largest stripe had records. The threads stride over the records, so any
+ * count is covered. */
+static inline int Rec_Blocks( int const * const cnt, int bs )
+{
+    return Rec_Blocks_Per( (int) (1.1 * (real) Rec_Count_Max( cnt )) + GPU_REC_ROOM_MIN, bs );
+}
 #endif
 
 

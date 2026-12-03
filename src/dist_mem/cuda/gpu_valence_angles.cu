@@ -1043,7 +1043,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_LIST) k_valence_angles_
         int num_atom_types, real * const e_ang_g, real * const e_pen_g, real * const e_coa_g,
         int const * const thb_total, real * const vj, real * const acc56,
         int * const rec_cnt, int * const rec_j, int * const rec_pi, int * const rec_pk,
-        real * const rec_theta, int rec_cap,
+        real * const rec_theta, rec_layout rec_lay,
         vdw_atom const * const ap )
 {
     /* three-body list too small (deferred size check): do nothing,
@@ -1357,25 +1357,14 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_LIST) k_valence_angles_
 
             if ( en != 0 )
             {
-                int base = 0;
+                const int r = rec_append<LW_VAL_LIST>( rec_lay, rec_cnt, en, lane_id, energy == 1 );
 
-                if ( lane_id == 0 )
+                if ( r >= 0 )
                 {
-                    base = atomicAdd( rec_cnt, LANE_POPC( en ) );
-                }
-                base = lw_shfl<LW_VAL_LIST>( base, 0 );
-
-                if ( energy == 1 )
-                {
-                    const int r = base + LANE_POPC( en & LANE_LT_MASK( lane_id ) );
-
-                    if ( r < rec_cap )
-                    {
-                        rec_j[r] = j;
-                        rec_pi[r] = pi;
-                        rec_pk[r] = pk;
-                        rec_theta[r] = theta;
-                    }
+                    rec_j[r] = j;
+                    rec_pi[r] = pi;
+                    rec_pk[r] = pk;
+                    rec_theta[r] = theta;
                 }
             }
         }
@@ -1417,11 +1406,11 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_PAIRS) k_valence_angles
         int num_atom_types, real * const e_ang_g, real * const e_pen_g, real * const e_coa_g,
         real const * const vj, real * const acc56, int const * const rec_cnt,
         int const * const rec_j, int const * const rec_pi, int const * const rec_pk,
-        real const * const rec_theta, int rec_cap, int nthreads,
+        real const * const rec_theta, rec_layout rec_lay, int nthreads,
         vdw_atom const * const ap )
 {
 #define BL (bond_list.bond_list_gpu)
-    const int nrec = (*rec_cnt < rec_cap) ? *rec_cnt : rec_cap;
+    const rec_range rr = rec_thread_range( rec_lay, rec_cnt, nthreads );
     const real p_pen2 = gp_l[19];
     const real p_pen3 = gp_l[20];
     const real p_pen4 = gp_l[21];
@@ -1431,8 +1420,9 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_PAIRS) k_valence_angles
     const real p_val6 = gp_l[14];
     const real p_val10 = gp_l[17];
 
-    for ( int r = blockIdx.x * blockDim.x + threadIdx.x; r < nrec; r += nthreads )
+    for ( int q = rr.first; q < rr.num; q += rr.stride )
     {
+        const int r = rr.off + q;
         const int j = rec_j[r];
         const int pi = rec_pi[r];
         const int pk = rec_pk[r];
@@ -2890,17 +2880,30 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
 #if defined(GPU_KERNEL_ATOMIC) && !defined(GPU_ATOMIC_EV)
             if ( d_val_cnt == NULL )
             {
-                sCudaMalloc( (void **) &d_val_cnt, sizeof(int), __FILE__, __LINE__ );
-                cudaHostAlloc( (void **) &val_cnt_pinned, sizeof(int), cudaHostAllocPortable );
+                sCudaMalloc( (void **) &d_val_cnt, sizeof(int) * GPU_REC_CNT_INTS, __FILE__, __LINE__ );
+                cudaHostAlloc( (void **) &val_cnt_pinned, sizeof(int) * GPU_REC_CNT_INTS, cudaHostAllocPortable );
                 cudaCheckError( );
-                *val_cnt_pinned = -1;
+                val_cnt_pinned[0] = -1;
             }
 
             {
                 /* packed valence angle kernels: the list kernel records the angles that
                  * have an energy, the pair kernel computes them with one thread each */
-                const int rec_cap = lists[THREE_BODIES]->max_intrs;
-                int nthreads, blocks_rec;
+                rec_layout val_lay;
+                int rec_cap, nthreads, blocks_rec;
+
+                /* a record goes with an entry of the three-body list, so as many records
+                 * as the list has entries always fit. With several stripes (see
+                 * GPU_REC_STRIPES in gpu_helpers.h) each has its share of that, and the
+                 * spill segment could hold all records */
+#if (GPU_REC_STRIPES) > 1
+                val_lay.seg_cap = lists[THREE_BODIES]->max_intrs / (GPU_REC_STRIPES) + 1;
+                val_lay.ovf_cap = lists[THREE_BODIES]->max_intrs;
+#else
+                val_lay.seg_cap = lists[THREE_BODIES]->max_intrs;
+                val_lay.ovf_cap = 0;
+#endif
+                rec_cap = Rec_Layout_Size( val_lay );
 
                 sCudaCheckMalloc( (void **) &d_val_vj, &val_vj_size,
                         sizeof(real) * 8 * system->total_cap, __FILE__, __LINE__ );
@@ -2918,18 +2921,18 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
                 /* the number of records of this step is known only on the device: size
                  * the pair kernel from the count of the previous step (copied back without
                  * waiting); its threads stride over the records, so any count is covered */
-                if ( *val_cnt_pinned > rec_cap )
+                if ( val_cnt_pinned[0] >= 0 && Rec_Lost( val_cnt_pinned, val_lay ) == TRUE )
                 {
                     fprintf( stderr, "[ERROR] valence angle records overflow (%d records, capacity %d)\n",
-                            *val_cnt_pinned, rec_cap );
+                            Rec_Count_Sum( val_cnt_pinned ), rec_cap );
                     MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
                 }
-                nthreads = (*val_cnt_pinned >= 0)
-                    ? (int) (1.1 * (real) *val_cnt_pinned) + 1024 : 8 * system->N;
-                blocks_rec = (nthreads + control->gpu_block_size - 1) / control->gpu_block_size;
+                blocks_rec = (val_cnt_pinned[0] >= 0)
+                    ? Rec_Blocks( val_cnt_pinned, control->gpu_block_size )
+                    : Rec_Blocks_Per( 8 * system->N / GPU_REC_SEGS, control->gpu_block_size );
                 nthreads = blocks_rec * control->gpu_block_size;
 
-                sCudaMemsetAsync( d_val_cnt, 0, sizeof(int),
+                sCudaMemsetAsync( d_val_cnt, 0, sizeof(int) * GPU_REC_CNT_INTS,
                         control->gpu_streams[3], __FILE__, __LINE__ );
 
                 /* atom types from the compact records when they exist (step 57) */
@@ -2954,7 +2957,7 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
                       system->reax_param.num_atom_types,
                       spad, &spad[system->N], &spad[2 * system->N],
                       system->d_total_thbodies, d_val_vj, d_val_acc, d_val_cnt,
-                      d_val_rec_j, d_val_rec_pi, d_val_rec_pk, d_val_rec_theta, rec_cap, val_ap );
+                      d_val_rec_j, d_val_rec_pi, d_val_rec_pk, d_val_rec_theta, val_lay, val_ap );
                 cudaCheckError( );
 
                 k_valence_angles_pairs <<< blocks_rec, control->gpu_block_size,
@@ -2966,7 +2969,7 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
                       *(lists[BONDS]), system->reax_param.num_atom_types,
                       spad, &spad[system->N], &spad[2 * system->N],
                       d_val_vj, d_val_acc, d_val_cnt, d_val_rec_j, d_val_rec_pi, d_val_rec_pk,
-                      d_val_rec_theta, rec_cap, nthreads, val_ap );
+                      d_val_rec_theta, val_lay, nthreads, val_ap );
                 cudaCheckError( );
 
                 k_valence_angles_sbo <<< control->blocks_n, control->gpu_block_size,
@@ -2974,7 +2977,7 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
                     ( d_val_acc, *(lists[BONDS]), system->n );
                 cudaCheckError( );
 
-                sCudaMemcpyAsync( val_cnt_pinned, d_val_cnt, sizeof(int),
+                sCudaMemcpyAsync( val_cnt_pinned, d_val_cnt, sizeof(int) * GPU_REC_CNT_INTS,
                         cudaMemcpyDeviceToHost, control->gpu_streams[3], __FILE__, __LINE__ );
             }
 #else

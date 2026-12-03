@@ -980,14 +980,15 @@ GPU_DEVICE static inline int Tor_Owner_Lane( int excl, int t )
  * no lane idles through the torsion math. The warp walks the (bond j-k, row i,
  * column l) triples of atom j with all lanes busy: the pair counts of the bonds
  * are joined by a warp scan and each lane takes one triple per round (owner bond
- * found by Tor_Owner_Lane, step 69). With rec_cap = 0 the kernel only counts. */
+ * found by Tor_Owner_Lane, step 69). With a layout that has no room (capacities 0)
+ * the kernel only counts. */
 GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         three_body_header const * const thbh, four_body_header const * const fbph,
         real thb_cut, const reax_list bond_list, const reax_list thb_list,
         int n, int num_atom_types, real * const e_tor_g, real * const e_con_g,
         int const * const thb_total, int * const rec_cnt, int * const rec_j,
-        int * const rec_pk, int * const rec_pi, int * const rec_pl, int rec_cap )
+        int * const rec_pk, int * const rec_pi, int * const rec_pl, rec_layout rec_lay )
 {
 #define BL (bond_list.bond_list_gpu)
 #define TBL (thb_list.three_body_list_gpu)
@@ -1115,25 +1116,14 @@ GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
 
             if ( en != 0 )
             {
-                int slot = 0;
+                const int r = rec_append<LW_TOR_LIST>( rec_lay, rec_cnt, en, lane_id, hit == 1 );
 
-                if ( lane_id == 0 )
+                if ( r >= 0 )
                 {
-                    slot = atomicAdd( rec_cnt, LANE_POPC( en ) );
-                }
-                slot = lw_shfl<LW_TOR_LIST>( slot, 0 );
-
-                if ( hit == 1 )
-                {
-                    const int r = slot + LANE_POPC( en & LANE_LT_MASK( lane_id ) );
-
-                    if ( r < rec_cap )
-                    {
-                        rec_j[r] = j;
-                        rec_pk[r] = o_pk;
-                        rec_pi[r] = pi;
-                        rec_pl[r] = pl;
-                    }
+                    rec_j[r] = j;
+                    rec_pk[r] = o_pk;
+                    rec_pi[r] = pi;
+                    rec_pl[r] = pl;
                 }
             }
         }
@@ -1154,18 +1144,19 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_TORQ) k_torsion_angles_quad
         real const * const Delta_boc, real * const CdDelta, rvec * const f,
         int num_atom_types, real * const e_tor_g, real * const e_con_g,
         int const * const rec_cnt, int const * const rec_j, int const * const rec_pk,
-        int const * const rec_pi, int const * const rec_pl, int rec_cap, int nthreads )
+        int const * const rec_pi, int const * const rec_pl, rec_layout rec_lay, int nthreads )
 {
 #define BL (bond_list.bond_list_gpu)
 #define TBL (thb_list.three_body_list_gpu)
-    const int nrec = (*rec_cnt < rec_cap) ? *rec_cnt : rec_cap;
+    const rec_range rr = rec_thread_range( rec_lay, rec_cnt, nthreads );
     real const p_tor2 = gp_l[23];
     real const p_tor3 = gp_l[24];
     real const p_tor4 = gp_l[25];
     real const p_cot2 = gp_l[27];
 
-    for ( int r = blockIdx.x * blockDim.x + threadIdx.x; r < nrec; r += nthreads )
+    for ( int q = rr.first; q < rr.num; q += rr.stride )
     {
+        const int r = rr.off + q;
         const int j = rec_j[r];
         const int pk = rec_pk[r];
         const int pi = rec_pi[r];
@@ -1773,7 +1764,7 @@ GPU_GLOBAL void k_torsion_angles_part2( real * const CdDelta, rvec * const f,
 
 
 /* packed torsion kernels (atomic-accumulation builds) */
-static int tor_rec_cap = 0;
+static rec_layout tor_lay = { 0, 0 };
 static int *d_tor_cnt = NULL;
 static int *tor_cnt_pinned = NULL;
 static int *d_tor_rec_j = NULL;
@@ -1851,10 +1842,10 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
 #if defined(GPU_KERNEL_ATOMIC) && !defined(GPU_STREAM_SINGLE_ACCUM) && !defined(GPU_ATOMIC_EV)
         if ( d_tor_cnt == NULL )
         {
-            sHipMalloc( (void **) &d_tor_cnt, sizeof(int), __FILE__, __LINE__ );
-            hipHostMalloc( (void **) &tor_cnt_pinned, sizeof(int), hipHostMallocNumaUser | hipHostMallocPortable );
+            sHipMalloc( (void **) &d_tor_cnt, sizeof(int) * GPU_REC_CNT_INTS, __FILE__, __LINE__ );
+            hipHostMalloc( (void **) &tor_cnt_pinned, sizeof(int) * GPU_REC_CNT_INTS, hipHostMallocNumaUser | hipHostMallocPortable );
             hipCheckError( );
-            *tor_cnt_pinned = -1;
+            tor_cnt_pinned[0] = -1;
         }
 
         {
@@ -1863,17 +1854,28 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
             int nthreads, blocks_rec, pass, need;
 
             /* the number of torsions of this step is known only on the device. The record
-             * arrays are sized from the count of the previous step (copied back without
+             * arrays are sized from the counts of the previous step (copied back without
              * waiting) with 50% room; on the first step, or if the previous step did not
-             * fit, the list kernel first only counts and the host waits for the count */
-            need = (*tor_cnt_pinned < 0 || *tor_cnt_pinned > tor_rec_cap) ? 1 : 0;
-            if ( need == 0 && (int) (1.3 * (real) *tor_cnt_pinned) + 1024 > tor_rec_cap )
+             * fit, the list kernel first only counts and the host waits for the counts.
+             * The counts are per stripe of blocks, see GPU_REC_STRIPES in gpu_helpers.h */
+            need = (tor_cnt_pinned[0] < 0 || Rec_Lost( tor_cnt_pinned, tor_lay ) == TRUE) ? 1 : 0;
+            if ( need == 0 )
             {
-                tor_rec_cap = (int) (1.5 * (real) *tor_cnt_pinned) + 4096;
+                Rec_Layout_Fit( &tor_lay, tor_cnt_pinned, FALSE );
             }
 
             for ( pass = (need == 1) ? 0 : 1; pass < 2; ++pass )
             {
+                /* the pass that counts has no room for records */
+                rec_layout lay = tor_lay;
+                const int tor_rec_cap = Rec_Layout_Size( tor_lay );
+
+                if ( pass == 0 )
+                {
+                    lay.seg_cap = 0;
+                    lay.ovf_cap = 0;
+                }
+
                 if ( pass == 1 )
                 {
                     sHipCheckMalloc( (void **) &d_tor_rec_j, &tor_rec_j_size,
@@ -1886,7 +1888,7 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
                             sizeof(int) * tor_rec_cap, __FILE__, __LINE__ );
                 }
 
-                sHipMemsetAsync( d_tor_cnt, 0, sizeof(int),
+                sHipMemsetAsync( d_tor_cnt, 0, sizeof(int) * GPU_REC_CNT_INTS,
                         control->gpu_streams[3], __FILE__, __LINE__ );
 
                 k_torsion_angles_list <<< LW_BLOCKS( system->n, LW_TOR_LIST, control->gpu_block_size ), control->gpu_block_size,
@@ -1896,20 +1898,19 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
                       control->thb_cut, *(lists[BONDS]), *(lists[THREE_BODIES]),
                       system->n, system->reax_param.num_atom_types, spad, &spad[system->n],
                       system->d_total_thbodies, d_tor_cnt, d_tor_rec_j, d_tor_rec_pk,
-                      d_tor_rec_pi, d_tor_rec_pl, (pass == 1) ? tor_rec_cap : 0 );
+                      d_tor_rec_pi, d_tor_rec_pl, lay );
                 hipCheckError( );
 
                 if ( pass == 0 )
                 {
-                    sHipMemcpyAsync( tor_cnt_pinned, d_tor_cnt, sizeof(int),
+                    sHipMemcpyAsync( tor_cnt_pinned, d_tor_cnt, sizeof(int) * GPU_REC_CNT_INTS,
                             hipMemcpyDeviceToHost, control->gpu_streams[3], __FILE__, __LINE__ );
                     hipStreamSynchronize( control->gpu_streams[3] );
-                    tor_rec_cap = (int) (1.5 * (real) *tor_cnt_pinned) + 4096;
+                    Rec_Layout_Fit( &tor_lay, tor_cnt_pinned, TRUE );
                 }
             }
 
-            nthreads = (int) (1.1 * (real) *tor_cnt_pinned) + 1024;
-            blocks_rec = (nthreads + control->gpu_block_size - 1) / control->gpu_block_size;
+            blocks_rec = Rec_Blocks( tor_cnt_pinned, control->gpu_block_size );
             nthreads = blocks_rec * control->gpu_block_size;
 
             k_torsion_angles_quads <<< blocks_rec, control->gpu_block_size,
@@ -1920,10 +1921,10 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
                   workspace->d_workspace->CdDelta_tor, workspace->d_workspace->f_tor,
                   system->reax_param.num_atom_types, spad, &spad[system->n],
                   d_tor_cnt, d_tor_rec_j, d_tor_rec_pk, d_tor_rec_pi, d_tor_rec_pl,
-                  tor_rec_cap, nthreads );
+                  tor_lay, nthreads );
             hipCheckError( );
 
-            sHipMemcpyAsync( tor_cnt_pinned, d_tor_cnt, sizeof(int),
+            sHipMemcpyAsync( tor_cnt_pinned, d_tor_cnt, sizeof(int) * GPU_REC_CNT_INTS,
                     hipMemcpyDeviceToHost, control->gpu_streams[3], __FILE__, __LINE__ );
         }
 #else
