@@ -847,14 +847,40 @@ GPU_DEVICE real fsai_cm_entry( real r, real gam, real const * const tc )
  * computes L[a][b], column by column, with L in shared memory) and row i of G is
  * L^{-T} e_last, which gives (G A G^T)_ii = 1. If the local matrix is not
  * positive definite the row falls back to the Jacobi row 1 / sqrt(eta_i). */
-#define FSAI_WPB (4)
+/* Rows (warps) per block, and the storage of the Cholesky factor of a row in shared
+ * memory. With FSAI_PACKED the lower triangle is stored row by row,
+ * FSAI_KMAX (FSAI_KMAX + 1) / 2 doubles (4.1 KB) per row instead of the
+ * FSAI_KMAX (FSAI_KMAX + 1) doubles (8.3 KB) of the rectangle: the shared memory
+ * of a block bounds the number of rows that a compute unit works on at a time
+ * (AMD GPUs: 64 KB per compute unit, one block of 4 rows with the rectangle).
+ * On MI300A the time of a build follows the number of rows per compute unit
+ * (78480 rows: 7.7 ms with the rectangle and 4 rows per block, 3.1 ms with the
+ * triangle, 2.6 ms with the triangle and one row per block), so the AMD backend
+ * of HIP gets one row per block (measured on MI300A only). */
+#ifndef FSAI_WPB
+  #if defined(__HIP_PLATFORM_AMD__)
+    #define FSAI_WPB (1)
+  #else
+    #define FSAI_WPB (4)
+  #endif
+#endif
+#ifndef FSAI_PACKED
+  #define FSAI_PACKED (1)
+#endif
+#if FSAI_PACKED
+  #define FSAI_LDIM ((FSAI_KMAX * (FSAI_KMAX + 1)) / 2)
+  #define FSAI_LT(a, b) L[((a) * ((a) + 1)) / 2 + (b)]
+#else
+  #define FSAI_LDIM (FSAI_KMAX * (FSAI_KMAX + 1))
+  #define FSAI_LT(a, b) L[(a) * (FSAI_KMAX + 1) + (b)]
+#endif
 GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_atom * const my_atoms,
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         real const * const tap_coef, reax_list far_nbr_list, int num_atom_types,
         int const * const ghost_src, real rcut, real cutoff, int K, int * const col,
         real * const val, int n, int gid_order )
 {
-    __shared__ double sL[FSAI_WPB][FSAI_KMAX][FSAI_KMAX + 1];
+    __shared__ double sL[FSAI_WPB][FSAI_LDIM];
     __shared__ double sd[FSAI_WPB][FSAI_KMAX];
     __shared__ double sg[FSAI_WPB][FSAI_KMAX];
     __shared__ int sidx[FSAI_WPB][FSAI_KMAX];
@@ -871,7 +897,7 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
         return;
     }
 
-    double (* const L)[FSAI_KMAX + 1] = sL[w];
+    double * const L = sL[w];
     double * const pd = sd[w];
     double * const g = sg[w];
     int * const pidx = sidx[w];
@@ -955,22 +981,22 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
             const int ib = pidx[b];
             r = norm3d( my_atoms[ib].x[0] - x_a[0], my_atoms[ib].x[1] - x_a[1],
                     my_atoms[ib].x[2] - x_a[2] );
-            L[lane][b] = (r <= cutoff) ? fsai_cm_entry( r,
+            FSAI_LT(lane, b) = (r <= cutoff) ? fsai_cm_entry( r,
                     tbp[index_tbp(type_a, my_atoms[ib].type, num_atom_types)].gamma, tc ) : 0.0;
         }
-        L[lane][lane] = sbp[type_a].eta;
+        FSAI_LT(lane, lane) = sbp[type_a].eta;
     }
     __syncwarp( );
 
     /* Cholesky factor, column by column */
     for ( b = 0; b <= m; ++b ) {
         if ( lane == b ) {
-            s = L[b][b];
+            s = FSAI_LT(b, b);
             for ( c = 0; c < b; ++c ) {
-                s -= L[b][c] * L[b][c];
+                s -= FSAI_LT(b, c) * FSAI_LT(b, c);
             }
             if ( s > 1.0e-10 ) {
-                L[b][b] = SQRT( s );
+                FSAI_LT(b, b) = SQRT( s );
             } else {
                 sfail[w] = TRUE;
             }
@@ -980,11 +1006,11 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
             break;
         }
         if ( lane > b && lane <= m ) {
-            s = L[lane][b];
+            s = FSAI_LT(lane, b);
             for ( c = 0; c < b; ++c ) {
-                s -= L[lane][c] * L[b][c];
+                s -= FSAI_LT(lane, c) * FSAI_LT(b, c);
             }
-            L[lane][b] = s / L[b][b];
+            FSAI_LT(lane, b) = s / FSAI_LT(b, b);
         }
         __syncwarp( );
     }
@@ -992,13 +1018,13 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
     if ( sfail[w] == FALSE ) {
         /* L^T g = e_m */
         if ( lane == 0 ) {
-            g[m] = 1.0 / L[m][m];
+            g[m] = 1.0 / FSAI_LT(m, m);
             for ( a = m - 1; a >= 0; --a ) {
                 s = 0.0;
                 for ( b = a + 1; b <= m; ++b ) {
-                    s += L[b][a] * g[b];
+                    s += FSAI_LT(b, a) * g[b];
                 }
-                g[a] = -1.0 * s / L[a][a];
+                g[a] = -1.0 * s / FSAI_LT(a, a);
             }
         }
         __syncwarp( );
@@ -3431,6 +3457,11 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                       : ((gpu_fsai_src_ok == TRUE) ? gpu_fsai_src : NULL)),
                       control->fsai_rcut, control->nonb_cut, gpu_fsai_K, gpu_fsai_col, gpu_fsai_val,
                       system->n, (gpu_fsai_xr == TRUE) ? 1 : 0 );
+                hipCheckError( );
+
+                /* transposed copy for the product with G^T (gpu_spar_lin_alg.cu) */
+                GPU_Fsai_Transpose( system->n, (gpu_fsai_xr == TRUE) ? system->N : system->n,
+                        gpu_fsai_K, control->gpu_block_size, control->gpu_streams[5] );
 
                 gpu_fsai_n = system->n;
                 fsai_age = 0;

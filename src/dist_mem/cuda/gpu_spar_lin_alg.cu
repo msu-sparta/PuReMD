@@ -2118,6 +2118,223 @@ GPU_GLOBAL void k_dual_fsai_scatter( int const * const col, real const * const v
 }
 
 
+/* Transposed copy of the FSAI factor
+ *
+ * k_dual_fsai_scatter computes p += G^T t from the rows of G with two atomic adds
+ * per entry, and nearly every one of them goes to a cache line of its own. On GPUs
+ * that serve an atomic add from memory (seen on AMD MI300A, see GPU_NB_F_SOA in
+ * gpu_nonbonded.cu) the scatter then costs more than twice the product with G.
+ * With GPU_FSAI_TRANSPOSE the rows of G^T are stored whenever G is built (after a
+ * neighbor rebuild), column-major like G: entry k of row c at [k * rows + c],
+ * fsai_tcnt[c] entries, and the product with G^T is a gather without atomic adds
+ * (k_dual_fsai_tgather).
+ * Default: on for the AMD backend of HIP (measured on MI300A only), off elsewhere. */
+#ifndef GPU_FSAI_TRANSPOSE
+  #if defined(__HIP_PLATFORM_AMD__)
+    #define GPU_FSAI_TRANSPOSE (1)
+  #else
+    #define GPU_FSAI_TRANSPOSE (0)
+  #endif
+#endif
+static int *fsai_tcnt = NULL;
+static int *fsai_tcol = NULL;
+static real *fsai_tval = NULL;
+static size_t fsai_tcnt_size = 0, fsai_tcol_size = 0, fsai_tval_size = 0;
+static int *d_fsai_tmax = NULL;
+static int *fsai_tmax_pinned = NULL;
+/* rows of the transposed copy, and TRUE if it matches the current factor */
+static int fsai_trows = 0;
+static int fsai_t_ok = FALSE;
+
+
+/* number of entries of every column of G: cnt[c] (zeroed before) */
+GPU_GLOBAL void k_fsai_t_count( int const * const col, real const * const val,
+        int K, int n, int * const cnt )
+{
+    int i, k;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    for ( k = 0; k < K; ++k )
+    {
+        if ( val[(size_t) k * n + i] != 0.0 )
+        {
+            atomicAdd( &cnt[col[(size_t) k * n + i]], 1 );
+        }
+    }
+}
+
+
+/* largest entry of v[0..n), all at least 0, into *out (zeroed before) */
+GPU_GLOBAL void k_fsai_t_max( int const * const v, int n, int * const out )
+{
+    extern __shared__ int smax[];
+    int i, j, m;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+    smax[threadIdx.x] = (i < n) ? v[i] : 0;
+
+    __syncthreads( );
+
+    if ( threadIdx.x == 0 )
+    {
+        m = 0;
+        for ( j = 0; j < blockDim.x; ++j )
+        {
+            if ( smax[j] > m )
+            {
+                m = smax[j];
+            }
+        }
+        atomicMax( out, m );
+    }
+}
+
+
+/* rows of G^T: entry (i, c) of G becomes the next entry of row c (cnt zeroed before;
+ * afterwards cnt[c] is the number of entries of row c) */
+GPU_GLOBAL void k_fsai_t_fill( int const * const col, real const * const val,
+        int K, int n, int * const cnt, int * const tcol, real * const tval, int rows )
+{
+    int i, k, c, slot;
+    real v;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    for ( k = 0; k < K; ++k )
+    {
+        v = val[(size_t) k * n + i];
+        if ( v != 0.0 )
+        {
+            c = col[(size_t) k * n + i];
+            slot = atomicAdd( &cnt[c], 1 );
+            tcol[(size_t) slot * rows + c] = i;
+            tval[(size_t) slot * rows + c] = v;
+        }
+    }
+}
+
+
+/* part 3 from the transposed copy: p += G^T t, one thread per row of G^T */
+GPU_GLOBAL void k_dual_fsai_tgather( int const * const tcnt, int const * const tcol,
+        real const * const tval, rvec2 const * const t, rvec2 * const p, int rows )
+{
+    int c, i, k, m;
+    real v, p0, p1;
+
+    c = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( c >= rows )
+    {
+        return;
+    }
+
+    m = tcnt[c];
+    p0 = 0.0;
+    p1 = 0.0;
+    for ( k = 0; k < m; ++k )
+    {
+        i = tcol[(size_t) k * rows + c];
+        v = tval[(size_t) k * rows + c];
+        p0 += v * t[i][0];
+        p1 += v * t[i][1];
+    }
+
+    if ( m > 0 )
+    {
+        p[c][0] += p0;
+        p[c][1] += p1;
+    }
+}
+
+
+/* Builds the transposed copy of the factor that k_fsai_build_warp has just been
+ * launched for on stream s (n rows, K entries per row, columns below rows). Waits
+ * for the stream: the number of entries per row of G^T sizes the arrays. */
+void GPU_Fsai_Transpose( int n, int rows, int K, int block_size, cudaStream_t s )
+{
+    fsai_t_ok = FALSE;
+
+#if GPU_FSAI_TRANSPOSE
+    int blocks, tK;
+
+    if ( n <= 0 || rows < n )
+    {
+        return;
+    }
+
+    if ( fsai_tmax_pinned == NULL )
+    {
+        sCudaMalloc( (void **) &d_fsai_tmax, sizeof(int), __FILE__, __LINE__ );
+        cudaHostAlloc( (void **) &fsai_tmax_pinned, sizeof(int), cudaHostAllocPortable );
+        cudaCheckError( );
+    }
+    sCudaCheckMalloc( (void **) &fsai_tcnt, &fsai_tcnt_size, sizeof(int) * rows,
+            __FILE__, __LINE__ );
+
+    blocks = (n + block_size - 1) / block_size;
+
+    sCudaMemsetAsync( fsai_tcnt, 0, sizeof(int) * rows, s, __FILE__, __LINE__ );
+    sCudaMemsetAsync( d_fsai_tmax, 0, sizeof(int), s, __FILE__, __LINE__ );
+    k_fsai_t_count <<< blocks, block_size, 0, s >>>
+        ( gpu_fsai_col, gpu_fsai_val, K, n, fsai_tcnt );
+    k_fsai_t_max <<< (rows + block_size - 1) / block_size, block_size,
+                 sizeof(int) * block_size, s >>>
+        ( fsai_tcnt, rows, d_fsai_tmax );
+    cudaCheckError( );
+    sCudaMemcpyAsync( fsai_tmax_pinned, d_fsai_tmax, sizeof(int), cudaMemcpyDeviceToHost,
+            s, __FILE__, __LINE__ );
+    cudaStreamSynchronize( s );
+    tK = *fsai_tmax_pinned;
+
+    if ( tK < 1 )
+    {
+        return;
+    }
+
+    sCudaCheckMalloc( (void **) &fsai_tcol, &fsai_tcol_size, sizeof(int) * (size_t) tK * rows,
+            __FILE__, __LINE__ );
+    sCudaCheckMalloc( (void **) &fsai_tval, &fsai_tval_size, sizeof(real) * (size_t) tK * rows,
+            __FILE__, __LINE__ );
+    sCudaMemsetAsync( fsai_tcnt, 0, sizeof(int) * rows, s, __FILE__, __LINE__ );
+    k_fsai_t_fill <<< blocks, block_size, 0, s >>>
+        ( gpu_fsai_col, gpu_fsai_val, K, n, fsai_tcnt, fsai_tcol, fsai_tval, rows );
+    cudaCheckError( );
+
+    fsai_trows = rows;
+    fsai_t_ok = TRUE;
+#endif
+}
+
+
+/* p += G^T t (t: n rows): the gather over the transposed copy if there is one, else
+ * the scatter over the rows of G */
+static void Dual_FSAI_GT( rvec2 const * const t, rvec2 * const p, int n, int block_size,
+        cudaStream_t s )
+{
+    if ( fsai_t_ok == TRUE )
+    {
+        k_dual_fsai_tgather <<< (fsai_trows + block_size - 1) / block_size, block_size, 0, s >>>
+            ( fsai_tcnt, fsai_tcol, fsai_tval, t, p, fsai_trows );
+    }
+    else
+    {
+        k_dual_fsai_scatter <<< (n + block_size - 1) / block_size, block_size, 0, s >>>
+            ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, t, p, n );
+    }
+}
+
+
 /* vector updates (if upd), p = G^T G r and the sums r.p and |D^{-1} r|^2 */
 static void Dual_FSAI_Step( reax_system const * const system,
         mpi_datatypes * const mpi_data, storage * const workspace, rvec2 * const x,
@@ -2150,9 +2367,7 @@ static void Dual_FSAI_Step( reax_system const * const system,
     k_dual_fsai_gather <<< blocks, block_size, sizeof(real) * 2 * block_size, s >>>
         ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
           workspace->d_workspace->q2, sums, n );
-    k_dual_fsai_scatter <<< blocks, block_size, 0, s >>>
-        ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->q2,
-          workspace->d_workspace->p2, n );
+    Dual_FSAI_GT( workspace->d_workspace->q2, workspace->d_workspace->p2, n, block_size, s );
     cudaCheckError( );
 
     if ( gpu_fsai_xr == TRUE && system->N > n )
@@ -2439,9 +2654,7 @@ static int Dual_CG_Chained( reax_system const * const system,
     k_dual_fsai_gather <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
         ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
           workspace->d_workspace->q2, slot, n );
-    k_dual_fsai_scatter <<< blocks, bs, 0, s >>>
-        ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->q2,
-          workspace->d_workspace->p2, n );
+    Dual_FSAI_GT( workspace->d_workspace->q2, workspace->d_workspace->p2, n, bs, s );
     cudaCheckError( );
 
     Vector_Sum_rvec2( workspace->d_workspace->d2,
@@ -2504,9 +2717,7 @@ static int Dual_CG_Chained( reax_system const * const system,
             k_dual_fsai_gather <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
                 ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
                   workspace->d_workspace->q2, &slot[6], n );
-            k_dual_fsai_scatter <<< blocks, bs, 0, s >>>
-                ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->q2,
-                  workspace->d_workspace->p2, n );
+            Dual_FSAI_GT( workspace->d_workspace->q2, workspace->d_workspace->p2, n, bs, s );
             k_dual_cg_dir_dev <<< blocks, bs, 0, s >>>
                 ( workspace->d_workspace->d2, workspace->d_workspace->p2,
                   slot, &slot[6], n );
@@ -2761,8 +2972,7 @@ static void SR_Fsai_Apply( reax_system const * const system, mpi_datatypes * con
             __FILE__, __LINE__ );
     k_dual_fsai_gather <<< blocks, block_size, sizeof(real) * 2 * block_size, s >>>
         ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, in, t, dummy, n );
-    k_dual_fsai_scatter <<< blocks, block_size, 0, s >>>
-        ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, t, out, n );
+    Dual_FSAI_GT( t, out, n, block_size, s );
     cudaCheckError( );
     if ( xr == TRUE )
     {

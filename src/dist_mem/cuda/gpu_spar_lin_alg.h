@@ -75,5 +75,8 @@ int GPU_PIPECR( reax_system const * const, control_params const * const,
         sparse_matrix const * const, real const * const, real,
         real * const, mpi_datatypes * const, int, cudaStream_t );
 
+/* transposed copy of the FSAI factor, built when the factor is (gpu_forces.cu) */
+void GPU_Fsai_Transpose( int, int, int, int, cudaStream_t );
+
 
 #endif
