@@ -439,7 +439,7 @@ if BUILD_MPI_HIP
 SUFFIXES = .cu
 include hip.am
 
-AM_HIPCCFLAGS = $(DEFS) $(AM_CFLAGS) -std=c++14 @CFLAGS_EXTRA@ $(CFLAGS) @OMP_CFLAGS@ @M_CFLAGS@
+AM_HIPCCFLAGS = $(DEFS) $(AM_CFLAGS) -std=c++17 @CFLAGS_EXTRA@ $(CFLAGS) @OMP_CFLAGS@ @M_CFLAGS@
 
 
 bin_PROGRAMS += bin/puremd-mpi-hip

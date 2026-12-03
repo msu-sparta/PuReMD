@@ -20,6 +20,12 @@
   <http://www.gnu.org/licenses/>.
   ----------------------------------------------------------------------*/
 
+/* setenv */
+#if !defined(_POSIX_C_SOURCE)
+  #define _POSIX_C_SOURCE 200112L
+#endif
+
+#include "reax_types.h"
 #include "puremd.h"
 
 #include <stdio.h>
@@ -38,6 +44,18 @@ int main( int argc, char* argv[] )
 {
     void *handle;
     int ret, ret_mpi;
+
+#if defined(HAVE_HIP)
+    /* ROCm maps the streams of a process onto GPU_MAX_HW_QUEUES hardware queues
+     * (default 4).  This code uses MAX_GPU_STREAMS (6) streams that wait on each
+     * other's events on the device; when two streams share a hardware queue, a
+     * wait can be queued ahead of the work it waits for and the run stalls
+     * (seen on MI300A, ROCm 7.0).  Ask for one hardware queue per stream unless
+     * the user set the variable.  Must be done before the HIP runtime starts;
+     * the variable has no effect on the NVIDIA backend. */
+    setenv( "GPU_MAX_HW_QUEUES", "8", 0 );
+#endif
+
 #if defined(_OPENMP)
     int provided;
 
