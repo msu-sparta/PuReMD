@@ -53,6 +53,12 @@ extern int gpu_ghost_src_ok;
  * entry k of row i is at [k * gpu_fsai_n + i] (see gpu_spar_lin_alg.cu) */
 #define FSAI_KMAX (32)
 /* set from the control keywords qeq_fsai and fsai_k in GPU_Init_Forces */
+/* room above the counted interactions in the per-atom capacities of
+ * GPU_Estimate_Storages (test builds: 1.0 makes reallocations frequent) */
+#ifndef GPU_CAP_SAFE_ZONE
+  #define GPU_CAP_SAFE_ZONE (SAFE_ZONE)
+#endif
+
 int gpu_fsai_on = -1;
 int gpu_fsai_K = FSAI_KMAX;
 int gpu_fsai_n = 0;
@@ -2066,7 +2072,7 @@ GPU_GLOBAL void k_estimate_storages_cm_half( reax_atom const * const my_atoms,
     cm_entries[i] = num_cm_entries;
     /* round up to the nearest multiple of warp size to ensure that reads along
      * rows can be coalesced */
-    max_cm_entries[i] = max( ((int) CEIL( num_cm_entries * SAFE_ZONE )
+    max_cm_entries[i] = max( ((int) CEIL( num_cm_entries * GPU_CAP_SAFE_ZONE )
                 + warpSize - 1) / warpSize * warpSize, MIN_CM_ENTRIES );
 }
 
@@ -2104,7 +2110,7 @@ GPU_GLOBAL void k_estimate_storages_cm_full( real cutoff,
     cm_entries[i] = num_cm_entries;
     /* round up to the nearest multiple of warp size to ensure that reads along
      * rows can be coalesced */
-    max_cm_entries[i] = max( ((int) CEIL( num_cm_entries * SAFE_ZONE )
+    max_cm_entries[i] = max( ((int) CEIL( num_cm_entries * GPU_CAP_SAFE_ZONE )
                 + warpSize - 1) / warpSize * warpSize, MIN_CM_ENTRIES );
 }
 
@@ -2145,7 +2151,7 @@ GPU_GLOBAL void k_estimate_storages_cm_full_opt( real cutoff,
         cm_entries[i] = num_cm_entries;
         /* round up to the nearest multiple of warp size to ensure that reads along
          * rows can be coalesced */
-        max_cm_entries[i] = max( ((int) CEIL( num_cm_entries * SAFE_ZONE )
+        max_cm_entries[i] = max( ((int) CEIL( num_cm_entries * GPU_CAP_SAFE_ZONE )
                     + warpSize - 1) / warpSize * warpSize, MIN_CM_ENTRIES );
     }
 }
@@ -2227,7 +2233,7 @@ GPU_GLOBAL void k_estimate_storage_bonds( reax_atom const * const my_atoms,
     bonds[i] = num_bonds;
     /* round up to the nearest multiple of warp size to ensure that reads along
      * rows can be coalesced */
-    max_bonds[i] = max( ((int) CEIL(2 * num_bonds * SAFE_ZONE)
+    max_bonds[i] = max( ((int) CEIL(2 * num_bonds * GPU_CAP_SAFE_ZONE)
                 + warpSize - 1) / warpSize * warpSize, MIN_BONDS );
 }
 
@@ -2317,7 +2323,7 @@ GPU_GLOBAL void k_estimate_storage_bonds_opt( reax_atom const * const my_atoms,
         bonds[i] = num_bonds;
         /* round up to the nearest multiple of warp size to ensure that reads along
          * rows can be coalesced */
-        max_bonds[i] = max( ((int) CEIL(2 * num_bonds * SAFE_ZONE)
+        max_bonds[i] = max( ((int) CEIL(2 * num_bonds * GPU_CAP_SAFE_ZONE)
                     + warpSize - 1) / warpSize * warpSize, MIN_BONDS );
     }
 }
@@ -2387,7 +2393,7 @@ GPU_GLOBAL void k_estimate_storage_hbonds( reax_atom const * const my_atoms,
     hbonds[i] = num_hbonds;
     /* round up to the nearest multiple of warp size to ensure that reads along
      * rows can be coalesced */
-    max_hbonds[i] = max( ((int) CEIL(num_hbonds * SAFE_ZONE)
+    max_hbonds[i] = max( ((int) CEIL(num_hbonds * GPU_CAP_SAFE_ZONE)
                 + warpSize - 1) / warpSize * warpSize, MIN_HBONDS );
 }
 
@@ -2461,7 +2467,7 @@ GPU_GLOBAL void k_estimate_storage_hbonds_opt( reax_atom const * const my_atoms,
         hbonds[i] = num_hbonds;
         /* round up to the nearest multiple of warp size to ensure that reads along
          * rows can be coalesced */
-        max_hbonds[i] = max( ((int) CEIL(num_hbonds * SAFE_ZONE)
+        max_hbonds[i] = max( ((int) CEIL(num_hbonds * GPU_CAP_SAFE_ZONE)
                     + warpSize - 1) / warpSize * warpSize, MIN_HBONDS );
     }
 }
@@ -2663,12 +2669,18 @@ static void Print_HBonds( reax_system const * const system,
  * both advance gpu_index_epoch. On a step without reneighboring (same atoms
  * in the same order) with the same epoch, arrays and sizes as at the last
  * scan, the scan and the kernel after it would write the start indices that
- * are already there, so they are skipped (GPU_INDEX_SCAN_SKIP 0: never). */
+ * are already there, so they are skipped (GPU_INDEX_SCAN_SKIP 0: never;
+ * 2: check mode, the scan is done anyway into a scratch array and the run
+ * stops if a start index differs from the stored one, see Index_Check). */
 #ifndef GPU_INDEX_SCAN_SKIP
   #define GPU_INDEX_SCAN_SKIP (1)
 #endif
 
 int gpu_index_epoch = 0;
+
+#if GPU_INDEX_SCAN_SKIP == 2
+static long index_chk_count[3] = { 0, 0, 0 };
+#endif
 
 typedef struct
 {
@@ -2697,6 +2709,16 @@ static int Index_Is_Current( int which, int renbr, void const * const cap,
         return TRUE;
     }
 
+#if GPU_INDEX_SCAN_SKIP == 2
+    if ( renbr == FALSE && k->epoch >= 0 )
+    {
+        fprintf( stderr, "[index check] list %d: scanned again between reneighboring steps (epoch %d -> %d, arrays %s, sizes %s), %ld skipped scans verified so far\n",
+                which, k->epoch, gpu_index_epoch,
+                (k->cap == cap && k->index == index) ? "same" : "moved",
+                (k->rows == rows && k->N == N) ? "same" : "changed", index_chk_count[which] );
+    }
+#endif
+
     k->epoch = gpu_index_epoch;
     k->cap = cap;
     k->index = index;
@@ -2705,6 +2727,97 @@ static int Index_Is_Current( int which, int renbr, void const * const cap,
 
     return FALSE;
 }
+
+
+#if GPU_INDEX_SCAN_SKIP == 2
+/* check mode: expect is the scan of the capacities; for the hydrogen bond list
+ * (atoms not NULL) the expected start index is that of k_init_hbond_indices */
+GPU_GLOBAL void k_index_check( int const * const expect, int const * const index,
+        reax_atom const * const atoms, single_body_parameters const * const sbp,
+        int rows, int N, int * const bad )
+{
+    int i, e;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= rows )
+    {
+        return;
+    }
+
+    e = expect[i];
+
+    if ( atoms != NULL )
+    {
+        if ( i >= N )
+        {
+            return;
+        }
+
+        if ( sbp[atoms[i].type].p_hbond != H_ATOM
+                && sbp[atoms[i].type].p_hbond != H_BONDING_ATOM )
+        {
+            e = 0;
+        }
+
+        if ( index[atoms[i].Hindex] != e )
+        {
+            *bad = 1;
+        }
+
+        return;
+    }
+
+    if ( index[i] != e )
+    {
+        *bad = 1;
+    }
+}
+
+
+/* check mode: the scan that Index_Is_Current skipped, into a scratch array,
+ * compared with the stored start indices (which: 0 bonds, 1 hydrogen bonds,
+ * 2 charge matrix; s_index: scan work space as in the regular scan) */
+static void Index_Check( int which, int step, int * const cap, int const * const index,
+        reax_atom const * const atoms, single_body_parameters const * const sbp,
+        int rows, int N, int s_index, int block_size, cudaStream_t s )
+{
+    static int *d_expect[3] = { NULL, NULL, NULL };
+    static size_t expect_size[3] = { 0, 0, 0 };
+    static int *d_bad = NULL;
+    int bad;
+
+    if ( d_bad == NULL )
+    {
+        sCudaMalloc( (void **) &d_bad, sizeof(int) * 3, __FILE__, __LINE__ );
+    }
+    sCudaCheckMalloc( (void **) &d_expect[which], &expect_size[which],
+            sizeof(int) * rows, __FILE__, __LINE__ );
+
+    GPU_Scan_Excl_Sum( cap, d_expect[which], rows, s_index, s );
+    sCudaMemsetAsync( &d_bad[which], 0, sizeof(int), s, __FILE__, __LINE__ );
+    k_index_check <<< (rows + block_size - 1) / block_size, block_size, 0, s >>>
+        ( d_expect[which], index, atoms, sbp, rows, N, &d_bad[which] );
+    cudaCheckError( );
+    sCudaMemcpyAsync( &bad, &d_bad[which], sizeof(int), cudaMemcpyDeviceToHost,
+            s, __FILE__, __LINE__ );
+    cudaStreamSynchronize( s );
+
+    if ( bad != 0 )
+    {
+        fprintf( stderr, "[ERROR] index scan skip: start indices of list %d differ from a fresh scan at step %d\n",
+                which, step );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+    }
+
+    ++index_chk_count[which];
+    if ( index_chk_count[which] % 1000 == 0 )
+    {
+        fprintf( stderr, "[index check] list %d: %ld skipped scans verified\n",
+                which, index_chk_count[which] );
+    }
+}
+#endif
 
 
 /* A reallocation flag on the device that was read as FALSE is still FALSE
@@ -3128,6 +3241,13 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
             GPU_Init_Bond_Indices( system, lists[BONDS], control->gpu_block_size,
                     control->gpu_streams[1] );
         }
+#if GPU_INDEX_SCAN_SKIP == 2
+        else {
+            Index_Check( 0, data->step, system->d_max_bonds, lists[BONDS]->index, NULL, NULL,
+                    system->total_cap, system->N, 1, control->gpu_block_size,
+                    control->gpu_streams[1] );
+        }
+#endif
 
         GPU_Reset_Workspace( system, control, workspace, control->gpu_streams[1] );
 
@@ -3332,6 +3452,14 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
             GPU_Init_HBond_Indices( system, workspace, lists[HBONDS],
                     control->gpu_block_size, control->gpu_streams[2] );
         }
+#if GPU_INDEX_SCAN_SKIP == 2
+        else {
+            Index_Check( 1, data->step, system->d_max_hbonds, lists[HBONDS]->index,
+                    system->d_my_atoms, system->reax_param.d_sbp,
+                    lists[HBONDS]->n, system->N, 2, control->gpu_block_size,
+                    control->gpu_streams[2] );
+        }
+#endif
 
         if ( renbr == FALSE ) {
             cudaStreamWaitEvent( control->gpu_streams[2], control->gpu_stream_events[SE_INIT_DIST_DONE], 0 );
@@ -3413,6 +3541,14 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
             GPU_Init_Sparse_Matrix_Indices( system, &workspace->d_workspace->H,
                     control->gpu_block_size, control->gpu_streams[5] );
         }
+#if GPU_INDEX_SCAN_SKIP == 2
+        else {
+            Index_Check( 2, data->step, system->d_max_cm_entries,
+                    workspace->d_workspace->H.start, NULL, NULL,
+                    workspace->d_workspace->H.n_max, system->N, 5, control->gpu_block_size,
+                    control->gpu_streams[5] );
+        }
+#endif
 
         if ( renbr == FALSE ) {
             cudaStreamWaitEvent( control->gpu_streams[5], control->gpu_stream_events[SE_INIT_DIST_DONE], 0 );
@@ -3752,6 +3888,13 @@ int GPU_Init_Forces_No_Charges( reax_system * const system, control_params * con
             GPU_Init_Bond_Indices( system, lists[BONDS], control->gpu_block_size,
                     control->gpu_streams[1] );
         }
+#if GPU_INDEX_SCAN_SKIP == 2
+        else {
+            Index_Check( 0, data->step, system->d_max_bonds, lists[BONDS]->index, NULL, NULL,
+                    system->total_cap, system->N, 1, control->gpu_block_size,
+                    control->gpu_streams[1] );
+        }
+#endif
 
         GPU_Reset_Workspace( system, control, workspace, control->gpu_streams[1] );
 
@@ -3793,6 +3936,14 @@ int GPU_Init_Forces_No_Charges( reax_system * const system, control_params * con
             GPU_Init_HBond_Indices( system, workspace, lists[HBONDS],
                     control->gpu_block_size, control->gpu_streams[2] );
         }
+#if GPU_INDEX_SCAN_SKIP == 2
+        else {
+            Index_Check( 1, data->step, system->d_max_hbonds, lists[HBONDS]->index,
+                    system->d_my_atoms, system->reax_param.d_sbp,
+                    lists[HBONDS]->n, system->N, 2, control->gpu_block_size,
+                    control->gpu_streams[2] );
+        }
+#endif
 
         if ( renbr == FALSE ) {
             cudaStreamWaitEvent( control->gpu_streams[2], control->gpu_stream_events[SE_INIT_DIST_DONE], 0 );
