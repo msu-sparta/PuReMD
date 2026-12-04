@@ -2896,13 +2896,8 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
                  * as the list has entries always fit. With several stripes (see
                  * GPU_REC_STRIPES in gpu_helpers.h) each has its share of that, and the
                  * spill segment could hold all records */
-#if (GPU_REC_STRIPES) > 1
                 val_lay.seg_cap = lists[THREE_BODIES]->max_intrs / (GPU_REC_STRIPES) + 1;
                 val_lay.ovf_cap = lists[THREE_BODIES]->max_intrs;
-#else
-                val_lay.seg_cap = lists[THREE_BODIES]->max_intrs;
-                val_lay.ovf_cap = 0;
-#endif
                 rec_cap = Rec_Layout_Size( val_lay );
 
                 sCudaCheckMalloc( (void **) &d_val_vj, &val_vj_size,

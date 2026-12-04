@@ -237,29 +237,23 @@ GPU_DEVICE static inline real lw_prod( real v )
  * adds to one address are served one after the other (measured: about 9 ns each on
  * MI300A, 3 ns on A100, 1.4 ns on H200), so the appends cap the list kernels.
  *
- * With GPU_REC_STRIPES > 1 the record arrays are cut into that many stripes with a
+ * The record arrays are cut into GPU_REC_STRIPES stripes with a
  * counter each, one cache line apart, and block b of a list kernel appends to the
  * stripe b mod GPU_REC_STRIPES. A stripe that is full continues in a spill segment
  * behind the stripes, which has its own counter, so that an uneven load loses no
  * records. The kernel that reads the records runs one group of blocks per stripe
- * and one for the spill segment. GPU_REC_STRIPES must be a power of two; with 1
- * there is the one counter and the one segment of before.
- * Default: 64 on the AMD backend of HIP (measured on MI300A only), 1 elsewhere. */
-/* same default on all platforms: measured faster or equal on MI300A, H200, A100 and V100 (Dec 2026) */
+ * and one for the spill segment. GPU_REC_STRIPES must be a power of two, at
+ * least 2. The same default on all platforms: 64 stripes are faster or equal on
+ * MI300A, H200, A100 and V100 (Dec 2026). */
 #ifndef GPU_REC_STRIPES
   #define GPU_REC_STRIPES (64)
 #endif
-#if (GPU_REC_STRIPES) < 1 || ((GPU_REC_STRIPES) & ((GPU_REC_STRIPES) - 1)) != 0
-  #error "GPU_REC_STRIPES must be a power of two"
+#if (GPU_REC_STRIPES) < 2 || ((GPU_REC_STRIPES) & ((GPU_REC_STRIPES) - 1)) != 0
+  #error "GPU_REC_STRIPES must be a power of two, at least 2"
 #endif
 
-/* segments of a record list: the stripes, and the spill segment if there are
- * several stripes */
-#if (GPU_REC_STRIPES) > 1
-  #define GPU_REC_SEGS ((GPU_REC_STRIPES) + 1)
-#else
-  #define GPU_REC_SEGS (1)
-#endif
+/* segments of a record list: the stripes and the spill segment */
+#define GPU_REC_SEGS ((GPU_REC_STRIPES) + 1)
 /* distance of the counters of two segments in ints (one cache line), and the
  * number of ints of a counter array */
 #define GPU_REC_CNT_STRIDE (16)
@@ -267,13 +261,8 @@ GPU_DEVICE static inline real lw_prod( real v )
 /* room of a stripe beyond its largest count of the previous step, in records: the
  * arrays grow when less than 30% + GPU_REC_ROOM_MIN is left, to 50% +
  * GPU_REC_ROOM_NEW; the reading kernel has 10% + GPU_REC_ROOM_MIN threads more */
-#if (GPU_REC_STRIPES) > 1
-  #define GPU_REC_ROOM_MIN (256)
-  #define GPU_REC_ROOM_NEW (1024)
-#else
-  #define GPU_REC_ROOM_MIN (1024)
-  #define GPU_REC_ROOM_NEW (4096)
-#endif
+#define GPU_REC_ROOM_MIN (256)
+#define GPU_REC_ROOM_NEW (1024)
 
 /* capacities of the segments of a record list, in records */
 typedef struct
@@ -307,15 +296,12 @@ GPU_DEVICE static inline int rec_append( rec_layout const L, int * const rec_cnt
     const int stripe = blockIdx.x & ((GPU_REC_STRIPES) - 1);
     const int num = LANE_POPC( en );
     int base = 0;
-#if (GPU_REC_STRIPES) > 1
     int obase = 0;
-#endif
 
     if ( lane_id == 0 )
     {
         base = atomicAdd( &rec_cnt[GPU_REC_CNT_STRIDE * stripe], num );
 
-#if (GPU_REC_STRIPES) > 1
         /* the records of this reservation beyond the end of the stripe go to the
          * spill segment: stripe position q is spill position obase + q */
         if ( base + num > L.seg_cap && L.ovf_cap > 0 )
@@ -325,15 +311,12 @@ GPU_DEVICE static inline int rec_append( rec_layout const L, int * const rec_cnt
             obase = atomicAdd( &rec_cnt[GPU_REC_CNT_STRIDE * (GPU_REC_STRIPES)],
                     base + num - first ) - first;
         }
-#endif
     }
     base = lw_shfl<LW>( base, 0 );
-#if (GPU_REC_STRIPES) > 1
     if ( base + num > L.seg_cap )
     {
         obase = lw_shfl<LW>( obase, 0 );
     }
-#endif
 
     if ( hit == 0 )
     {
@@ -346,12 +329,10 @@ GPU_DEVICE static inline int rec_append( rec_layout const L, int * const rec_cnt
     {
         return stripe * L.seg_cap + q;
     }
-#if (GPU_REC_STRIPES) > 1
     if ( obase + q < L.ovf_cap )
     {
         return (GPU_REC_STRIPES) * L.seg_cap + obase + q;
     }
-#endif
 
     return -1;
 }
@@ -423,12 +404,10 @@ static inline int Rec_Count_Sum( int const * const cnt )
 /* TRUE if records of the step did not fit into the arrays of layout L */
 static inline int Rec_Lost( int const * const cnt, rec_layout L )
 {
-#if (GPU_REC_STRIPES) > 1
     if ( L.ovf_cap > 0 )
     {
         return (cnt[GPU_REC_CNT_STRIDE * (GPU_REC_STRIPES)] > L.ovf_cap) ? TRUE : FALSE;
     }
-#endif
 
     return (Rec_Count_Max( cnt ) > L.seg_cap) ? TRUE : FALSE;
 }
@@ -445,12 +424,10 @@ static inline void Rec_Layout_Fit( rec_layout * const L, int const * const cnt, 
     {
         L->seg_cap = (int) (1.5 * (real) m) + GPU_REC_ROOM_NEW;
     }
-#if (GPU_REC_STRIPES) > 1
     if ( Rec_Count_Sum( cnt ) / 4 + GPU_REC_ROOM_NEW > L->ovf_cap )
     {
         L->ovf_cap = Rec_Count_Sum( cnt ) / 4 + GPU_REC_ROOM_NEW;
     }
-#endif
 }
 
 

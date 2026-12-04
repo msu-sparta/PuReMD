@@ -848,7 +848,7 @@ GPU_DEVICE real fsai_cm_entry( real r, real gam, real const * const tc )
  * L^{-T} e_last, which gives (G A G^T)_ii = 1. If the local matrix is not
  * positive definite the row falls back to the Jacobi row 1 / sqrt(eta_i). */
 /* Rows (warps) per block, and the storage of the Cholesky factor of a row in shared
- * memory. With FSAI_PACKED the lower triangle is stored row by row,
+ * memory. The lower triangle is stored row by row,
  * FSAI_KMAX (FSAI_KMAX + 1) / 2 doubles (4.1 KB) per row instead of the
  * FSAI_KMAX (FSAI_KMAX + 1) doubles (8.3 KB) of the rectangle: the shared memory
  * of a block bounds the number of rows that a compute unit works on at a time
@@ -861,16 +861,8 @@ GPU_DEVICE real fsai_cm_entry( real r, real gam, real const * const tc )
 #ifndef FSAI_WPB
   #define FSAI_WPB (1)
 #endif
-#ifndef FSAI_PACKED
-  #define FSAI_PACKED (1)
-#endif
-#if FSAI_PACKED
-  #define FSAI_LDIM ((FSAI_KMAX * (FSAI_KMAX + 1)) / 2)
-  #define FSAI_LT(a, b) L[((a) * ((a) + 1)) / 2 + (b)]
-#else
-  #define FSAI_LDIM (FSAI_KMAX * (FSAI_KMAX + 1))
-  #define FSAI_LT(a, b) L[(a) * (FSAI_KMAX + 1) + (b)]
-#endif
+#define FSAI_LDIM ((FSAI_KMAX * (FSAI_KMAX + 1)) / 2)
+#define FSAI_LT(a, b) L[((a) * ((a) + 1)) / 2 + (b)]
 GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_atom * const my_atoms,
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         real const * const tap_coef, reax_list far_nbr_list, int num_atom_types,
