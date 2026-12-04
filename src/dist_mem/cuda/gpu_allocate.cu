@@ -104,6 +104,11 @@ extern "C" void sCudaFreeHostWrapper( void * ptr, const char * const filename,
 }
 
 
+/* advanced whenever the list indices or the per-atom capacities may move or
+ * change (see Index_Is_Current in gpu_forces.cu) */
+extern int gpu_index_epoch;
+
+
 static void GPU_Reallocate_List( reax_list * const list, size_t n, size_t max_intrs,
         int type )
 {
@@ -1040,6 +1045,12 @@ void GPU_Reallocate_Part2( reax_system * const system,
         Nflag = TRUE;
         total_cap_old = system->total_cap;
         system->total_cap = (int) CEIL( system->N * SAFE_ZONE );
+    }
+
+    if ( nflag == TRUE || Nflag == TRUE || realloc[RE_CM] == TRUE
+            || realloc[RE_BONDS] == TRUE || realloc[RE_HBONDS] == TRUE )
+    {
+        ++gpu_index_epoch;
     }
 
     if ( nflag == TRUE )
