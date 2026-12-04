@@ -2694,6 +2694,32 @@ void GPU_Valence_Deferred_Check( reax_system * const system )
 }
 
 
+/* When the size check of the three-body list is deferred, the list is known
+ * to have enough rows, so the start indices are scanned right away and the
+ * count of the step is read from the end of the scan (start index plus count
+ * of the last row) instead of a separate reduction over the same array
+ * (GPU_THB_TOTAL_FROM_SCAN 0: reduction as before). */
+#ifndef GPU_THB_TOTAL_FROM_SCAN
+  #define GPU_THB_TOTAL_FROM_SCAN (1)
+#endif
+
+/* TRUE: GPU_Estimate_Storage_Three_Body has scanned the start indices */
+static int thb_scan_done = FALSE;
+
+static void GPU_Init_Three_Body_Indices( control_params const * const,
+        int * const, int, reax_list ** );
+
+
+GPU_GLOBAL void k_thb_total_from_scan( int const * const cnt, int const * const index,
+        int entries, int * const total )
+{
+    if ( blockIdx.x == 0 && threadIdx.x == 0 )
+    {
+        *total = (entries > 0) ? index[entries - 1] + cnt[entries - 1] : 0;
+    }
+}
+
+
 static int GPU_Estimate_Storage_Three_Body( reax_system * const system,
         control_params const * const control, simulation_data * const data,
         storage * const workspace, reax_list **lists, int * const thbody )
@@ -2716,9 +2742,6 @@ static int GPU_Estimate_Storage_Three_Body( reax_system * const system,
         ( system->d_my_atoms, control->thb_cut, *(lists[BONDS]), system->n, system->N, thbody );
     hipCheckError( );
 
-    GPU_Reduction_Sum( thbody, system->d_total_thbodies, system->total_bonds,
-           3, control->gpu_streams[3] );
-
     if ( thb_total_pinned == NULL )
     {
         hipHostMalloc( (void **) &thb_total_pinned, sizeof(int), hipHostMallocNumaUser | hipHostMallocPortable );
@@ -2737,6 +2760,17 @@ static int GPU_Estimate_Storage_Three_Body( reax_system * const system,
             && system->total_bonds <= lists[THREE_BODIES]->n )
     {
         thb_defer_max = lists[THREE_BODIES]->max_intrs;
+#if GPU_THB_TOTAL_FROM_SCAN
+        GPU_Init_Three_Body_Indices( control, thbody, system->total_thbodies_indices, lists );
+        k_thb_total_from_scan <<< 1, 1, 0, control->gpu_streams[3] >>>
+            ( thbody, lists[THREE_BODIES]->index, system->total_bonds,
+              system->d_total_thbodies );
+        hipCheckError( );
+        thb_scan_done = TRUE;
+#else
+        GPU_Reduction_Sum( thbody, system->d_total_thbodies, system->total_bonds,
+               3, control->gpu_streams[3] );
+#endif
         sHipMemcpyAsync( thb_total_pinned, system->d_total_thbodies,
                 sizeof(int), hipMemcpyDeviceToHost, control->gpu_streams[3], __FILE__, __LINE__ );
         thb_defer_pending = TRUE;
@@ -2744,6 +2778,8 @@ static int GPU_Estimate_Storage_Three_Body( reax_system * const system,
         return SUCCESS;
     }
 
+    GPU_Reduction_Sum( thbody, system->d_total_thbodies, system->total_bonds,
+           3, control->gpu_streams[3] );
     sHipMemcpyAsync( &system->total_thbodies, system->d_total_thbodies,
             sizeof(int), hipMemcpyDeviceToHost, control->gpu_streams[3], __FILE__, __LINE__ );
     hipStreamSynchronize( control->gpu_streams[3] );
@@ -2853,7 +2889,11 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
 
     if ( ret == SUCCESS )
     {
-        GPU_Init_Three_Body_Indices( control, thbody, system->total_thbodies_indices, lists );
+        if ( thb_scan_done == FALSE )
+        {
+            GPU_Init_Three_Body_Indices( control, thbody, system->total_thbodies_indices, lists );
+        }
+        thb_scan_done = FALSE;
 
 #if defined(GPU_ATOMIC_EV)
         sHipMemsetAsync( &data->d_my_en[E_ANG], 0, sizeof(real) * 3,

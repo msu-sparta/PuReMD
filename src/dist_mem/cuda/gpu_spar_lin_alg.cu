@@ -2468,12 +2468,55 @@ GPU_GLOBAL void k_dual_matvec_dot( int const * const row_ptr_start,
 }
 
 
+/* Sum of the partial sums of the threads of a block (nv per thread, value v
+ * of thread t in sdata[nv * t + v]); afterwards the sums are in
+ * sdata[0 .. nv - 1]. All threads of the block call it after a
+ * __syncthreads( ). Pairwise over the threads in log2(block size) rounds;
+ * GPU_SUM_TREE 0: thread 0 adds them up one after the other. */
+#ifndef GPU_SUM_TREE
+  #define GPU_SUM_TREE (1)
+#endif
+
+GPU_DEVICE static inline void block_sums( real * const sdata, int nv )
+{
+#if GPU_SUM_TREE
+    int w, h, v;
+
+    for ( w = blockDim.x; w > 1; w = h )
+    {
+        h = (w + 1) / 2;
+        if ( (int) threadIdx.x < w / 2 )
+        {
+            for ( v = 0; v < nv; ++v )
+            {
+                sdata[nv * threadIdx.x + v] += sdata[nv * (threadIdx.x + h) + v];
+            }
+        }
+        __syncthreads( );
+    }
+#else
+    int j, v;
+
+    if ( threadIdx.x == 0 )
+    {
+        for ( j = 1; j < (int) blockDim.x; ++j )
+        {
+            for ( v = 0; v < nv; ++v )
+            {
+                sdata[v] += sdata[nv * j + v];
+            }
+        }
+    }
+#endif
+}
+
+
 /* step 55: out[0..1] += a.b (both components), result stays on the device */
 GPU_GLOBAL void k_dual_dot_dev( rvec2 const * const a, rvec2 const * const b,
         real * const out, int n )
 {
     extern __shared__ real sdata[];
-    int i, j;
+    int i;
     real s0, s1;
 
     /* the threads stride over the entries, so any number of blocks covers
@@ -2490,36 +2533,33 @@ GPU_GLOBAL void k_dual_dot_dev( rvec2 const * const a, rvec2 const * const b,
 
     __syncthreads( );
 
+    block_sums( sdata, 2 );
+
     if ( threadIdx.x == 0 )
     {
-        s0 = 0.0;
-        s1 = 0.0;
-        for ( j = 0; j < blockDim.x; ++j )
-        {
-            s0 += sdata[2 * j];
-            s1 += sdata[2 * j + 1];
-        }
-        atomicAdd( &out[0], s0 );
-        atomicAdd( &out[1], s1 );
+        atomicAdd( &out[0], sdata[0] );
+        atomicAdd( &out[1], sdata[1] );
     }
 }
 
 
 /* step 55: k_dual_fsai_update with the step lengths taken from the device:
  * alpha = sc[0..1] / sc[2..3] (r.p of the previous iteration over d.q),
- * rn_out[0..1] += |D^{-1} r|^2 */
+ * rn_out[0..1] += |D^{-1} r|^2, xs_out[0..1] += sum of the entries of x */
 GPU_GLOBAL void k_dual_fsai_update_dev( rvec2 * const x, rvec2 * const r,
         rvec2 const * const q, rvec2 * const p, rvec2 const * const d,
         real const * const Hdia_inv, real const * const sc, int upd,
-        real * const rn_out, int n )
+        real * const rn_out, real * const xs_out, int n )
 {
     extern __shared__ real sdata[];
-    int i, j;
-    real r0, r1, s0, s1, a0, a1;
+    int i;
+    real r0, r1, x0, x1, s0, s1, s2, s3, a0, a1;
 
     /* the threads stride over the entries, see GPU_SUM_BLOCKS */
     s0 = 0.0;
     s1 = 0.0;
+    s2 = 0.0;
+    s3 = 0.0;
     a0 = 0.0;
     a1 = 0.0;
     if ( upd == TRUE )
@@ -2531,10 +2571,14 @@ GPU_GLOBAL void k_dual_fsai_update_dev( rvec2 * const x, rvec2 * const r,
     {
         r0 = r[i][0];
         r1 = r[i][1];
+        x0 = x[i][0];
+        x1 = x[i][1];
         if ( upd == TRUE )
         {
-            x[i][0] += a0 * d[i][0];
-            x[i][1] += a1 * d[i][1];
+            x0 += a0 * d[i][0];
+            x1 += a1 * d[i][1];
+            x[i][0] = x0;
+            x[i][1] = x1;
             r0 -= a0 * q[i][0];
             r1 -= a1 * q[i][1];
             r[i][0] = r0;
@@ -2542,27 +2586,28 @@ GPU_GLOBAL void k_dual_fsai_update_dev( rvec2 * const x, rvec2 * const r,
         }
         p[i][0] = 0.0;
         p[i][1] = 0.0;
+        s2 += x0;
+        s3 += x1;
         r0 *= Hdia_inv[i];
         r1 *= Hdia_inv[i];
         s0 += r0 * r0;
         s1 += r1 * r1;
     }
-    sdata[2 * threadIdx.x] = s0;
-    sdata[2 * threadIdx.x + 1] = s1;
+    sdata[4 * threadIdx.x] = s0;
+    sdata[4 * threadIdx.x + 1] = s1;
+    sdata[4 * threadIdx.x + 2] = s2;
+    sdata[4 * threadIdx.x + 3] = s3;
 
     __syncthreads( );
 
+    block_sums( sdata, 4 );
+
     if ( threadIdx.x == 0 )
     {
-        s0 = 0.0;
-        s1 = 0.0;
-        for ( j = 0; j < blockDim.x; ++j )
-        {
-            s0 += sdata[2 * j];
-            s1 += sdata[2 * j + 1];
-        }
-        atomicAdd( &rn_out[0], s0 );
-        atomicAdd( &rn_out[1], s1 );
+        atomicAdd( &rn_out[0], sdata[0] );
+        atomicAdd( &rn_out[1], sdata[1] );
+        atomicAdd( &xs_out[0], sdata[2] );
+        atomicAdd( &xs_out[1], sdata[3] );
     }
 }
 
@@ -2609,19 +2654,23 @@ GPU_GLOBAL void k_dual_cg_dir_dev( rvec2 * const d, rvec2 const * const p,
 
 
 /* start of the chained CG in one kernel: r = b - q (q = A x), p = 0,
- * bb_out[0..1] += b.b, rn_out[0..1] += |D^{-1} r|^2 */
+ * bb_out[0..1] += b.b, rn_out[0..1] += |D^{-1} r|^2,
+ * xs_out[0..1] += sum of the entries of x */
 GPU_GLOBAL void k_dual_cg_init_dev( rvec2 const * const b, rvec2 const * const q,
-        rvec2 * const r, rvec2 * const p, real const * const Hdia_inv,
-        real * const bb_out, real * const rn_out, int n )
+        rvec2 const * const x, rvec2 * const r, rvec2 * const p,
+        real const * const Hdia_inv, real * const bb_out, real * const rn_out,
+        real * const xs_out, int n )
 {
     extern __shared__ real sdata[];
-    int i, j;
-    real r0, r1, s0, s1, s2, s3;
+    int i;
+    real r0, r1, s0, s1, s2, s3, s4, s5;
 
     s0 = 0.0;
     s1 = 0.0;
     s2 = 0.0;
     s3 = 0.0;
+    s4 = 0.0;
+    s5 = 0.0;
     for ( i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x )
     {
         r0 = 1.0 * b[i][0] + -1.0 * q[i][0];
@@ -2632,35 +2681,32 @@ GPU_GLOBAL void k_dual_cg_init_dev( rvec2 const * const b, rvec2 const * const q
         p[i][1] = 0.0;
         s0 += b[i][0] * b[i][0];
         s1 += b[i][1] * b[i][1];
+        s4 += x[i][0];
+        s5 += x[i][1];
         r0 *= Hdia_inv[i];
         r1 *= Hdia_inv[i];
         s2 += r0 * r0;
         s3 += r1 * r1;
     }
-    sdata[4 * threadIdx.x] = s0;
-    sdata[4 * threadIdx.x + 1] = s1;
-    sdata[4 * threadIdx.x + 2] = s2;
-    sdata[4 * threadIdx.x + 3] = s3;
+    sdata[6 * threadIdx.x] = s0;
+    sdata[6 * threadIdx.x + 1] = s1;
+    sdata[6 * threadIdx.x + 2] = s2;
+    sdata[6 * threadIdx.x + 3] = s3;
+    sdata[6 * threadIdx.x + 4] = s4;
+    sdata[6 * threadIdx.x + 5] = s5;
 
     __syncthreads( );
 
+    block_sums( sdata, 6 );
+
     if ( threadIdx.x == 0 )
     {
-        s0 = 0.0;
-        s1 = 0.0;
-        s2 = 0.0;
-        s3 = 0.0;
-        for ( j = 0; j < blockDim.x; ++j )
-        {
-            s0 += sdata[4 * j];
-            s1 += sdata[4 * j + 1];
-            s2 += sdata[4 * j + 2];
-            s3 += sdata[4 * j + 3];
-        }
-        atomicAdd( &bb_out[0], s0 );
-        atomicAdd( &bb_out[1], s1 );
-        atomicAdd( &rn_out[0], s2 );
-        atomicAdd( &rn_out[1], s3 );
+        atomicAdd( &bb_out[0], sdata[0] );
+        atomicAdd( &bb_out[1], sdata[1] );
+        atomicAdd( &rn_out[0], sdata[2] );
+        atomicAdd( &rn_out[1], sdata[3] );
+        atomicAdd( &xs_out[0], sdata[4] );
+        atomicAdd( &xs_out[1], sdata[5] );
     }
 }
 
@@ -2745,11 +2791,17 @@ static int cg_chain_pred = 0;
 static real *d_cgs = NULL;
 static real *h_cgs = NULL;
 static int cgs_cap = 0;
+/* scalars per iteration in d_cgs */
+#define CGS_W (8)
+/* sums of the entries of x after the last chained solve (GPU_Dual_CG_X_Sum) */
+static real cg_chain_xsum[2] = { 0.0, 0.0 };
+static int cg_chain_xsum_ok = FALSE;
 
 
 /* step 55: FSAI preconditioned dual CG without a host round trip inside an
  * iteration. All scalars of iteration k live on the device in
- * cgs[2 + 6 k ...] = { r.p (2), d.q (2), |D^{-1} r|^2 (2) }, cgs[0..1] = b.b.
+ * cgs[2 + CGS_W k ...] = { r.p (2), d.q (2), |D^{-1} r|^2 (2), sum of x (2) },
+ * cgs[0..1] = b.b.
  * The host queues one iteration less than the previous solve needed, reads
  * the residual norms of all queued iterations in one copy and then goes on
  * one iteration at a time: same iterations, same stopping test. */
@@ -2766,7 +2818,7 @@ static int Dual_CG_Chained( reax_system const * const system,
     float *vf;
 
     max_it = (int) control->cm_solver_max_iters;
-    len = 2 + 6 * (max_it + 2);
+    len = 2 + CGS_W * (max_it + 2);
 
     if ( d_cgs == NULL || cgs_cap < len )
     {
@@ -2792,10 +2844,10 @@ static int Dual_CG_Chained( reax_system const * const system,
 
     slot = &d_cgs[2];
     /* r = b - A x, p = 0, b.b and |D^{-1} r|^2 */
-    k_dual_cg_init_dev <<< SUM_BLOCKS( blocks ), bs, sizeof(real) * 4 * bs, s >>>
-        ( b, workspace->d_workspace->q2, workspace->d_workspace->r2,
+    k_dual_cg_init_dev <<< SUM_BLOCKS( blocks ), bs, sizeof(real) * 6 * bs, s >>>
+        ( b, workspace->d_workspace->q2, x, workspace->d_workspace->r2,
           workspace->d_workspace->p2, workspace->d_workspace->Hdia_inv,
-          &d_cgs[0], &slot[4], n );
+          &d_cgs[0], &slot[4], &slot[6], n );
     k_dual_fsai_gather <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
         ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
           workspace->d_workspace->q2, slot, n );
@@ -2818,7 +2870,7 @@ static int Dual_CG_Chained( reax_system const * const system,
     {
         for ( ; done < target; ++done )
         {
-            slot = &d_cgs[2 + 6 * done];
+            slot = &d_cgs[2 + CGS_W * done];
 
 #if GPU_MATVEC_DOT_FUSED
             if ( vf != NULL )
@@ -2853,27 +2905,28 @@ static int Dual_CG_Chained( reax_system const * const system,
             k_dual_dot_dev <<< SUM_BLOCKS( (H->n + bs - 1) / bs ), bs, sizeof(real) * 2 * bs, s >>>
                 ( workspace->d_workspace->d2, workspace->d_workspace->q2, &slot[2], H->n );
 #endif
-            k_dual_fsai_update_dev <<< SUM_BLOCKS( blocks ), bs, sizeof(real) * 2 * bs, s >>>
+            k_dual_fsai_update_dev <<< SUM_BLOCKS( blocks ), bs, sizeof(real) * 4 * bs, s >>>
                 ( x, workspace->d_workspace->r2, workspace->d_workspace->q2,
                   workspace->d_workspace->p2, workspace->d_workspace->d2,
-                  workspace->d_workspace->Hdia_inv, slot, TRUE, &slot[10], n );
+                  workspace->d_workspace->Hdia_inv, slot, TRUE,
+                  &slot[CGS_W + 4], &slot[CGS_W + 6], n );
             k_dual_fsai_gather <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
                 ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
-                  workspace->d_workspace->q2, &slot[6], n );
+                  workspace->d_workspace->q2, &slot[CGS_W], n );
             /* p = G^T t and d = p + beta d */
             Dual_FSAI_GT_Dir( workspace->d_workspace->q2, workspace->d_workspace->p2,
-                    workspace->d_workspace->d2, slot, &slot[6], n, bs, s );
+                    workspace->d_workspace->d2, slot, &slot[CGS_W], n, bs, s );
             cudaCheckError( );
         }
 
-        sCudaMemcpyAsync( h_cgs, d_cgs, sizeof(real) * (2 + 6 * (done + 1)),
+        sCudaMemcpyAsync( h_cgs, d_cgs, sizeof(real) * (2 + CGS_W * (done + 1)),
                 cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
         cudaStreamSynchronize( s );
 
         for ( k = 0; k <= done; ++k )
         {
-            if ( SQRT( h_cgs[2 + 6 * k + 4] ) / SQRT( h_cgs[0] ) <= tol
-                    && SQRT( h_cgs[2 + 6 * k + 5] ) / SQRT( h_cgs[1] ) <= tol )
+            if ( SQRT( h_cgs[2 + CGS_W * k + 4] ) / SQRT( h_cgs[0] ) <= tol
+                    && SQRT( h_cgs[2 + CGS_W * k + 5] ) / SQRT( h_cgs[1] ) <= tol )
             {
                 need = k;
                 break;
@@ -2890,14 +2943,19 @@ static int Dual_CG_Chained( reax_system const * const system,
 
     cg_chain_pred = (need >= 0) ? need : done;
 
+    /* x after the last queued update */
+    cg_chain_xsum[0] = h_cgs[2 + CGS_W * done + 6];
+    cg_chain_xsum[1] = h_cgs[2 + CGS_W * done + 7];
+    cg_chain_xsum_ok = TRUE;
+
     if ( need < 0 )
     {
         fprintf( stderr, "[WARNING] p%d: dual CG convergence failed (%d iters)\n",
                 system->my_rank, done );
         fprintf( stderr, "    [INFO] Rel. residual error for s solve: %e\n",
-                SQRT( h_cgs[2 + 6 * done + 4] ) / SQRT( h_cgs[0] ) );
+                SQRT( h_cgs[2 + CGS_W * done + 4] ) / SQRT( h_cgs[0] ) );
         fprintf( stderr, "    [INFO] Rel. residual error for t solve: %e\n",
-                SQRT( h_cgs[2 + 6 * done + 5] ) / SQRT( h_cgs[1] ) );
+                SQRT( h_cgs[2 + CGS_W * done + 5] ) / SQRT( h_cgs[1] ) );
     }
 
     return done;
@@ -3305,6 +3363,26 @@ static int Dual_CG_SR( reax_system const * const system,
 }
 
 
+/* Sums of the entries of the solution of the last GPU_dual_CG call, if that
+ * solve returned them with its scalars (chained solver); they are handed out
+ * once.
+ *
+ * returns: TRUE if sum[0..1] was set */
+int GPU_Dual_CG_X_Sum( real * const sum )
+{
+    if ( cg_chain_xsum_ok == FALSE )
+    {
+        return FALSE;
+    }
+
+    sum[0] = cg_chain_xsum[0];
+    sum[1] = cg_chain_xsum[1];
+    cg_chain_xsum_ok = FALSE;
+
+    return TRUE;
+}
+
+
 int GPU_dual_CG( reax_system const * const system,
         control_params const * const control,
         simulation_data * const data, storage * const workspace,
@@ -3322,6 +3400,8 @@ int GPU_dual_CG( reax_system const * const system,
 #if defined(LOG_PERFORMANCE)
     real time;
 #endif
+
+    cg_chain_xsum_ok = FALSE;
 
     /* step 55: iterations chained on the device (single process, ghost
      * entries never read, full matrix) */

@@ -485,9 +485,8 @@ static void Extrapolate_Charges_QEq_Part2( reax_system const * const system,
     sCudaCheckMalloc( &workspace->d_workspace->scratch[5],
             &workspace->d_workspace->scratch_size[5],
             sizeof(real) * system->n, __FILE__, __LINE__ );
+    /* no fill: the kernel writes all n entries */
     spad = (real *) workspace->d_workspace->scratch[5];
-    sCudaMemsetAsync( spad, 0, sizeof(real) * system->n,
-            s, __FILE__, __LINE__ );
 #endif
 
     k_extrapolate_charges_qeq_part2 <<< control->blocks_n, control->gpu_block_size, 0, s >>>
@@ -554,7 +553,7 @@ static void Calculate_Charges_QEq( reax_system const * const system,
         control_params const * const control, storage * const workspace,
         mpi_datatypes * const mpi_data, cudaStream_t s )
 {
-    int ret;
+    int ret, have_sum;
     real u;
     rvec2 my_sum, all_sum;
 #if defined(DUAL_SOLVER)
@@ -563,17 +562,26 @@ static void Calculate_Charges_QEq( reax_system const * const system,
     real *spad;
 #endif
 
+    have_sum = FALSE;
+
 #if defined(DUAL_SOLVER)
-    sCudaCheckMalloc( &workspace->d_workspace->scratch[5],
-            &workspace->d_workspace->scratch_size[5],
-            sizeof(rvec2), __FILE__, __LINE__ );
-    spad = (rvec2 *) workspace->d_workspace->scratch[5];
+    /* the chained solver returns the sums of s and t with its scalars:
+     * no reduction, copy and wait here */
+    have_sum = GPU_Dual_CG_X_Sum( my_sum );
 
-    /* compute local sums of pseudo-charges in s and t on device */
-    GPU_Reduction_Sum( workspace->d_workspace->x, spad, system->n, 5, s );
+    if ( have_sum == FALSE )
+    {
+        sCudaCheckMalloc( &workspace->d_workspace->scratch[5],
+                &workspace->d_workspace->scratch_size[5],
+                sizeof(rvec2), __FILE__, __LINE__ );
+        spad = (rvec2 *) workspace->d_workspace->scratch[5];
 
-    sCudaMemcpyAsync( &my_sum, spad, sizeof(rvec2), cudaMemcpyDeviceToHost,
-            s, __FILE__, __LINE__ );
+        /* compute local sums of pseudo-charges in s and t on device */
+        GPU_Reduction_Sum( workspace->d_workspace->x, spad, system->n, 5, s );
+
+        sCudaMemcpyAsync( &my_sum, spad, sizeof(rvec2), cudaMemcpyDeviceToHost,
+                s, __FILE__, __LINE__ );
+    }
 #else
     sCudaCheckMalloc( &workspace->d_workspace->scratch[5],
             &workspace->d_workspace->scratch_size[5],
@@ -588,7 +596,10 @@ static void Calculate_Charges_QEq( reax_system const * const system,
             cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
 #endif
 
-    cudaStreamSynchronize( s );
+    if ( have_sum == FALSE )
+    {
+        cudaStreamSynchronize( s );
+    }
 
     /* global reduction on pseudo-charges for s and t */
     ret = MPI_Allreduce( &my_sum, &all_sum, 2, MPI_DOUBLE,

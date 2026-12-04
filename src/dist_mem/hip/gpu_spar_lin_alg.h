@@ -40,6 +40,8 @@ int GPU_dual_CG( reax_system const * const, control_params const * const,
         sparse_matrix const * const, rvec2 const * const, real,
         rvec2 * const, mpi_datatypes * const, int, hipStream_t );
 
+int GPU_Dual_CG_X_Sum( real * const );
+
 int GPU_CG( reax_system const * const, control_params const * const,
         simulation_data * const, storage * const,
         sparse_matrix const * const, real const * const, real,
