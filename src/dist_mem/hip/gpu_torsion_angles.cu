@@ -1144,7 +1144,8 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_TORQ) k_torsion_angles_quad
         real const * const Delta_boc, real * const CdDelta, rvec * const f,
         int num_atom_types, real * const e_tor_g, real * const e_con_g,
         int const * const rec_cnt, int const * const rec_j, int const * const rec_pk,
-        int const * const rec_pi, int const * const rec_pl, rec_layout rec_lay, int nthreads )
+        int const * const rec_pi, int const * const rec_pl, rec_layout rec_lay, int nthreads,
+        int f_soa, int upd )
 {
 #define BL (bond_list.bond_list_gpu)
 #define TBL (thb_list.three_body_list_gpu)
@@ -1335,12 +1336,18 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_TORQ) k_torsion_angles_quad
         atomicAdd( &BL.Cdbo_tor[pij], CEtors4 + CEconj1 );
         atomicAdd( &BL.Cdbo_tor[pk], CEtors5 + CEconj2 );
         atomicAdd( &BL.Cdbo_tor[plk], CEtors6 + CEconj3 );
-        atomic_rvecAdd( f[i], f_i );
-        atomic_rvecAdd( f[j], f_j );
-        atomic_rvecAdd( f[k], f_k );
-        atomic_rvecAdd( f[l], f_l );
-        atomicAdd( &e_tor_g[j], e_tor_ );
-        atomicAdd( &e_con_g[j], e_con_ );
+        /* f as an array of rvec (f_soa 0) or one array per component, see
+         * GPU_BONDED_F_SOA in gpu_helpers.h */
+        atomic_forceScaledAdd( f, f_soa, i, 1.0, f_i );
+        atomic_forceScaledAdd( f, f_soa, j, 1.0, f_j );
+        atomic_forceScaledAdd( f, f_soa, k, 1.0, f_k );
+        atomic_forceScaledAdd( f, f_soa, l, 1.0, f_l );
+        /* the energies are summed only on the steps that report them */
+        if ( upd != 0 )
+        {
+            atomicAdd( &e_tor_g[j], e_tor_ );
+            atomicAdd( &e_con_g[j], e_con_ );
+        }
     }
 #undef BL
 }
@@ -1921,7 +1928,8 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
                   workspace->d_workspace->CdDelta_tor, workspace->d_workspace->f_tor,
                   system->reax_param.num_atom_types, spad, &spad[system->n],
                   d_tor_cnt, d_tor_rec_j, d_tor_rec_pk, d_tor_rec_pi, d_tor_rec_pl,
-                  tor_lay, nthreads );
+                  tor_lay, nthreads, GPU_BONDED_F_STRIDE( control, system ),
+                  (GPU_BONDED_E_EVERY_STEP) ? TRUE : update_energy );
             hipCheckError( );
 
             sHipMemcpyAsync( tor_cnt_pinned, d_tor_cnt, sizeof(int) * GPU_REC_CNT_INTS,

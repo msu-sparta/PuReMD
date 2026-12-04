@@ -1407,7 +1407,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_PAIRS) k_valence_angles
         real const * const vj, real * const acc56, int const * const rec_cnt,
         int const * const rec_j, int const * const rec_pi, int const * const rec_pk,
         real const * const rec_theta, rec_layout rec_lay, int nthreads,
-        vdw_atom const * const ap )
+        vdw_atom const * const ap, int f_soa, int upd )
 {
 #define BL (bond_list.bond_list_gpu)
     const rec_range rr = rec_thread_range( rec_lay, rec_cnt, nthreads );
@@ -1651,21 +1651,27 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_PAIRS) k_valence_angles
             {
                 atomicAdd( &CdDelta[k], CdDelta_k );
             }
-            atomic_rvecScaledAdd( f[i], C8, vdi );
-            atomic_rvecScaledAdd( f[j], C8, vdj );
-            atomic_rvecScaledAdd( f[k], C8, vdk );
+            /* f: main force array (f_soa 0) or the buffer with one array per
+             * component, see GPU_BONDED_F_SOA in gpu_helpers.h */
+            atomic_forceScaledAdd( f, f_soa, i, C8, vdi );
+            atomic_forceScaledAdd( f, f_soa, j, C8, vdj );
+            atomic_forceScaledAdd( f, f_soa, k, C8, vdk );
             /* the SBO derivative terms are the same for every bond of atom j up to a
              * per-bond factor: sum them per atom, k_valence_angles_sbo applies them */
             atomicAdd( &acc56[2 * j], C5 );
             atomicAdd( &acc56[2 * j + 1], C6 );
-            atomicAdd( &e_ang_g[j], e_ang_ );
-            if ( e_pen_ != 0.0 )
+            /* the energies are summed only on the steps that report them */
+            if ( upd != 0 )
             {
-                atomicAdd( &e_pen_g[j], e_pen_ );
-            }
-            if ( e_coa_ != 0.0 )
-            {
-                atomicAdd( &e_coa_g[j], e_coa_ );
+                atomicAdd( &e_ang_g[j], e_ang_ );
+                if ( e_pen_ != 0.0 )
+                {
+                    atomicAdd( &e_pen_g[j], e_pen_ );
+                }
+                if ( e_coa_ != 0.0 )
+                {
+                    atomicAdd( &e_coa_g[j], e_coa_ );
+                }
             }
         }
     }
@@ -2960,11 +2966,15 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
                     ( system->d_my_atoms, system->reax_param.gp.d_l, system->reax_param.d_sbp,
                       system->reax_param.d_thbp, control->thb_cut,
                       workspace->d_workspace->total_bond_order, workspace->d_workspace->Delta_boc,
-                      workspace->d_workspace->CdDelta, workspace->d_workspace->f,
+                      workspace->d_workspace->CdDelta,
+                      (GPU_BONDED_F_STRIDE( control, system ) > 0)
+                      ? workspace->d_workspace->f_tor : workspace->d_workspace->f,
                       *(lists[BONDS]), system->reax_param.num_atom_types,
                       spad, &spad[system->N], &spad[2 * system->N],
                       d_val_vj, d_val_acc, d_val_cnt, d_val_rec_j, d_val_rec_pi, d_val_rec_pk,
-                      d_val_rec_theta, val_lay, nthreads, val_ap );
+                      d_val_rec_theta, val_lay, nthreads, val_ap,
+                      GPU_BONDED_F_STRIDE( control, system ),
+                      (GPU_BONDED_E_EVERY_STEP) ? TRUE : update_energy );
                 cudaCheckError( );
 
                 k_valence_angles_sbo <<< control->blocks_n, control->gpu_block_size,

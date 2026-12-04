@@ -71,6 +71,50 @@ GPU_DEVICE static inline void atomic_rvecScaledAdd( rvec ret, real c, rvec v )
 }
 
 
+/* Layout of the force buffer that the angle and torsion energy kernels add to
+ * (f_tor of the workspace). GPU_BONDED_F_SOA 0: the torsion kernel writes it as
+ * an array of rvec and the angle kernel adds to the main force array. 1: both
+ * write it with one array per component (x at [i], y at [N + i], z at
+ * [2 N + i]), as the nonbonded kernel does (GPU_NB_F_SOA in gpu_nonbonded.cu):
+ * the atoms of an angle or torsion are bonded and mostly have nearby indices,
+ * so the lanes of a warp share a cache line among 8 atoms instead of 2.67.
+ * That matters on GPUs that serve atomic adds from memory (seen on AMD MI300A).
+ * The kernels of the virial path and of the builds without GPU_KERNEL_ATOMIC
+ * keep the array of rvec. */
+#ifndef GPU_BONDED_F_SOA
+  #define GPU_BONDED_F_SOA (1)
+#endif
+#if !defined(GPU_KERNEL_ATOMIC) || defined(GPU_STREAM_SINGLE_ACCUM) || defined(GPU_ATOMIC_EV)
+  #undef GPU_BONDED_F_SOA
+  #define GPU_BONDED_F_SOA (0)
+#endif
+/* stride of f_tor in this run: 0 for the array of rvec, else N */
+#define GPU_BONDED_F_STRIDE( control, system ) \
+    (((GPU_BONDED_F_SOA) && (control)->virial == 0) ? (system)->N : 0)
+/* 1: the angle and torsion kernels add up their energies on every step (as
+ * before), 0: only on the steps that report energies */
+#ifndef GPU_BONDED_E_EVERY_STEP
+  #define GPU_BONDED_E_EVERY_STEP (0)
+#endif
+
+
+/* Atomic add of c * v to the force on atom i; stride 0: f is an array of rvec,
+ * else one array per component with that stride. The address is selected
+ * first, so that every component is a single atomic add (two adds in the arms
+ * of an if can be merged by the compiler into a compare-and-swap loop). */
+GPU_DEVICE static inline void atomic_forceScaledAdd( rvec * const f, int stride,
+        int i, real c, real const * const v )
+{
+    real * const fs = (real *) f;
+    const int a = (stride > 0) ? 1 : 3;
+    const int b = (stride > 0) ? stride : 1;
+
+    atomicAdd( &fs[a * i], c * v[0] );
+    atomicAdd( &fs[a * i + b], c * v[1] );
+    atomicAdd( &fs[a * i + 2 * b], c * v[2] );
+}
+
+
 #if defined(WARP_SIZE)
 /* Logical warps
  *

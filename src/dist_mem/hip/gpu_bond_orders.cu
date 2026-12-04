@@ -1276,7 +1276,7 @@ GPU_GLOBAL void k_reduction_stream_part1( real const * const CdDelta_bonds,
 #else
         rvec const * const f_vdw, rvec const * const f_clmb,
 #endif
-        rvec const * const f_tor, rvec * const f, int N, int nb_soa )
+        rvec const * const f_tor, rvec * const f, int N, int nb_soa, int tor_soa )
 {
     int i;
 
@@ -1288,23 +1288,32 @@ GPU_GLOBAL void k_reduction_stream_part1( real const * const CdDelta_bonds,
 
     CdDelta[i] += CdDelta_bonds[i] + CdDelta_multi[i] + CdDelta_tor[i];
 
+    /* f_tor: array of rvec (tor_soa 0) or one array per component, see
+     * GPU_BONDED_F_SOA in gpu_helpers.h */
+    real const * const ft = (real const *) f_tor;
+    const int ta = (tor_soa > 0) ? 1 : 3;
+    const int tb = (tor_soa > 0) ? tor_soa : 1;
+    const real ft0 = ft[ta * i];
+    const real ft1 = ft[ta * i + tb];
+    const real ft2 = ft[ta * i + 2 * tb];
+
 #if defined(FUSED_VDW_COULOMB)
     if ( nb_soa > 0 ) {
         /* one array per component, see GPU_NB_F_SOA in gpu_nonbonded.cu */
         real const * const fs = (real const *) f_vdw_clmb;
 
-        f[i][0] += f_hb[i][0] + fs[i] + f_tor[i][0];
-        f[i][1] += f_hb[i][1] + fs[nb_soa + i] + f_tor[i][1];
-        f[i][2] += f_hb[i][2] + fs[2 * nb_soa + i] + f_tor[i][2];
+        f[i][0] += f_hb[i][0] + fs[i] + ft0;
+        f[i][1] += f_hb[i][1] + fs[nb_soa + i] + ft1;
+        f[i][2] += f_hb[i][2] + fs[2 * nb_soa + i] + ft2;
     } else {
-        f[i][0] += f_hb[i][0] + f_vdw_clmb[i][0] + f_tor[i][0];
-        f[i][1] += f_hb[i][1] + f_vdw_clmb[i][1] + f_tor[i][1];
-        f[i][2] += f_hb[i][2] + f_vdw_clmb[i][2] + f_tor[i][2];
+        f[i][0] += f_hb[i][0] + f_vdw_clmb[i][0] + ft0;
+        f[i][1] += f_hb[i][1] + f_vdw_clmb[i][1] + ft1;
+        f[i][2] += f_hb[i][2] + f_vdw_clmb[i][2] + ft2;
     }
 #else
-    f[i][0] += f_hb[i][0] + f_vdw[i][0] + f_clmb[i][0] + f_tor[i][0];
-    f[i][1] += f_hb[i][1] + f_vdw[i][1] + f_clmb[i][1] + f_tor[i][1];
-    f[i][2] += f_hb[i][2] + f_vdw[i][2] + f_clmb[i][2] + f_tor[i][2];
+    f[i][0] += f_hb[i][0] + f_vdw[i][0] + f_clmb[i][0] + ft0;
+    f[i][1] += f_hb[i][1] + f_vdw[i][1] + f_clmb[i][1] + ft1;
+    f[i][2] += f_hb[i][2] + f_vdw[i][2] + f_clmb[i][2] + ft2;
 #endif
 }
 
@@ -1501,6 +1510,7 @@ void GPU_Total_Forces_Part1( reax_system const * const system,
 #else
           0
 #endif
+          , GPU_BONDED_F_STRIDE( control, system )
         );
     hipCheckError( );
 
