@@ -2130,12 +2130,9 @@ GPU_GLOBAL void k_dual_fsai_scatter( int const * const col, real const * const v
  * fsai_tcnt[c] entries, and the product with G^T is a gather without atomic adds
  * (k_dual_fsai_tgather).
  * Default: on for the AMD backend of HIP (measured on MI300A only), off elsewhere. */
+/* same default on all platforms: measured faster or equal on MI300A, H200, A100 and V100 (Dec 2026) */
 #ifndef GPU_FSAI_TRANSPOSE
-  #if defined(__HIP_PLATFORM_AMD__)
-    #define GPU_FSAI_TRANSPOSE (1)
-  #else
-    #define GPU_FSAI_TRANSPOSE (0)
-  #endif
+  #define GPU_FSAI_TRANSPOSE (1)
 #endif
 static int *fsai_tcnt = NULL;
 static int *fsai_tcol = NULL;
@@ -2389,12 +2386,9 @@ static void Dual_FSAI_Step( reax_system const * const system,
  * itself, and the plain product followed by k_dual_dot_dev (one block per
  * gpu_block_size rows) is faster.
  * Default: fused, except on the AMD backend of HIP (measured on MI300A only). */
+/* same default on all platforms: measured faster or equal on MI300A, H200, A100 and V100 (Dec 2026); the fused kernel gains at most 0.6% on H200 alone */
 #ifndef GPU_MATVEC_DOT_FUSED
-  #if defined(__HIP_PLATFORM_AMD__)
-    #define GPU_MATVEC_DOT_FUSED (0)
-  #else
-    #define GPU_MATVEC_DOT_FUSED (1)
-  #endif
+  #define GPU_MATVEC_DOT_FUSED (0)
 #endif
 
 

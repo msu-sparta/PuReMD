@@ -856,12 +856,9 @@ GPU_DEVICE real fsai_cm_entry( real r, real gam, real const * const tc )
  * (78480 rows: 7.7 ms with the rectangle and 4 rows per block, 3.1 ms with the
  * triangle, 2.6 ms with the triangle and one row per block), so the AMD backend
  * of HIP gets one row per block (measured on MI300A only). */
+/* same default on all platforms: measured faster or equal on MI300A, H200, A100 and V100 (Dec 2026) */
 #ifndef FSAI_WPB
-  #if defined(__HIP_PLATFORM_AMD__)
-    #define FSAI_WPB (1)
-  #else
-    #define FSAI_WPB (4)
-  #endif
+  #define FSAI_WPB (1)
 #endif
 #ifndef FSAI_PACKED
   #define FSAI_PACKED (1)

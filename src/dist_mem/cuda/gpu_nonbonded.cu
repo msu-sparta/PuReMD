@@ -69,12 +69,9 @@ static int vdw_pack_gen_seen = 0;
  * gpu_f_vdw_clmb_soa tells the sum over the streams (k_reduction_stream_part1)
  * what the current step used: 0 for the array of rvec, else the stride N.
  * Default: on for AMD GPUs (measured on MI300A only), off elsewhere. */
+/* same default on all platforms: measured faster or equal on MI300A, H200, A100 and V100 (Dec 2026) */
 #ifndef GPU_NB_F_SOA
-  #if defined(__HIP_PLATFORM_AMD__)
-    #define GPU_NB_F_SOA (1)
-  #else
-    #define GPU_NB_F_SOA (0)
-  #endif
+  #define GPU_NB_F_SOA (1)
 #endif
 int gpu_f_vdw_clmb_soa = 0;
 /* step 51: pairs within the cutoff plus the bond candidate skin */

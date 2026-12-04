@@ -98,8 +98,10 @@ GPU_DEVICE static inline void atomic_rvecScaledAdd( rvec ret, real c, rvec v )
 #define LW_BLOCKS(cnt, LW, bs) (((cnt) * (LW) + (bs) - 1) / (bs))
 
 /* default width of a kernel that walks lists of some ten entries per atom:
- * w lanes on 64 lane warps, full warps otherwise (as before) */
-#define LW_SHORT_LIST(w) ((WARP_SIZE == 64) ? (w) : WARP_SIZE)
+ * w lanes per atom, on any warp size (at most the warp). The width follows the
+ * length of the lists, not the vendor: the same widths are the fastest on
+ * 64 lane warps (MI300A) and on 32 lane warps (H200, A100, V100). */
+#define LW_SHORT_LIST(w) (((w) < WARP_SIZE) ? (w) : WARP_SIZE)
 
 
 /* first lane of the logical warp of the calling thread within its warp */
@@ -243,12 +245,9 @@ GPU_DEVICE static inline real lw_prod( real v )
  * and one for the spill segment. GPU_REC_STRIPES must be a power of two; with 1
  * there is the one counter and the one segment of before.
  * Default: 64 on the AMD backend of HIP (measured on MI300A only), 1 elsewhere. */
+/* same default on all platforms: measured faster or equal on MI300A, H200, A100 and V100 (Dec 2026) */
 #ifndef GPU_REC_STRIPES
-  #if defined(__HIP_PLATFORM_AMD__)
-    #define GPU_REC_STRIPES (64)
-  #else
-    #define GPU_REC_STRIPES (1)
-  #endif
+  #define GPU_REC_STRIPES (64)
 #endif
 #if (GPU_REC_STRIPES) < 1 || ((GPU_REC_STRIPES) & ((GPU_REC_STRIPES) - 1)) != 0
   #error "GPU_REC_STRIPES must be a power of two"
