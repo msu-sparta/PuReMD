@@ -2608,7 +2608,7 @@ GPU_GLOBAL void k_estimate_valence_angles( reax_atom const * const my_atoms,
 
         /* round up to the nearest multiple of warp size to ensure that reads along
          * rows can be coalesced */
-        count[pi] = (num_thb_intrs + warpSize - 1) / warpSize * warpSize;
+        count[pi] = (num_thb_intrs + 7) / 8 * 8;
     }
 
 #undef BL
@@ -2654,7 +2654,7 @@ GPU_GLOBAL void k_estimate_valence_angles_opt( reax_atom const * const my_atoms,
 
     /* round up to the nearest multiple of warp size to ensure that reads along
      * rows can be coalesced */
-    const int cnt_j = (nvalid + warpSize - 1) / warpSize * warpSize;
+    const int cnt_j = (nvalid + 7) / 8 * 8;
 
     for ( itr = 0, pi = start_j + lane_id; itr < (nb + warpSize - 1) / warpSize; ++itr, pi += warpSize )
     {

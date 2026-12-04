@@ -81,6 +81,13 @@ extern real gpu_bond_cand_tight_skin;
 static int *d_vdw_tight = NULL, *d_vdw_tight_end = NULL;
 static size_t vdw_tight_size = 0, vdw_tight_end_size = 0;
 static int vdw_tight_gen_seen = -1;
+/* memfix: far list capacity of the native atom rows (gpu_forces.cu) */
+extern int gpu_far_local_cap;
+static int Far_Local_Cap_NB( reax_list const * const far )
+{
+    return (gpu_far_local_cap > 0 && gpu_far_local_cap <= far->max_intrs)
+        ? gpu_far_local_cap : far->max_intrs;
+}
 /* step 58: per pair-of-types constants of the nonbonded kernel, so that the
  * pair loop needs no divisions by parameters */
 typedef struct
@@ -2124,7 +2131,7 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
                 vdw_outer_rebuilt = TRUE;
                 /* new neighbor list: collect the half list of pairs again */
                 sHipCheckMalloc( (void **) &d_vdw_cand, &vdw_cand_size,
-                        sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                        sizeof(int) * Far_Local_Cap_NB( lists[FAR_NBRS] ), __FILE__, __LINE__ );
                 sHipCheckMalloc( (void **) &d_vdw_cand_end, &vdw_cand_end_size,
                         sizeof(int) * system->total_cap, __FILE__, __LINE__ );
 
@@ -2166,7 +2173,7 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
                     if ( vdw_outer_rebuilt == TRUE || d_vdw_tight == NULL
                             || vdw_tight_gen_seen != gpu_bond_cand_gen ) {
                         sHipCheckMalloc( (void **) &d_vdw_tight, &vdw_tight_size,
-                                sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                                sizeof(int) * Far_Local_Cap_NB( lists[FAR_NBRS] ), __FILE__, __LINE__ );
                         sHipCheckMalloc( (void **) &d_vdw_tight_end, &vdw_tight_end_size,
                                 sizeof(int) * system->total_cap, __FILE__, __LINE__ );
 

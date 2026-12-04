@@ -52,6 +52,8 @@ extern int gpu_ghost_src_ok;
  * QEq solver, M^{-1} = G^T G, G lower triangular, stored column-major (ELL):
  * entry k of row i is at [k * gpu_fsai_n + i] (see gpu_spar_lin_alg.cu) */
 #define FSAI_KMAX (32)
+/* memfix: row alignment of the bond list (entries) */
+#define GPU_ROW_ALIGN (8)
 /* set from the control keywords qeq_fsai and fsai_k in GPU_Init_Forces */
 int gpu_fsai_on = -1;
 int gpu_fsai_K = FSAI_KMAX;
@@ -1403,9 +1405,10 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
         reax_list far_nbr_list, real cutoff,
         int * const cand, int * const cand_end, int N, int const * const rebuild,
         real const * const rmax_tab, real skin, int num_atom_types,
-        int n, int * const hop, int stamp, int pass, int * const cand_j )
+        int n, int * const hop, int stamp, int pass, int * const cand_j,
+        int shift, int * const over )
 {
-    int i, j, pj, lane_id, itr, start_i, end_i, top, flag;
+    int i, j, pj, lane_id, itr, start_i, end_i, top, flag, cs, ce;
     real r_ij;
     rvec x_i;
 
@@ -1418,13 +1421,17 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
     lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
     start_i = Start_Index( i, &far_nbr_list );
     end_i = End_Index( i, &far_nbr_list );
-    top = start_i;
+    /* memfix: the candidate row is the far row scaled down by 2^shift */
+    cs = start_i >> shift;
+    ce = ((i + 1 < far_nbr_list.n) ? Start_Index( i + 1, &far_nbr_list )
+            : far_nbr_list.max_intrs) >> shift;
+    top = cs;
 
     if ( pass == 1 ) {
         if ( i >= n ) {
             /* ghost atom: no candidates unless pass 2 or 3 picks it up */
             if ( lane_id == 0 ) {
-                cand_end[i] = start_i;
+                cand_end[i] = cs;
             }
             return;
         }
@@ -1448,8 +1455,13 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
         const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag );
 
         if ( flag ) {
-            cand[top + LANE_POPC( wmask & LANE_LT_MASK( lane_id ) )] = pj;
-            cand_j[top + LANE_POPC( wmask & LANE_LT_MASK( lane_id ) )] = j;
+            const int pos = top + LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
+            if ( pos < ce ) {
+                cand[pos] = pj;
+                cand_j[pos] = j;
+            } else {
+                *over = 1;
+            }
             /* mark the ghost atoms one bond further out */
             if ( pass > 0 && pass < 3 && j >= n && (pass == 1 || hop[j] != stamp + 1) ) {
                 hop[j] = stamp + pass;
@@ -1461,7 +1473,7 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
     }
 
     if ( lane_id == 0 ) {
-        cand_end[i] = top;
+        cand_end[i] = MIN( top, ce );
     }
 }
 
@@ -1487,7 +1499,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
         int num_atom_types, int * const max_bonds, int * const realloc,
         int const * const cand, int const * const cand_end,
         vdw_atom const * const pk, int const * const cand_j,
-        real const * const bo_ln )
+        real const * const bo_ln, int shift )
 {
     extern __shared__ cub::WarpScan<int>::TempStorage temp21[];
     cub::WarpReduce<double>::TempStorage *temp22;
@@ -1515,7 +1527,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
     x_i[0] = pk[i].x[0];
     x_i[1] = pk[i].x[1];
     x_i[2] = pk[i].x[2];
-    start_i = Start_Index( i, &far_nbr_list );
+    start_i = Start_Index( i, &far_nbr_list ) >> shift;
     end_i = cand_end[i];
     btop_i = Start_Index( i, &bond_list );
     total_bond_order_i = 0.0;
@@ -1857,9 +1869,9 @@ GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
 GPU_GLOBAL void k_build_hbond_cand( reax_atom const * const my_atoms,
         single_body_parameters const * const sbp, real cutoff,
         reax_list far_nbr_list, int n, int N, int * const cand, int * const cand_end,
-        int * const cand_j )
+        int * const cand_j, int shift, int * const over )
 {
-    int i, j, pj, lane_id, base, cnt, keep, start_i, end_i, ihb, jhb;
+    int i, j, pj, lane_id, base, cnt, keep, start_i, end_i, ihb, jhb, cs, ce;
     lane_mask_t mask;
     rvec x_i;
 
@@ -1874,6 +1886,10 @@ GPU_GLOBAL void k_build_hbond_cand( reax_atom const * const my_atoms,
     end_i = End_Index( i, &far_nbr_list );
     ihb = sbp[my_atoms[i].type].p_hbond;
     rvec_Copy( x_i, my_atoms[i].x );
+    /* memfix: the candidate row is the far row scaled down by 2^shift */
+    cs = start_i >> shift;
+    ce = ((i + 1 < far_nbr_list.n) ? Start_Index( i + 1, &far_nbr_list )
+            : far_nbr_list.max_intrs) >> shift;
     cnt = 0;
 
     if ( (i < n && ihb == H_ATOM) || ihb == H_BONDING_ATOM ) {
@@ -1892,15 +1908,20 @@ GPU_GLOBAL void k_build_hbond_cand( reax_atom const * const my_atoms,
 
             mask = __ballot_sync( FULL_WARP_MASK, keep );
             if ( keep ) {
-                cand[start_i + cnt + LANE_POPC( mask & LANE_LT_MASK( lane_id ) )] = pj;
-                cand_j[start_i + cnt + LANE_POPC( mask & LANE_LT_MASK( lane_id ) )] = j;
+                const int pos = cs + cnt + LANE_POPC( mask & LANE_LT_MASK( lane_id ) );
+                if ( pos < ce ) {
+                    cand[pos] = pj;
+                    cand_j[pos] = j;
+                } else {
+                    *over = 1;
+                }
             }
             cnt += LANE_POPC( mask );
         }
     }
 
     if ( lane_id == 0 ) {
-        cand_end[i] = start_i + cnt;
+        cand_end[i] = MIN( cs + cnt, ce );
     }
 }
 
@@ -1913,7 +1934,7 @@ GPU_GLOBAL void k_init_hbonds_cand_pack( reax_atom * const my_atoms,
         reax_list far_nbr_list, reax_list hbond_list,
         int n, int N, int num_atom_types, int * const max_hbonds, int * const realloc,
         int const * const cand, int const * const cand_end,
-        vdw_atom const * const pk, int const * const cand_j )
+        vdw_atom const * const pk, int const * const cand_j, int shift )
 {
     extern __shared__ cub::WarpScan<int>::TempStorage temp3[];
     int i, j, pj, c, lane_id, itr;
@@ -1938,7 +1959,7 @@ GPU_GLOBAL void k_init_hbonds_cand_pack( reax_atom * const my_atoms,
     x_i[0] = pk[i].x[0];
     x_i[1] = pk[i].x[1];
     x_i[2] = pk[i].x[2];
-    start_i = Start_Index( i, &far_nbr_list );
+    start_i = Start_Index( i, &far_nbr_list ) >> shift;
     end_i = cand_end[i];
     ihb = sbp[type_i].p_hbond;
 
@@ -2228,7 +2249,7 @@ GPU_GLOBAL void k_estimate_storage_bonds( reax_atom const * const my_atoms,
     /* round up to the nearest multiple of warp size to ensure that reads along
      * rows can be coalesced */
     max_bonds[i] = max( ((int) CEIL(2 * num_bonds * SAFE_ZONE)
-                + warpSize - 1) / warpSize * warpSize, MIN_BONDS );
+                + GPU_ROW_ALIGN - 1) / GPU_ROW_ALIGN * GPU_ROW_ALIGN, GPU_ROW_ALIGN );
 }
 
 
@@ -2318,7 +2339,7 @@ GPU_GLOBAL void k_estimate_storage_bonds_opt( reax_atom const * const my_atoms,
         /* round up to the nearest multiple of warp size to ensure that reads along
          * rows can be coalesced */
         max_bonds[i] = max( ((int) CEIL(2 * num_bonds * SAFE_ZONE)
-                    + warpSize - 1) / warpSize * warpSize, MIN_BONDS );
+                    + GPU_ROW_ALIGN - 1) / GPU_ROW_ALIGN * GPU_ROW_ALIGN, GPU_ROW_ALIGN );
     }
 }
 
@@ -2658,6 +2679,17 @@ static void Print_HBonds( reax_system const * const system,
 /* Initialize indices for far neighbors list post reallocation
  *
  * system: atomic system info. */
+/* memfix: far list capacity of the native atom rows (rows 0 to n - 1 come first,
+ * so this is index[n]); sizes the lists that hold native rows only */
+int gpu_far_local_cap = -1;
+
+static int Far_Local_Cap( reax_list const * const far )
+{
+    return (gpu_far_local_cap > 0 && gpu_far_local_cap <= far->max_intrs)
+        ? gpu_far_local_cap : far->max_intrs;
+}
+
+
 void GPU_Init_Neighbor_Indices( reax_system * const system,
         control_params const * const control, reax_list * const far_nbr_list )
 {
@@ -2669,6 +2701,15 @@ void GPU_Init_Neighbor_Indices( reax_system * const system,
     /* init indices */
     GPU_Scan_Excl_Sum( system->d_max_far_nbrs, far_nbr_list->index,
             far_nbr_list->n, 0, control->gpu_streams[0] );
+
+    /* memfix: one 4 byte copy per new layout (rebuild steps) */
+    if ( system->n < far_nbr_list->n ) {
+        sCudaMemcpyAsync( &gpu_far_local_cap, &far_nbr_list->index[system->n], sizeof(int),
+                cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+        cudaStreamSynchronize( control->gpu_streams[0] );
+    } else {
+        gpu_far_local_cap = far_nbr_list->max_intrs;
+    }
 
     /* init end_indices */
     k_init_end_index <<< blocks, control->gpu_block_size,
@@ -2953,6 +2994,29 @@ static real *d_bond_rmax = NULL;
 /* hydrogen bond candidates (see k_build_hbond_cand), control keyword hbond_cand */
 static int *d_hbond_cand = NULL, *d_hbond_cand_end = NULL;
 static size_t hbond_cand_size = 0, hbond_cand_end_size = 0;
+/* memfix: candidate rows are the far rows scaled down by 2^shift; a row that
+ * overflows sets d_cand_over[0] (bonds) or [1] (hydrogen bonds), and the step is
+ * retried with the candidates collected again in rows twice as large */
+static int bond_cand_shift = 3, hbond_cand_shift = 1;
+static int bond_cand_force = FALSE, hbond_cand_force = FALSE;
+static int *d_cand_over = NULL;
+
+static void Memfix_Init_Over( void )
+{
+    char const *e;
+
+    if ( d_cand_over == NULL ) {
+        if ( (e = getenv( "MEMFIX_BOND_SHIFT" )) != NULL ) {
+            bond_cand_shift = atoi( e );
+        }
+        if ( (e = getenv( "MEMFIX_HBOND_SHIFT" )) != NULL ) {
+            hbond_cand_shift = atoi( e );
+        }
+        sCudaMalloc( (void **) &d_cand_over, sizeof(int) * 2, __FILE__, __LINE__ );
+        cudaMemset( d_cand_over, 0, sizeof(int) * 2 );
+        cudaCheckError( );
+    }
+}
 
 
 /* control keyword dist_otf: the kernels compute pair distances from the positions,
@@ -3150,11 +3214,17 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
 
             int bond_build = TRUE;
 
-            if ( renbr == TRUE ) {
+            Memfix_Init_Over( );
+
+            if ( renbr == TRUE || bond_cand_force == TRUE ) {
+                if ( bond_cand_force == TRUE ) {
+                    gpu_bond_cand_host_flag = -1;
+                }
+                bond_cand_force = FALSE;
                 sCudaCheckMalloc( (void **) &d_bond_cand, &bond_cand_size,
-                        sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                        sizeof(int) * ((lists[FAR_NBRS]->max_intrs >> bond_cand_shift) + 1), __FILE__, __LINE__ );
                 sCudaCheckMalloc( (void **) &d_bond_cand_j, &bond_cand_j_size,
-                        sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                        sizeof(int) * ((lists[FAR_NBRS]->max_intrs >> bond_cand_shift) + 1), __FILE__, __LINE__ );
                 sCudaCheckMalloc( (void **) &d_bond_cand_end, &bond_cand_end_size,
                         sizeof(int) * system->total_cap, __FILE__, __LINE__ );
                 sCudaCheckMalloc( (void **) &d_bond_xref, &bond_xref_size,
@@ -3205,7 +3275,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                     ( system->d_my_atoms, *(lists[FAR_NBRS]), MIN( control->nonb_cut, control->bond_cut ) + bond_cand_skin,
                       d_bond_cand, d_bond_cand_end, system->N, d_bond_cand_flag,
                       d_bond_rmax, bond_cand_skin, system->reax_param.num_atom_types,
-                      system->n, d_bond_hop, bond_hop_stamp, pass, d_bond_cand_j );
+                      system->n, d_bond_hop, bond_hop_stamp, pass, d_bond_cand_j,
+                      bond_cand_shift, d_cand_over );
                 cudaCheckError( );
             }
 
@@ -3228,7 +3299,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                   system->n, system->N, system->reax_param.num_atom_types,
                   system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS],
                   d_bond_cand, d_bond_cand_end, d_vdw_pack, d_bond_cand_j,
-                  d_bond_ln );
+                  d_bond_ln, bond_cand_shift );
             cudaCheckError( );
         } else {
             k_init_bonds_opt <<< control->blocks_warp_N, control->gpu_block_size,
@@ -3269,12 +3340,15 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
 //        cudaCheckError( );
 
         if ( control->hbond_cand > 0 ) {
-            if ( renbr == TRUE || d_hbond_cand == NULL ) {
+            Memfix_Init_Over( );
+
+            if ( renbr == TRUE || d_hbond_cand == NULL || hbond_cand_force == TRUE ) {
+                hbond_cand_force = FALSE;
                 /* new neighbor list: collect the hydrogen bond candidates again */
                 sCudaCheckMalloc( (void **) &d_hbond_cand, &hbond_cand_size,
-                        sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                        sizeof(int) * ((lists[FAR_NBRS]->max_intrs >> hbond_cand_shift) + 1), __FILE__, __LINE__ );
                 sCudaCheckMalloc( (void **) &d_hbond_cand_j, &hbond_cand_j_size,
-                        sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                        sizeof(int) * ((lists[FAR_NBRS]->max_intrs >> hbond_cand_shift) + 1), __FILE__, __LINE__ );
                 sCudaCheckMalloc( (void **) &d_hbond_cand_end, &hbond_cand_end_size,
                         sizeof(int) * system->total_cap, __FILE__, __LINE__ );
 
@@ -3283,7 +3357,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                     ( system->d_my_atoms, system->reax_param.d_sbp,
                       MIN( control->nonb_cut, control->hbond_cut ) + (control->vlist_cut - control->nonb_cut),
                       *(lists[FAR_NBRS]), system->n, system->N, d_hbond_cand, d_hbond_cand_end,
-                      d_hbond_cand_j );
+                      d_hbond_cand_j, hbond_cand_shift, d_cand_over + 1 );
                 cudaCheckError( );
             }
 
@@ -3296,7 +3370,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                   MIN( control->nonb_cut, control->hbond_cut ), *(lists[FAR_NBRS]), *(lists[HBONDS]),
                   system->n, system->N, system->reax_param.num_atom_types,
                   system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS],
-                  d_hbond_cand, d_hbond_cand_end, d_vdw_pack, d_hbond_cand_j );
+                  d_hbond_cand, d_hbond_cand_end, d_vdw_pack, d_hbond_cand_j, hbond_cand_shift );
             cudaCheckError( );
         } else {
             k_init_hbonds_opt <<< control->blocks_warp_N, control->gpu_block_size,
@@ -3372,7 +3446,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 if ( renbr == TRUE || d_cm_tight == NULL
                         || cm_tight_gen_seen != gpu_bond_cand_gen ) {
                     sCudaCheckMalloc( (void **) &d_cm_tight, &cm_tight_size,
-                            sizeof(int) * lists[FAR_NBRS]->max_intrs, __FILE__, __LINE__ );
+                            sizeof(int) * Far_Local_Cap( lists[FAR_NBRS] ), __FILE__, __LINE__ );
                     sCudaCheckMalloc( (void **) &d_cm_tight_end, &cm_tight_end_size,
                             sizeof(int) * system->total_cap, __FILE__, __LINE__ );
 
@@ -3464,7 +3538,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
     /* check reallocation flags on device: the flags are copied to pinned host
      * memory, so that the copies do not block, and only their streams are waited for */
     if ( realloc_flags_pinned == NULL ) {
-        cudaHostAlloc( (void **) &realloc_flags_pinned, sizeof(int) * 3, cudaHostAllocPortable );
+        cudaHostAlloc( (void **) &realloc_flags_pinned, sizeof(int) * 5, cudaHostAllocPortable );
         cudaCheckError( );
     }
 
@@ -3490,6 +3564,20 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
         realloc_flags_pinned[2] = FALSE;
     }
 
+    realloc_flags_pinned[3] = FALSE;
+    realloc_flags_pinned[4] = FALSE;
+    if ( d_cand_over != NULL ) {
+        if ( bonds_done == FALSE && control->bond_cand > 0 ) {
+            sCudaMemcpyAsync( &realloc_flags_pinned[3], &d_cand_over[0], sizeof(int),
+                    cudaMemcpyDeviceToHost, control->gpu_streams[1], __FILE__, __LINE__ );
+        }
+        if ( system->total_H_atoms > 0 && control->hbond_cut > 0.0 && hbonds_done == FALSE
+                && control->hbond_cand > 0 ) {
+            sCudaMemcpyAsync( &realloc_flags_pinned[4], &d_cand_over[1], sizeof(int),
+                    cudaMemcpyDeviceToHost, control->gpu_streams[2], __FILE__, __LINE__ );
+        }
+    }
+
     cudaStreamSynchronize( control->gpu_streams[5] );
     cudaStreamSynchronize( control->gpu_streams[1] );
     cudaStreamSynchronize( control->gpu_streams[2] );
@@ -3502,6 +3590,31 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
             && workspace->realloc[RE_BONDS] == FALSE
             && workspace->realloc[RE_HBONDS] == FALSE ? SUCCESS : FAILURE);
 
+    /* memfix: a candidate row overflowed: collect the candidates again in rows
+     * twice as large and retry the step */
+    if ( realloc_flags_pinned[3] != FALSE ) {
+        ret = FAILURE;
+        if ( bond_cand_shift > 0 ) {
+            --bond_cand_shift;
+        }
+        bond_cand_force = TRUE;
+        sCudaMemsetAsync( &d_cand_over[0], 0, sizeof(int),
+                control->gpu_streams[1], __FILE__, __LINE__ );
+        fprintf( stderr, "[INFO] memfix: bond candidate row overflow at step %d, shift now %d\n",
+                data->step, bond_cand_shift );
+    }
+    if ( realloc_flags_pinned[4] != FALSE ) {
+        ret = FAILURE;
+        if ( hbond_cand_shift > 0 ) {
+            --hbond_cand_shift;
+        }
+        hbond_cand_force = TRUE;
+        sCudaMemsetAsync( &d_cand_over[1], 0, sizeof(int),
+                control->gpu_streams[2], __FILE__, __LINE__ );
+        fprintf( stderr, "[INFO] memfix: hydrogen bond candidate row overflow at step %d, shift now %d\n",
+                data->step, hbond_cand_shift );
+    }
+
     if ( workspace->realloc[RE_CM] == FALSE ) {
         cm_done = TRUE;
     }
@@ -3512,7 +3625,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
         data->timing.init_cm += (real) (time_elapsed / 1000.0);
     }
 #endif
-    if ( workspace->realloc[RE_BONDS] == FALSE ) {
+    if ( workspace->realloc[RE_BONDS] == FALSE && realloc_flags_pinned[3] == FALSE ) {
         bonds_done = TRUE;
     }
 #if defined(LOG_PERFORMANCE)
@@ -3522,7 +3635,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
         data->timing.init_bond += (real) (time_elapsed / 1000.0);
     }
 #endif
-    if ( workspace->realloc[RE_HBONDS] == FALSE ) {
+    if ( workspace->realloc[RE_HBONDS] == FALSE && realloc_flags_pinned[4] == FALSE ) {
         hbonds_done = TRUE;
     }
 #if defined(LOG_PERFORMANCE)

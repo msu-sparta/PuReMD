@@ -311,8 +311,13 @@ int simulate( const void * const handle )
 
         GPU_Generate_Neighbor_Lists( system, control, data, workspace, lists );
 
-        GPU_Compute_Forces( system, control, data, workspace, lists,
-                out_control, mpi_data );
+        /* memfix: retry while a candidate row overflows (rows grow each time) */
+        retries = 0;
+        while ( GPU_Compute_Forces( system, control, data, workspace, lists,
+                    out_control, mpi_data ) != SUCCESS && retries < MAX_RETRIES )
+        {
+            ++retries;
+        }
 
         GPU_Compute_Kinetic_Energy( system, control, workspace,
                 data, mpi_data->comm_mesh3D );
