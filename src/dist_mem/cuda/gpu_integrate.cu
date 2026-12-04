@@ -1145,8 +1145,6 @@ GPU_GLOBAL void k_check_displacement2( reax_atom const * const my_atoms,
 /* positions of the native atoms at the last neighbor list rebuild */
 static rvec *d_xref = NULL;
 static int *d_disp_flag = NULL;
-/* TRUE: both flags on the device were read as zero, so they need no reset */
-static int disp_flag_clear = FALSE;
 static int xref_cap = 0, xref_n = -1;
 /* step 47: the displacement check of the bond candidates (gpu_forces.cu) shares
  * the kernel launch point and the readback of the neighbor list check */
@@ -1169,7 +1167,6 @@ static void GPU_Save_Reference_Positions( reax_system const * const system,
     if ( d_disp_flag == NULL ) {
         cudaMalloc( (void **) &d_disp_flag, sizeof(int) * 2 );
         cudaCheckError( );
-        disp_flag_clear = FALSE;
     }
 
     k_save_ref_positions <<< control->blocks_n, control->gpu_block_size,
@@ -1206,9 +1203,7 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
     half_skin = 0.5 * (control->vlist_cut - control->nonb_cut);
     bchk = (d_bond_xref != NULL && gpu_bond_cand_thr2 > 0.0) ? TRUE : FALSE;
 
-    if ( disp_flag_clear == FALSE ) {
-        cudaMemsetAsync( d_disp_flag, 0, sizeof(int) * 2, control->gpu_streams[0] );
-    }
+    cudaMemsetAsync( d_disp_flag, 0, sizeof(int) * 2, control->gpu_streams[0] );
     if ( bchk == TRUE ) {
         k_check_displacement2 <<< control->blocks_n, control->gpu_block_size,
                               0, control->gpu_streams[0] >>>
@@ -1223,7 +1218,6 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
     cudaMemcpyAsync( flag, d_disp_flag, sizeof(int) * 2, cudaMemcpyDeviceToHost,
             control->gpu_streams[0] );
     cudaStreamSynchronize( control->gpu_streams[0] );
-    disp_flag_clear = (flag[0] == 0 && flag[1] == 0) ? TRUE : FALSE;
 
     gpu_bond_cand_host_flag = (bchk == TRUE) ? ((flag[1] != 0) ? 1 : 0) : -1;
 
