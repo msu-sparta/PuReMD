@@ -1396,12 +1396,16 @@ GPU_GLOBAL void k_bond_cand_save( reax_atom const * const my_atoms,
  * the bond cutoff plus the Verlet buffer. Called when the far neighbor list is
  * rebuilt; between rebuilds only these candidates can become bonds.
  *
- * pass = 0: all atoms. pass = 1, 2, 3 (the default path): bonded terms are
- * computed only around native atoms and reach ghost atoms at most two bonds away, so
- * only those ghost atoms need bond lists. Pass 1 handles the native atoms and marks
- * their ghost candidates (hop 1), pass 2 handles the hop 1 ghost atoms and marks their
- * unmarked ghost candidates (hop 2), pass 3 handles the hop 2 ghost atoms. All other
- * ghost atoms get no candidates and therefore empty bond lists. */
+ * pass = 0: all atoms. pass = 1, 2, 3, 4 (the default path): bonded terms are
+ * computed only around native atoms and involve ghost atoms at most two bonds away.
+ * Their forces reach one bond further: the corrected bond order of a bond between a
+ * hop 1 and a hop 2 ghost atom depends on the total bond order of the hop 2 atom, hence
+ * on its bonds to hop 3 atoms, and an atom gathers its force from its own bond list.
+ * So the ghost atoms up to three bonds away need bond lists. Pass 1 handles the native
+ * atoms and marks their ghost candidates (hop 1), pass 2 handles the hop 1 ghost atoms
+ * and marks their unmarked ghost candidates (hop 2), pass 3 does the same for hop 2
+ * and marks hop 3, pass 4 handles the hop 3 ghost atoms. All other ghost atoms get no
+ * candidates and therefore empty bond lists. */
 GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
         reax_list far_nbr_list, real cutoff,
         int * const cand, int * const cand_end, int N, int const * const rebuild,
@@ -1464,7 +1468,7 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
                 *over = 1;
             }
             /* mark the ghost atoms one bond further out */
-            if ( pass > 0 && pass < 3 && j >= n && (pass == 1 || hop[j] != stamp + 1) ) {
+            if ( pass > 0 && pass < 4 && j >= n && !(hop[j] > stamp && hop[j] < stamp + pass) ) {
                 hop[j] = stamp + pass;
             }
         }
@@ -3262,15 +3266,15 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
             }
 
             /* a new stamp per call, so that old hop marks never match */
-            bond_hop_stamp = (bond_hop_stamp > 2000000000) ? 4 : bond_hop_stamp + 4;
+            bond_hop_stamp = (bond_hop_stamp > 2000000000) ? 8 : bond_hop_stamp + 8;
 
             gpu_bond_cand_tight_skin = (bond_cand_skin < control->vlist_cut - control->nonb_cut)
                 ? bond_cand_skin : -1.0;
 
             if ( bond_build == TRUE ) {
             ++gpu_bond_cand_gen;
-            /* native atoms, then the ghost atoms one and two bonds away */
-            for ( int pass = 1; pass < 4; ++pass ) {
+            /* native atoms, then the ghost atoms one, two and three bonds away */
+            for ( int pass = 1; pass < 5; ++pass ) {
                 k_build_bond_cand <<< control->blocks_warp_N, control->gpu_block_size,
                                   0, control->gpu_streams[1] >>>
                     ( system->d_my_atoms, *(lists[FAR_NBRS]), MIN( control->nonb_cut, control->bond_cut ) + bond_cand_skin,
