@@ -228,6 +228,13 @@ GPU_GLOBAL void k_compute_inertial_tensor_xx_xy( single_body_parameters const * 
     xcm[1] = xcm1;
     xcm[2] = xcm2;
 
+    /* a warp without atoms contributes zero */
+    if ( threadIdx.x % WARP_SIZE == 0 )
+    {
+        xx_xy_s[2 * (threadIdx.x / WARP_SIZE)] = 0.0;
+        xx_xy_s[2 * (threadIdx.x / WARP_SIZE) + 1] = 0.0;
+    }
+
     if ( i < n )
     {
         m = sbp[ atoms[i].type ].mass;
@@ -289,6 +296,13 @@ GPU_GLOBAL void k_compute_inertial_tensor_xz_yy( single_body_parameters const * 
     xcm[0] = xcm0;
     xcm[1] = xcm1;
     xcm[2] = xcm2;
+
+    /* a warp without atoms contributes zero */
+    if ( threadIdx.x % WARP_SIZE == 0 )
+    {
+        xz_yy_s[2 * (threadIdx.x / WARP_SIZE)] = 0.0;
+        xz_yy_s[2 * (threadIdx.x / WARP_SIZE) + 1] = 0.0;
+    }
 
     if ( i < n )
     {
@@ -352,6 +366,13 @@ GPU_GLOBAL void k_compute_inertial_tensor_yz_zz( single_body_parameters const * 
     xcm[1] = xcm1;
     xcm[2] = xcm2;
 
+    /* a warp without atoms contributes zero */
+    if ( threadIdx.x % WARP_SIZE == 0 )
+    {
+        yz_zz_s[2 * (threadIdx.x / WARP_SIZE)] = 0.0;
+        yz_zz_s[2 * (threadIdx.x / WARP_SIZE) + 1] = 0.0;
+    }
+
     if ( i < n )
     {
         m = sbp[ atoms[i].type ].mass;
@@ -370,7 +391,7 @@ GPU_GLOBAL void k_compute_inertial_tensor_yz_zz( single_body_parameters const * 
         if ( threadIdx.x % warpSize == 0 )
         {
             yz_zz_s[2 * (threadIdx.x / WARP_SIZE)] = yz;    
-            yz_zz_s[2 * (threadIdx.x / WARP_SIZE)] = zz;    
+            yz_zz_s[2 * (threadIdx.x / WARP_SIZE) + 1] = zz;    
         }
     }
     __syncthreads( );
@@ -516,6 +537,10 @@ static void GPU_Compute_Momentum( reax_system * const system,
     spad = (rvec *) workspace->d_workspace->scratch[0];
 
     // xcm
+#if defined(GPU_KERNEL_ATOMIC)
+    /* the kernel adds into one entry, which must start from zero */
+    sCudaMemsetAsync( spad, 0, sizeof(rvec), control->gpu_streams[0], __FILE__, __LINE__ );
+#endif
     k_center_of_mass_xcm <<< blocks, GPU_BLOCK_SIZE,
                          sizeof(cub::BlockReduce<double, GPU_BLOCK_SIZE>::TempStorage),
                          control->gpu_streams[0] >>>
@@ -537,6 +562,10 @@ static void GPU_Compute_Momentum( reax_system * const system,
     cudaStreamSynchronize( control->gpu_streams[0] );
     
     // vcm
+#if defined(GPU_KERNEL_ATOMIC)
+    /* the kernel adds into one entry, which must start from zero */
+    sCudaMemsetAsync( spad, 0, sizeof(rvec), control->gpu_streams[0], __FILE__, __LINE__ );
+#endif
     k_center_of_mass_vcm <<< blocks, GPU_BLOCK_SIZE,
                          sizeof(cub::BlockReduce<double, GPU_BLOCK_SIZE>::TempStorage),
                          control->gpu_streams[0] >>>
@@ -558,6 +587,10 @@ static void GPU_Compute_Momentum( reax_system * const system,
     cudaStreamSynchronize( control->gpu_streams[0] );
     
     // amcm
+#if defined(GPU_KERNEL_ATOMIC)
+    /* the kernel adds into one entry, which must start from zero */
+    sCudaMemsetAsync( spad, 0, sizeof(rvec), control->gpu_streams[0], __FILE__, __LINE__ );
+#endif
     k_center_of_mass_amcm <<< blocks, GPU_BLOCK_SIZE,
                           sizeof(cub::BlockReduce<double, GPU_BLOCK_SIZE>::TempStorage),
                           control->gpu_streams[0] >>>
