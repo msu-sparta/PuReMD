@@ -236,6 +236,9 @@ GPU_GLOBAL void k_init_cm_qeq_half_fs( reax_atom * const my_atoms,
     }
 
     cm_top = H.start[i];
+    /* row capacity: an entry is written only while the row has room; the count goes on
+     * for the reallocation check below */
+    const int cm_cap = cm_top + max_cm_entries[i];
 
     if ( i < H.n ) {
         type_i = my_atoms[i].type;
@@ -248,8 +251,10 @@ GPU_GLOBAL void k_init_cm_qeq_half_fs( reax_atom * const my_atoms,
         }
 
         /* diagonal entry in the matrix */
-        H.j[cm_top] = i;
-        H.val[cm_top] = sbp[type_i].eta;
+        if ( cm_top < cm_cap ) {
+            H.j[cm_top] = i;
+            H.val[cm_top] = sbp[type_i].eta;
+        }
         ++cm_top;
 
         for ( pj = start_i; pj < end_i; ++pj ) {
@@ -260,7 +265,9 @@ GPU_GLOBAL void k_init_cm_qeq_half_fs( reax_atom * const my_atoms,
                 if ( orig_id_i < my_atoms[j].orig_id ) {
                     r_ij = far_nbr_list.far_nbr_list.d[pj];
 
-                    H.j[cm_top] = j;
+                    if ( cm_top < cm_cap ) {
+                        H.j[cm_top] = j;
+                    }
 
                     tap = tap_coef_[7] * r_ij + tap_coef_[6];
                     tap = tap * r_ij + tap_coef_[5];
@@ -277,7 +284,9 @@ GPU_GLOBAL void k_init_cm_qeq_half_fs( reax_atom * const my_atoms,
 
                     /* i == j: periodic self-interaction term
                      * i != j: general interaction term */
-                    H.val[cm_top] = ((i == j) ? 0.5 : 1.0) * tap * EV_to_KCALpMOL * dr3gamij_3;
+                    if ( cm_top < cm_cap ) {
+                        H.val[cm_top] = ((i == j) ? 0.5 : 1.0) * tap * EV_to_KCALpMOL * dr3gamij_3;
+                    }
 
                     ++cm_top;
                 }
@@ -285,7 +294,7 @@ GPU_GLOBAL void k_init_cm_qeq_half_fs( reax_atom * const my_atoms,
         }
     }
 
-    H.end[i] = cm_top;
+    H.end[i] = MIN( cm_top, cm_cap );
     num_cm_entries = cm_top - H.start[i];
 
     /* reallocation check */
@@ -318,6 +327,9 @@ GPU_GLOBAL void k_init_cm_qeq_half_fs_tab( reax_atom * const my_atoms,
     }
 
     cm_top = H.start[i];
+    /* row capacity: an entry is written only while the row has room; the count goes on
+     * for the reallocation check below */
+    const int cm_cap = cm_top + max_cm_entries[i];
 
     if ( i < H.n ) {
         atom_i = &my_atoms[i];
@@ -326,8 +338,10 @@ GPU_GLOBAL void k_init_cm_qeq_half_fs_tab( reax_atom * const my_atoms,
         end_i = End_Index( i, &far_nbr_list );
 
         /* diagonal entry in the matrix */
-        H.j[cm_top] = i;
-        H.val[cm_top] = sbp[type_i].eta;
+        if ( cm_top < cm_cap ) {
+            H.j[cm_top] = i;
+            H.val[cm_top] = sbp[type_i].eta;
+        }
         ++cm_top;
 
         for ( pj = start_i; pj < end_i; ++pj ) {
@@ -341,16 +355,18 @@ GPU_GLOBAL void k_init_cm_qeq_half_fs_tab( reax_atom * const my_atoms,
                 if ( atom_i->orig_id < atom_j->orig_id ) {
                     r_ij = far_nbr_list.far_nbr_list.d[pj];
 
-                    H.j[cm_top] = j;
-                    H.val[cm_top] = Init_Charge_Matrix_Entry_Tab( t_LR, r_ij,
-                            type_i, type_j, num_atom_types );
+                    if ( cm_top < cm_cap ) {
+                        H.j[cm_top] = j;
+                        H.val[cm_top] = Init_Charge_Matrix_Entry_Tab( t_LR, r_ij,
+                                type_i, type_j, num_atom_types );
+                    }
                     ++cm_top;
                 }
             }
         }
     }
 
-    H.end[i] = cm_top;
+    H.end[i] = MIN( cm_top, cm_cap );
     num_cm_entries = cm_top - H.start[i];
 
     /* reallocation check */
@@ -594,6 +610,9 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_pack( vdw_atom const * const pk,
 
     lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
     cm_top = H.start[i];
+    /* row capacity: an entry is written only while the row has room; the count goes on
+     * for the reallocation check below */
+    const int cm_cap = cm_top + max_cm_entries[i];
 
     if ( i < H.n ) {
         type_i = pk[i].type;
@@ -608,7 +627,7 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_pack( vdw_atom const * const pk,
         }
 
         /* diagonal entry in the matrix */
-        if ( lane_id == 0 ) {
+        if ( lane_id == 0 && cm_top < cm_cap ) {
             H.j[cm_top] = i;
             H.val[cm_top] = sbp[type_i].eta; 
         }
@@ -626,7 +645,7 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_pack( vdw_atom const * const pk,
             const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
             offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
 
-            if ( flag == TRUE ) {
+            if ( flag == TRUE && cm_top + offset < cm_cap ) {
                 j = far_nbr_list.far_nbr_list.nbr[pj];
 
                 /* a ghost column reads the same value as its native source atom */
@@ -658,7 +677,7 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_pack( vdw_atom const * const pk,
     }
 
     if ( lane_id == 0 ) {
-        H.end[i] = cm_top;
+        H.end[i] = MIN( cm_top, cm_cap );
         num_cm_entries = cm_top - H.start[i];
 
         /* reallocation check */
@@ -746,6 +765,9 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_CM) k_init_cm_qeq_full_fs_t
 
     lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize;
     cm_top = H.start[i];
+    /* row capacity: an entry is written only while the row has room; the count goes on
+     * for the reallocation check below */
+    const int cm_cap = cm_top + max_cm_entries[i];
 
     if ( i < H.n ) {
         type_i = pk[i].type;
@@ -760,7 +782,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_CM) k_init_cm_qeq_full_fs_t
         }
 
         /* diagonal entry in the matrix */
-        if ( lane_id == 0 ) {
+        if ( lane_id == 0 && cm_top < cm_cap ) {
             H.j[cm_top] = i;
             H.val[cm_top] = sbp[type_i].eta; 
         }
@@ -778,7 +800,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_CM) k_init_cm_qeq_full_fs_t
             const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
             offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
 
-            if ( flag == TRUE ) {
+            if ( flag == TRUE && cm_top + offset < cm_cap ) {
                 j = cand[pj];
 
                 /* a ghost column reads the same value as its native source atom */
@@ -810,7 +832,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_CM) k_init_cm_qeq_full_fs_t
     }
 
     if ( lane_id == 0 ) {
-        H.end[i] = cm_top;
+        H.end[i] = MIN( cm_top, cm_cap );
         num_cm_entries = cm_top - H.start[i];
 
         /* reallocation check */
@@ -1059,6 +1081,9 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_tab( reax_atom * const my_atoms,
     }
 
     cm_top = H.start[i];
+    /* row capacity: an entry is written only while the row has room; the count goes on
+     * for the reallocation check below */
+    const int cm_cap = cm_top + max_cm_entries[i];
 
     if ( i < H.n ) {
         type_i = my_atoms[i].type;
@@ -1066,24 +1091,28 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_tab( reax_atom * const my_atoms,
         end_i = End_Index( i, &far_nbr_list );
 
         /* diagonal entry in the matrix */
-        H.j[cm_top] = i;
-        H.val[cm_top] = sbp[type_i].eta;
+        if ( cm_top < cm_cap ) {
+            H.j[cm_top] = i;
+            H.val[cm_top] = sbp[type_i].eta;
+        }
         ++cm_top;
 
         for ( pj = start_i; pj < end_i; ++pj ) {
             j = far_nbr_list.far_nbr_list.nbr[pj];
 
             if ( far_nbr_list.far_nbr_list.d[pj] <= cutoff ) {
-                H.j[cm_top] = j;
-                H.val[cm_top] = Init_Charge_Matrix_Entry_Tab( t_LR,
-                        far_nbr_list.far_nbr_list.d[pj],
-                        type_i, my_atoms[j].type, num_atom_types );
+                if ( cm_top < cm_cap ) {
+                    H.j[cm_top] = j;
+                    H.val[cm_top] = Init_Charge_Matrix_Entry_Tab( t_LR,
+                            far_nbr_list.far_nbr_list.d[pj],
+                            type_i, my_atoms[j].type, num_atom_types );
+                }
                 ++cm_top;
             }
         }
     }
 
-    H.end[i] = cm_top;
+    H.end[i] = MIN( cm_top, cm_cap );
     num_cm_entries = cm_top - H.start[i];
 
     /* reallocation check */
@@ -1240,6 +1269,9 @@ GPU_GLOBAL void k_init_bonds_opt( reax_atom * const my_atoms,
     start_i = Start_Index( i, &far_nbr_list );
     end_i = End_Index( i, &far_nbr_list );
     btop_i = Start_Index( i, &bond_list );
+    /* row capacity: an entry is written only while the row has room; the count goes on
+     * for the reallocation check below */
+    const int b_cap = btop_i + max_bonds[i];
     total_bond_order_i = 0.0;
     rvec_MakeZero( dDeltap_self_i );
 
@@ -1298,7 +1330,7 @@ GPU_GLOBAL void k_init_bonds_opt( reax_atom * const my_atoms,
         const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
         offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
 
-        if ( flag == TRUE ) {
+        if ( flag == TRUE && btop_i + offset < b_cap ) {
             /* compute and append bond info to list */
             GPU_Compute_BOp( bond_list, bo_cut, i, btop_i + offset,
                     far_nbr_list.far_nbr_list.nbr[pj],
@@ -1329,7 +1361,7 @@ GPU_GLOBAL void k_init_bonds_opt( reax_atom * const my_atoms,
 
     if ( lane_id == 0 )
     {
-        Set_End_Index( i, btop_i, &bond_list );
+        Set_End_Index( i, MIN( btop_i, b_cap ), &bond_list );
 
         num_bonds = btop_i - Start_Index( i, &bond_list );
 
@@ -1534,6 +1566,9 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
     start_i = Start_Index( i, &far_nbr_list ) >> shift;
     end_i = cand_end[i];
     btop_i = Start_Index( i, &bond_list );
+    /* row capacity: an entry is written only while the row has room; the count goes on
+     * for the reallocation check below */
+    const int b_cap = btop_i + max_bonds[i];
     total_bond_order_i = 0.0;
     rvec_MakeZero( dDeltap_self_i );
 
@@ -1603,7 +1638,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
         const lane_mask_t wmask = lw_ballot<LW_BONDS_CAND>( flag == TRUE );
         offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
 
-        if ( flag == TRUE ) {
+        if ( flag == TRUE && btop_i + offset < b_cap ) {
             /* compute and append bond info to list */
             GPU_Compute_BOp( bond_list, bo_cut, i, btop_i + offset,
                     j,
@@ -1634,7 +1669,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
 
     if ( lane_id == 0 )
     {
-        Set_End_Index( i, btop_i, &bond_list );
+        Set_End_Index( i, MIN( btop_i, b_cap ), &bond_list );
 
         num_bonds = btop_i - Start_Index( i, &bond_list );
 
@@ -1782,6 +1817,9 @@ GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
     ihb = sbp[type_i].p_hbond;
 
     ihb_top = Start_Index( atom_i->Hindex, &hbond_list );
+    /* row capacity: an entry is written only while the row has room; the count goes on
+     * for the reallocation check below */
+    const int hb_cap = ihb_top + max_hbonds[i];
 
     if ( (i < n && ihb == H_ATOM) || ihb == H_BONDING_ATOM ) {
         for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
@@ -1803,7 +1841,7 @@ GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
             const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
             offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
 
-            if ( flag == TRUE ) {
+            if ( flag == TRUE && ihb_top + offset < hb_cap ) {
                 /* atom i: H bonding, ghost
                  * atom j: H atom, native */
                 if ( i >= n && j < n
@@ -1850,7 +1888,7 @@ GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
     }
 
     if ( lane_id == 0 ) {
-        Set_End_Index( atom_i->Hindex, ihb_top, &hbond_list );
+        Set_End_Index( atom_i->Hindex, MIN( ihb_top, hb_cap ), &hbond_list );
 
         num_hbonds = ihb_top - Start_Index( atom_i->Hindex, &hbond_list );
 
@@ -1968,6 +2006,9 @@ GPU_GLOBAL void k_init_hbonds_cand_pack( reax_atom * const my_atoms,
     ihb = sbp[type_i].p_hbond;
 
     ihb_top = Start_Index( atom_i->Hindex, &hbond_list );
+    /* row capacity: an entry is written only while the row has room; the count goes on
+     * for the reallocation check below */
+    const int hb_cap = ihb_top + max_hbonds[i];
 
     if ( (i < n && ihb == H_ATOM) || ihb == H_BONDING_ATOM ) {
         for ( itr = 0, c = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
@@ -1991,7 +2032,7 @@ GPU_GLOBAL void k_init_hbonds_cand_pack( reax_atom * const my_atoms,
             const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
             offset = LANE_POPC( wmask & LANE_LT_MASK( lane_id ) );
 
-            if ( flag == TRUE ) {
+            if ( flag == TRUE && ihb_top + offset < hb_cap ) {
                 /* atom i: H bonding, ghost
                  * atom j: H atom, native */
                 if ( i >= n && j < n
@@ -2038,7 +2079,7 @@ GPU_GLOBAL void k_init_hbonds_cand_pack( reax_atom * const my_atoms,
     }
 
     if ( lane_id == 0 ) {
-        Set_End_Index( atom_i->Hindex, ihb_top, &hbond_list );
+        Set_End_Index( atom_i->Hindex, MIN( ihb_top, hb_cap ), &hbond_list );
 
         num_hbonds = ihb_top - Start_Index( atom_i->Hindex, &hbond_list );
 
