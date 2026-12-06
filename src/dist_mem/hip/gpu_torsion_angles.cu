@@ -1784,6 +1784,20 @@ static int *d_tor_rec_pl = NULL;
 static size_t tor_rec_pl_size = 0;
 
 
+/* TRUE if torsion records of the step that was just computed did not fit into the
+ * record arrays, so that these torsions were not evaluated. Call after all streams
+ * have been synchronized (the counts of the step are copied back asynchronously). */
+int GPU_Torsion_Records_Lost( void )
+{
+#if defined(GPU_KERNEL_ATOMIC) && !defined(GPU_STREAM_SINGLE_ACCUM) && !defined(GPU_ATOMIC_EV)
+    return (tor_cnt_pinned != NULL && tor_cnt_pinned[0] >= 0
+            && Rec_Lost( tor_cnt_pinned, tor_lay ) == TRUE) ? TRUE : FALSE;
+#else
+    return FALSE;
+#endif
+}
+
+
 void GPU_Compute_Torsion_Angles( reax_system const * const system,
         control_params const * const control, simulation_data * const data,
         storage * const workspace, reax_list **lists,

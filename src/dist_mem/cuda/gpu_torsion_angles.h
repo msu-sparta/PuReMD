@@ -25,6 +25,8 @@
 #include "../reax_types.h"
 
 
+int GPU_Torsion_Records_Lost( void );
+
 void GPU_Compute_Torsion_Angles( reax_system const * const,
         control_params const * const, simulation_data * const,
         storage * const, reax_list **, output_controls const * const );

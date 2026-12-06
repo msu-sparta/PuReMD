@@ -4236,6 +4236,22 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
 
         GPU_Valence_Deferred_Check( system );
 
+        /* torsion records that did not fit into their arrays were not evaluated:
+         * the step is computed again (the torsion stage then counts first and
+         * sizes its arrays) */
+        if ( GPU_Torsion_Records_Lost( ) == TRUE ) {
+            fprintf( stderr, "[INFO] torsion record arrays too small at step %d: step computed again\n",
+                    data->step );
+            /* the total force kernels of this pass are still queued on stream 0
+             * (the host waited only for the event recorded before them): let them
+             * finish, so that they cannot add into the arrays of the next pass */
+            hipStreamSynchronize( control->gpu_streams[0] );
+            init_forces_done = FALSE;
+            nonbonded_forces_part1_done = FALSE;
+
+            return FAILURE;
+        }
+
 #if defined(LOG_PERFORMANCE)
         if ( IS_RENBR_STEP( control, data ) == TRUE ) {
             hipEventElapsedTime( &time_elapsed, control->gpu_time_events[TE_NBRS_START],
