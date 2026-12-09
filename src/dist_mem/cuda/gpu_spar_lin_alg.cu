@@ -2891,6 +2891,8 @@ static int cgs_cap = 0;
 /* sums of the entries of x after the last chained solve (GPU_Dual_CG_X_Sum) */
 static real cg_chain_xsum[2] = { 0.0, 0.0 };
 static int cg_chain_xsum_ok = FALSE;
+/* the sums are over all ranks already (Dual_CG_Chained_Shm) */
+static int cg_chain_xsum_global = FALSE;
 
 
 /* step 55: FSAI preconditioned dual CG without a host round trip inside an
@@ -3044,6 +3046,243 @@ static int Dual_CG_Chained( reax_system const * const system,
     cg_chain_xsum_ok = TRUE;
 
     if ( need < 0 )
+    {
+        fprintf( stderr, "[WARNING] p%d: dual CG convergence failed (%d iters)\n",
+                system->my_rank, done );
+        fprintf( stderr, "    [INFO] Rel. residual error for s solve: %e\n",
+                SQRT( h_cgs[2 + CGS_W * done + 4] ) / SQRT( h_cgs[0] ) );
+        fprintf( stderr, "    [INFO] Rel. residual error for t solve: %e\n",
+                SQRT( h_cgs[2 + CGS_W * done + 5] ) / SQRT( h_cgs[1] ) );
+    }
+
+    return done;
+}
+
+
+/*****************************************************************************
+ * mgpu step 151: the chained solver with several ranks on one node
+ * (PUREMD_CG_SHM=1, default off; needs PUREMD_FSAI_XRANK=2, PUREMD_HALO_DIRECT=1
+ * and PUREMD_HALO_SHM=1, and all ranks of the job on one node).
+ * Same iteration as Dual_CG_Chained. What other ranks contribute goes from GPU
+ * to GPU through the shared memory of the node, queued on the stream like the
+ * kernels: the ghost entries of d before the product and of r before the
+ * preconditioner (GPU_Halo_Dist: one round each), and the sums over all ranks
+ * of the scalars of an iteration (GPU_Halo_Shm_Reduce, 2 per iteration). The
+ * host does not take part inside an iteration: it queues one iteration less
+ * than the previous solve needed and reads the residual norms once, as in the
+ * single rank case. The sums are the same bits on every rank, so all ranks
+ * take the same decisions and queue the same rounds.
+ * PUREMD_CG_SHM=2 (for tests): the residual norms are read after every
+ * iteration, so no iteration is done beyond the one that meets the tolerance:
+ * the iteration counts of the host-driven solver.
+ *****************************************************************************/
+static int cg_shm_mode = -1;
+
+
+/* TRUE if this solve runs queued on all ranks (decided together after each setup of
+ * the ghost region, when the preconditioner and the exchange lists are rebuilt) */
+static int Dual_CG_Shm_Use( reax_system const * const system,
+        control_params const * const control, sparse_matrix const * const H, int fsai )
+{
+    static int epoch = -1, use = FALSE;
+    char const *e;
+    int loc, ret;
+
+    if ( cg_shm_mode < 0 )
+    {
+        e = getenv( "PUREMD_CG_SHM" );
+        cg_shm_mode = (e != NULL) ? atoi( e ) : 0;
+        if ( cg_shm_mode < 0 || cg_shm_mode > 2 )
+        {
+            cg_shm_mode = 0;
+        }
+    }
+    if ( cg_shm_mode == 0 || control->nprocs == 1 )
+    {
+        return FALSE;
+    }
+
+    loc = (fsai == TRUE && gpu_fsai_xr == 2 && gpu_fsai_rows == system->N
+            && GPU_Halo_Shm_Chain_Ok( ) == TRUE
+            && (H->format == SYM_FULL_MATRIX || H->format == FULL_MATRIX)) ? TRUE : FALSE;
+
+    if ( GPU_Halo_Setup_Epoch( ) != epoch )
+    {
+        static int printed = FALSE;
+
+        use = loc;
+        ret = MPI_Allreduce( MPI_IN_PLACE, &use, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+        epoch = GPU_Halo_Setup_Epoch( );
+        if ( printed == FALSE && system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[INFO] charge solver queued on the device across ranks (PUREMD_CG_SHM=%d): %s\n",
+                    cg_shm_mode, (use == TRUE) ? "on" : "NOT possible (needs PUREMD_FSAI_XRANK=2, PUREMD_HALO_DIRECT=1, PUREMD_HALO_SHM=1, all ranks on one node), host-driven solver used" );
+            printed = TRUE;
+        }
+    }
+    else if ( use == TRUE && loc == FALSE )
+    {
+        /* the other ranks go on queued: no way to fall back alone */
+        fprintf( stderr, "[ERROR] p%d: PUREMD_CG_SHM=1: the conditions of the queued solver changed between two setups of the ghost region\n",
+                system->my_rank );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+    }
+
+    return use;
+}
+
+
+static int Dual_CG_Chained_Shm( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data,
+        sparse_matrix const * const H, rvec2 const * const b, real tol,
+        rvec2 * const x, cudaStream_t s )
+{
+    int k, done, target, need, blocks, blocks_w, blocks_g, max_it, len;
+    const int bs = control->gpu_block_size;
+    const int n = system->n;
+    real *slot;
+    float *vf;
+
+    max_it = (int) control->cm_solver_max_iters;
+    len = 2 + CGS_W * (max_it + 2);
+
+    if ( d_cgs == NULL || cgs_cap < len )
+    {
+        if ( d_cgs != NULL )
+        {
+            cudaStreamSynchronize( s );
+            cudaFree( d_cgs );
+            cudaFreeHost( h_cgs );
+        }
+        cudaMalloc( (void **) &d_cgs, sizeof(real) * len );
+        cudaMallocHost( (void **) &h_cgs, sizeof(real) * len );
+        cudaCheckError( );
+        cgs_cap = len;
+    }
+
+    sCudaMemsetAsync( d_cgs, 0, sizeof(real) * len, s, __FILE__, __LINE__ );
+
+    blocks = (n + bs - 1) / bs;
+    blocks_w = ((H->n * WARP_SIZE) / bs) + (((H->n * WARP_SIZE) % bs) == 0 ? 0 : 1);
+    blocks_g = (gpu_fsai_rows + bs - 1) / bs;
+
+    /* q = A x with the ghost entries of x */
+    GPU_Halo_Dist( system, mpi_data, (void *) x, RVEC2_PTR_TYPE, bs, s );
+    Dual_Sparse_MatVec_local( control, H, x, workspace->d_workspace->q2, system->N, s );
+
+    slot = &d_cgs[2];
+    /* r = b - A x, p = 0, b.b and |D^{-1} r|^2 */
+    k_dual_cg_init_dev <<< SUM_BLOCKS( blocks ), bs, sizeof(real) * 6 * bs, s >>>
+        ( b, workspace->d_workspace->q2, x, workspace->d_workspace->r2,
+          workspace->d_workspace->p2, workspace->d_workspace->Hdia_inv,
+          &d_cgs[0], &slot[4], &slot[6], n );
+    /* t = G r for the rows of native and ghost atoms, r.p */
+    GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->r2, RVEC2_PTR_TYPE, bs, s );
+    k_dual_fsai_gather_gr <<< blocks_g, bs, sizeof(real) * 2 * bs, s >>>
+        ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
+          workspace->d_workspace->q2, slot, gpu_fsai_rows, n );
+    /* b.b and the scalars of the first slot over all ranks (d.q is still zero) */
+    GPU_Halo_Shm_Reduce( d_cgs, 2 + CGS_W, s );
+    /* p = G^T G r and d = p */
+    Dual_FSAI_GT_Dir( workspace->d_workspace->q2, workspace->d_workspace->p2,
+            workspace->d_workspace->d2, NULL, NULL, n, bs, s );
+    cudaCheckError( );
+
+    vf = CM_Float_Vals( control, H, s );
+
+    done = 0;
+    need = -1;
+    target = (cg_chain_pred > 1 && cg_shm_mode != 2) ? cg_chain_pred - 1 : 0;
+    if ( target > max_it )
+    {
+        target = max_it;
+    }
+
+    while ( TRUE )
+    {
+        for ( ; done < target; ++done )
+        {
+            slot = &d_cgs[2 + CGS_W * done];
+
+            GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->d2,
+                    RVEC2_PTR_TYPE, bs, s );
+            if ( vf != NULL )
+            {
+                k_dual_sparse_matvec_full_opt_csr_f <<< blocks_w, bs,
+                        sizeof(cub::WarpReduce<double>::TempStorage) * (bs / WARP_SIZE), s >>>
+                    ( H->start, H->end, H->j, vf, workspace->d_workspace->d2,
+                      workspace->d_workspace->q2, H->n );
+            }
+            else
+            {
+                k_dual_sparse_matvec_full_opt_csr <<< blocks_w, bs,
+                        sizeof(cub::WarpReduce<double>::TempStorage) * (bs / WARP_SIZE), s >>>
+                    ( H->start, H->end, H->j, H->val, workspace->d_workspace->d2,
+                      workspace->d_workspace->q2, H->n );
+            }
+            k_dual_dot_dev <<< SUM_BLOCKS( (H->n + bs - 1) / bs ), bs, sizeof(real) * 2 * bs, s >>>
+                ( workspace->d_workspace->d2, workspace->d_workspace->q2, &slot[2], H->n );
+            /* d.q over all ranks */
+            GPU_Halo_Shm_Reduce( &slot[2], 2, s );
+            k_dual_fsai_update_dev <<< SUM_BLOCKS( blocks ), bs, sizeof(real) * 4 * bs, s >>>
+                ( x, workspace->d_workspace->r2, workspace->d_workspace->q2,
+                  workspace->d_workspace->p2, workspace->d_workspace->d2,
+                  workspace->d_workspace->Hdia_inv, slot, TRUE,
+                  &slot[CGS_W + 4], &slot[CGS_W + 6], n );
+            GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->r2,
+                    RVEC2_PTR_TYPE, bs, s );
+            k_dual_fsai_gather_gr <<< blocks_g, bs, sizeof(real) * 2 * bs, s >>>
+                ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
+                  workspace->d_workspace->q2, &slot[CGS_W], gpu_fsai_rows, n );
+            /* r.p, |D^{-1} r|^2 and the sums of x over all ranks (d.q of the next
+             * iteration is still zero) */
+            GPU_Halo_Shm_Reduce( &slot[CGS_W], CGS_W, s );
+            /* p = G^T t and d = p + beta d */
+            Dual_FSAI_GT_Dir( workspace->d_workspace->q2, workspace->d_workspace->p2,
+                    workspace->d_workspace->d2, slot, &slot[CGS_W], n, bs, s );
+            cudaCheckError( );
+        }
+
+        sCudaMemcpyAsync( h_cgs, d_cgs, sizeof(real) * (2 + CGS_W * (done + 1)),
+                cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+        cudaStreamSynchronize( s );
+
+        if ( GPU_Halo_Shm_Error( ) == TRUE )
+        {
+            fprintf( stderr, "[ERROR] p%d: PUREMD_CG_SHM=1: a rank did not answer in the charge solver\n",
+                    system->my_rank );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+        }
+
+        for ( k = 0; k <= done; ++k )
+        {
+            if ( SQRT( h_cgs[2 + CGS_W * k + 4] ) / SQRT( h_cgs[0] ) <= tol
+                    && SQRT( h_cgs[2 + CGS_W * k + 5] ) / SQRT( h_cgs[1] ) <= tol )
+            {
+                need = k;
+                break;
+            }
+        }
+
+        if ( need >= 0 || done >= max_it )
+        {
+            break;
+        }
+
+        target = done + 1;
+    }
+
+    cg_chain_pred = (need >= 0) ? need : done;
+
+    /* x after the last queued update, summed over all ranks */
+    cg_chain_xsum[0] = h_cgs[2 + CGS_W * done + 6];
+    cg_chain_xsum[1] = h_cgs[2 + CGS_W * done + 7];
+    cg_chain_xsum_ok = TRUE;
+    cg_chain_xsum_global = TRUE;
+
+    if ( need < 0 && system->my_rank == MASTER_NODE )
     {
         fprintf( stderr, "[WARNING] p%d: dual CG convergence failed (%d iters)\n",
                 system->my_rank, done );
@@ -3472,7 +3711,8 @@ static int Dual_CG_SR( reax_system const * const system,
  * solve returned them with its scalars (chained solver); they are handed out
  * once.
  *
- * returns: TRUE if sum[0..1] was set */
+ * returns: FALSE if sum[0..1] was not set, TRUE if it holds the sums over the
+ * entries of this rank, 2 if it holds the sums over all ranks */
 int GPU_Dual_CG_X_Sum( real * const sum )
 {
     if ( cg_chain_xsum_ok == FALSE )
@@ -3484,7 +3724,7 @@ int GPU_Dual_CG_X_Sum( real * const sum )
     sum[1] = cg_chain_xsum[1];
     cg_chain_xsum_ok = FALSE;
 
-    return TRUE;
+    return (cg_chain_xsum_global == TRUE) ? 2 : TRUE;
 }
 
 
@@ -3507,6 +3747,7 @@ int GPU_dual_CG( reax_system const * const system,
 #endif
 
     cg_chain_xsum_ok = FALSE;
+    cg_chain_xsum_global = FALSE;
 
     /* step 55: iterations chained on the device (single process, ghost
      * entries never read, full matrix) */
@@ -3515,6 +3756,14 @@ int GPU_dual_CG( reax_system const * const system,
             && (H->format == SYM_FULL_MATRIX || H->format == FULL_MATRIX) )
     {
         return Dual_CG_Chained( system, control, data, workspace, mpi_data,
+                H, b, tol, x, s );
+    }
+
+    /* mgpu step 151: iterations chained on the device with several ranks on one node,
+     * exchanges and sums through shared memory (PUREMD_CG_SHM=1) */
+    if ( control->nprocs > 1 && Dual_CG_Shm_Use( system, control, H, fsai ) == TRUE )
+    {
+        return Dual_CG_Chained_Shm( system, control, data, workspace, mpi_data,
                 H, b, tol, x, s );
     }
 

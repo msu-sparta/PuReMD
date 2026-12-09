@@ -59,6 +59,14 @@ int GPU_Halo_Positions( reax_system * const, control_params * const,
 int GPU_Halo_Coll_Forces( reax_system const * const, mpi_datatypes * const,
         rvec * const, int, cudaStream_t );
 
+int GPU_Halo_Setup_Epoch( void );
+
+int GPU_Halo_Shm_Chain_Ok( void );
+
+int GPU_Halo_Shm_Error( void );
+
+void GPU_Halo_Shm_Reduce( real * const, int, cudaStream_t );
+
 #ifdef __cplusplus
 }
 #endif

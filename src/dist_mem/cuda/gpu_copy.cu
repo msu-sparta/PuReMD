@@ -439,6 +439,10 @@ static int halo_direct_shm = -1;
 static int halo_direct_coll = 1;
 static int halo_direct_ok = FALSE;
 static int *halo_node_of = NULL;
+/* all ranks of the job on one node and exchanging through shared memory */
+static int hd_chain_ok = FALSE;
+/* number of ghost region setups so far */
+static int halo_setup_epoch = 0;
 static void Halo_Direct_Setup( reax_system const * const system,
         control_params const * const control, mpi_datatypes * const mpi_data, int local_ok );
 /* egress counts and device index lists (out_buffers[i]) */
@@ -838,6 +842,8 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
 
     gpu_halo_ok = FALSE;
     halo_direct_ok = FALSE;
+    hd_chain_ok = FALSE;
+    ++halo_setup_epoch;
 
     if ( halo_enabled < 0 )
     {
@@ -1260,12 +1266,21 @@ static void Halo_Dist_Dim_Batched( MPI_Comm comm, int kind, void * const x, int 
  * buffers of their own (channel), because they run on different streams. A wait that sees no
  * flag for a very long time gives up and sets an error word that the host
  * checks at the next exchange (no silent hang on a logic error).
+ * Reductions (GPU_Halo_Shm_Reduce, used by the queued solver of PUREMD_CG_SHM=1 when
+ * all ranks of the job are on one node): a one-thread kernel writes the partial
+ * sums of this rank into its part of the block, publishes the round, waits for
+ * all ranks and adds the partial sums up in the order of the ranks, so every
+ * rank gets the same bits; the sums replace the partial sums on the device.
  * Measured stand-alone (dpp.cpp, steps/step151): on MI300A a round with 3
  * neighbors takes 18 us against 85 us for the 2 stages with MPI on device
  * buffers; on A100 with PCIe the shared memory is slower than CUDA-aware MPI.
  *****************************************************************************/
 #define HD_MAXP (26)
 #define HD_NCH (3)
+/* flags, round counters and streams: the HD_NCH channels and the reductions */
+#define HD_NFL (4)
+#define HD_RED_OFF (2048)
+#define HD_RED_MAX (16)
 #define HD_PAGE (4096)
 #define HD_ERR_OFF (512)
 #define HD_TAB_OFF (1024)
@@ -1297,9 +1312,9 @@ static MPI_Win hd_win = MPI_WIN_NULL;
 static char *hd_base = NULL, *hd_dbase = NULL;
 static size_t hd_rsize = 0, hd_bufb = 0;
 static int hd_cap = 0, hd_nme = -1, hd_nsz = 0, hd_block_ok = FALSE;
-static int hd_seq[HD_NCH];
-static cudaStream_t hd_stream[HD_NCH];
-static int hd_stream_set[HD_NCH] = { FALSE, FALSE, FALSE };
+static int hd_seq[HD_NFL];
+static cudaStream_t hd_stream[HD_NFL];
+static int hd_stream_set[HD_NFL] = { FALSE, FALSE, FALSE, FALSE };
 
 struct hd_segs
 {
@@ -1532,6 +1547,54 @@ GPU_GLOBAL void k_hd_wait( hd_flags fl, int v, volatile int * const err )
 }
 
 
+/* shared memory: vals[0..nv) of this rank -> their sums over all nsz ranks of the node,
+ * added in the order of the ranks (the same bits on every rank) */
+GPU_GLOBAL void k_hd_reduce( real * const vals, int nv, char * const dbase, size_t rsize,
+        int nsz, int me, int seq, volatile int * const err )
+{
+    if ( blockIdx.x == 0 && threadIdx.x == 0 )
+    {
+        volatile real * const mine = ((volatile real *) (dbase + (size_t) me * rsize + HD_RED_OFF))
+            + (seq & 1) * HD_RED_MAX;
+        unsigned int spins = 0;
+        int v, r;
+        real sum;
+
+        for ( v = 0; v < nv; ++v )
+        {
+            mine[v] = vals[v];
+        }
+        __threadfence_system( );
+        *((volatile int *) (dbase + (size_t) me * rsize + 64 * HD_NCH)) = seq;
+
+        r = 0;
+        while ( r < nsz )
+        {
+            if ( *((volatile int *) (dbase + (size_t) r * rsize + 64 * HD_NCH)) - seq >= 0 )
+            {
+                ++r;
+            }
+            else if ( ++spins > HD_SPIN_CAP )
+            {
+                *err = 1;
+                break;
+            }
+        }
+        __threadfence_system( );
+
+        for ( v = 0; v < nv; ++v )
+        {
+            sum = 0.0;
+            for ( r = 0; r < nsz; ++r )
+            {
+                sum += ((volatile real *) (dbase + (size_t) r * rsize + HD_RED_OFF))[(seq & 1) * HD_RED_MAX + v];
+            }
+            vals[v] = sum;
+        }
+    }
+}
+
+
 /* owner rank, owner's native index and periodic shift (3) of every atom, sent through
  * the staged pattern on the host (5 ints per atom); returns FALSE if the lists do not fit */
 static int Halo_Direct_Tags( reax_system const * const system, mpi_datatypes * const mpi_data,
@@ -1682,6 +1745,7 @@ static void Halo_Direct_Setup( reax_system const * const system,
     char const *e;
 
     halo_direct_ok = FALSE;
+    hd_chain_ok = FALSE;
     if ( halo_direct < 0 )
     {
         e = getenv( "PUREMD_HALO_DIRECT" );
@@ -2024,6 +2088,8 @@ static void Halo_Direct_Setup( reax_system const * const system,
 
     MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm );
     halo_direct_ok = ok;
+    /* all ranks of the job on this node: exchanges and reductions without the host */
+    hd_chain_ok = (ok == TRUE && halo_direct_shm == 1 && hd_nsz == control->nprocs) ? TRUE : FALSE;
     if ( printed == FALSE && me == MASTER_NODE )
     {
         fprintf( stderr, "[INFO] direct halo exchange: %s (rank 0: %d neighbor rank(s), %d of them through shared memory, %d with host buffers)\n",
@@ -2382,6 +2448,58 @@ static void Halo_Direct_Coll_Forces( reax_system const * const system, MPI_Comm 
             ( f, (int *) hd_ca_atom, (int *) hd_ca_ptr, (int *) hd_ca_src, hd_cm, sg );
         cudaCheckError( );
     }
+}
+
+
+/* number of ghost region setups so far (the same on every rank) */
+extern "C" int GPU_Halo_Setup_Epoch( void )
+{
+    return halo_setup_epoch;
+}
+
+
+/* TRUE if all ranks of the job are on this node and exchange through shared memory:
+ * GPU_Halo_Dist then only queues kernels, and GPU_Halo_Shm_Reduce may be used */
+extern "C" int GPU_Halo_Shm_Chain_Ok( void )
+{
+    return (gpu_halo_ok == TRUE && halo_direct_ok == TRUE) ? hd_chain_ok : FALSE;
+}
+
+
+/* TRUE if a kernel gave up waiting for another rank (the data after it is not valid) */
+extern "C" int GPU_Halo_Shm_Error( void )
+{
+    return (hd_base != NULL
+            && *((volatile int *) (hd_base + (size_t) hd_nme * hd_rsize + HD_ERR_OFF)) != 0) ? TRUE : FALSE;
+}
+
+
+/* queues the reduction of vals[0..nv) (device memory of this rank, nv <= HD_RED_MAX) over
+ * all ranks: afterwards vals holds the sums, the same bits on every rank. All ranks
+ * have to queue the same reductions in the same order (GPU_Halo_Shm_Chain_Ok). */
+extern "C" void GPU_Halo_Shm_Reduce( real * const vals, int nv, cudaStream_t s )
+{
+    const int ch = HD_NCH;
+    int seq;
+
+    if ( hd_chain_ok == FALSE || nv > HD_RED_MAX || GPU_Halo_Shm_Error( ) == TRUE )
+    {
+        fprintf( stderr, "[ERROR] reduction through shared memory: %s\n",
+                (hd_chain_ok == FALSE) ? "not set up" : ((nv > HD_RED_MAX) ? "too many values"
+                    : "a rank never published its round") );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+    }
+    if ( hd_stream_set[ch] == TRUE && hd_stream[ch] != s )
+    {
+        cudaStreamSynchronize( hd_stream[ch] );
+    }
+    hd_stream[ch] = s;
+    hd_stream_set[ch] = TRUE;
+    seq = ++hd_seq[ch];
+    k_hd_reduce <<< 1, 32, 0, s >>>
+        ( vals, nv, hd_dbase, hd_rsize, hd_nsz, hd_nme, seq,
+          (volatile int *) (hd_dbase + (size_t) hd_nme * hd_rsize + HD_ERR_OFF) );
+    cudaCheckError( );
 }
 
 

@@ -44,6 +44,8 @@
 /* single rank: ghost atom -> native source atom (gpu_copy.cu) */
 extern int *gpu_ghost_src;
 extern int gpu_ghost_src_ok;
+/* several ranks: device halo exchange usable (gpu_copy.cu) */
+extern int gpu_halo_ok;
 
 
 //TODO: move k_jacob and jacboi to gpu_lin_alg.cu
@@ -599,12 +601,71 @@ static void Calculate_Charges_QEq( reax_system const * const system,
         hipStreamSynchronize( s );
     }
 
-    /* global reduction on pseudo-charges for s and t */
-    ret = MPI_Allreduce( &my_sum, &all_sum, 2, MPI_DOUBLE,
-            MPI_SUM, MPI_COMM_WORLD );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
+    if ( have_sum == 2 )
+    {
+        /* the queued solver of several ranks summed over all ranks already */
+        all_sum[0] = my_sum[0];
+        all_sum[1] = my_sum[1];
+    }
+    else
+    {
+        /* global reduction on pseudo-charges for s and t */
+        ret = MPI_Allreduce( &my_sum, &all_sum, 2, MPI_DOUBLE,
+                MPI_SUM, MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+    }
 
     u = all_sum[0] / all_sum[1];
+
+    /* mgpu step 151 (PUREMD_HALO_CHARGES=1, default off): the charges of the ghost atoms
+     * through the device halo exchange. Without it (and without CUDA-aware MPI at
+     * compile time) the charges of all native atoms are copied to the host, exchanged
+     * there in stages and the ghost charges copied back, with two waits for the stream.
+     * Same values either way. */
+    {
+        static int halo_charges = -1;
+
+        if ( halo_charges < 0 )
+        {
+            char const * const e = getenv( "PUREMD_HALO_CHARGES" );
+
+            halo_charges = (e != NULL && atoi( e ) != 0) ? 1 : 0;
+            if ( system->my_rank == MASTER_NODE && control->nprocs > 1 )
+            {
+                fprintf( stderr, "[INFO] charges of the ghost atoms after the solve: %s\n",
+                        (halo_charges == 1) ? "device halo exchange (PUREMD_HALO_CHARGES=1)"
+                        : "host exchange" );
+            }
+        }
+        if ( halo_charges == 1 && control->nprocs > 1 && gpu_ghost_src_ok == FALSE
+                && gpu_halo_ok == TRUE )
+        {
+            real *dq;
+
+            sHipCheckMalloc( &workspace->d_workspace->scratch[5],
+                    &workspace->d_workspace->scratch_size[5],
+                    sizeof(real) * system->N, __FILE__, __LINE__ );
+            dq = (real *) workspace->d_workspace->scratch[5];
+
+            k_extrapolate_charges_qeq_part2 <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( system->d_my_atoms, workspace->d_workspace->s, workspace->d_workspace->t,
+                  workspace->d_workspace->x, u, dq, system->n );
+            hipCheckError( );
+
+            GPU_Halo_Dist( system, mpi_data, (void *) dq, REAL_PTR_TYPE,
+                    control->gpu_block_size, s );
+
+            if ( system->N > system->n )
+            {
+                k_update_ghost_atom_charges <<< (system->N - system->n + control->gpu_block_size - 1)
+                    / control->gpu_block_size, control->gpu_block_size, 0, s >>>
+                    ( system->d_my_atoms, &dq[system->n], system->n, system->N );
+                hipCheckError( );
+            }
+
+            return;
+        }
+    }
 
 #if !defined(OMPI_HAVE_MPI_EXT_ROCM) || !OMPI_HAVE_MPI_EXT_ROCM
     sHipHostMallocCheck( &workspace->scratch[5], &workspace->scratch_size[5],
