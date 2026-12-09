@@ -59,6 +59,9 @@ extern int gpu_ghost_src_ok;
 int gpu_fsai_on = -1;
 int gpu_fsai_K = FSAI_KMAX;
 int gpu_fsai_n = 0;
+/* rows stored (and the stride of the column-major arrays): gpu_fsai_n, or with the rows of
+ * ghost atoms (gpu_fsai_xr == 2, mgpu step 151) the number of native and ghost atoms */
+int gpu_fsai_rows = 0;
 int *gpu_fsai_col = NULL;
 real *gpu_fsai_val = NULL;
 static size_t fsai_col_size = 0, fsai_val_size = 0;
@@ -870,7 +873,12 @@ GPU_DEVICE real fsai_cm_entry( real r, real gam, real const * const tc )
  * atom positions (one lane per entry), factored (Cholesky, A = L L^T, i last; lane a
  * computes L[a][b], column by column, with L in shared memory) and row i of G is
  * L^{-T} e_last, which gives (G A G^T)_ii = 1. If the local matrix is not
- * positive definite the row falls back to the Jacobi row 1 / sqrt(eta_i). */
+ * positive definite the row falls back to the Jacobi row 1 / sqrt(eta_i).
+ * Rows of ghost atoms (n_nat > 0, mgpu step 151): n counts native and ghost atoms, and
+ * a ghost atom gets its row only if a native atom is in its pattern (only then the row
+ * contributes to p = G^T G r of a native atom). The other ghost rows are marked with
+ * column -1 in entry 0 and hold zeros; a ghost atom farther than band outside the domain
+ * (box) is not scanned at all. */
 /* Rows (warps) per block, and the storage of the Cholesky factor of a row in shared
  * memory. The lower triangle is stored row by row,
  * FSAI_KMAX (FSAI_KMAX + 1) / 2 doubles (4.1 KB) per row instead of the
@@ -891,7 +899,7 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         real const * const tap_coef, reax_list far_nbr_list, int num_atom_types,
         int const * const ghost_src, real rcut, real cutoff, int K, int * const col,
-        real * const val, int n, int gid_order )
+        real * const val, int n, int gid_order, int n_nat, simulation_box box, real band )
 {
     __shared__ double sL[FSAI_WPB][FSAI_LDIM];
     __shared__ double sd[FSAI_WPB][FSAI_KMAX];
@@ -922,6 +930,16 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
     const int oid_i = my_atoms[i].orig_id;
     if ( lane == 0 ) {
         sfail[w] = FALSE;
+    }
+    const int ghost_row = (n_nat > 0 && i >= n_nat) ? 1 : 0;
+    if ( ghost_row != 0 && (x_i[0] < box.min[0] - band || x_i[0] > box.max[0] + band
+                || x_i[1] < box.min[1] - band || x_i[1] > box.max[1] + band
+                || x_i[2] < box.min[2] - band || x_i[2] > box.max[2] + band) ) {
+        for ( k = lane; k < K; k += WARP_SIZE ) {
+            col[(size_t) k * n + i] = (k == 0) ? -1 : i;
+            val[(size_t) k * n + i] = 0.0;
+        }
+        return;
     }
 
     m = 0;
@@ -981,6 +999,18 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
                 }
                 __syncwarp( );
             }
+        }
+    }
+
+    if ( ghost_row != 0 ) {
+        /* no native atom in the pattern: the row is not needed on this rank */
+        msk = __ballot_sync( FULL_LANE_MASK, (lane < m && pidx[lane] < n_nat) ? 1 : 0 );
+        if ( msk == 0 ) {
+            for ( k = lane; k < K; k += WARP_SIZE ) {
+                col[(size_t) k * n + i] = (k == 0) ? -1 : i;
+                val[(size_t) k * n + i] = 0.0;
+            }
+            return;
         }
     }
 
@@ -3547,31 +3577,39 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 && control->tabulate <= 0 ) {
             ++fsai_age;
             if ( renbr == TRUE || gpu_fsai_n != system->n
+                    || (gpu_fsai_xr == 2 && gpu_fsai_rows != system->N)
                     || (control->fsai_every > 0 && fsai_age >= control->fsai_every) ) {
-                sHipCheckMalloc( (void **) &gpu_fsai_col, &fsai_col_size,
-                        sizeof(int) * (size_t) FSAI_KMAX * system->n, __FILE__, __LINE__ );
-                sHipCheckMalloc( (void **) &gpu_fsai_val, &fsai_val_size,
-                        sizeof(real) * (size_t) FSAI_KMAX * system->n, __FILE__, __LINE__ );
-
                 gpu_fsai_xr = GPU_Fsai_Cross_Rank( control );
+                /* mgpu step 151: with gpu_fsai_xr == 2 also the rows of the ghost atoms */
+                const int fsai_rows = (gpu_fsai_xr == 2) ? system->N : system->n;
 
-                k_fsai_build_warp <<< (system->n + FSAI_WPB - 1) / FSAI_WPB,
+                sHipCheckMalloc( (void **) &gpu_fsai_col, &fsai_col_size,
+                        sizeof(int) * (size_t) FSAI_KMAX * fsai_rows, __FILE__, __LINE__ );
+                sHipCheckMalloc( (void **) &gpu_fsai_val, &fsai_val_size,
+                        sizeof(real) * (size_t) FSAI_KMAX * fsai_rows, __FILE__, __LINE__ );
+
+                k_fsai_build_warp <<< (fsai_rows + FSAI_WPB - 1) / FSAI_WPB,
                                   WARP_SIZE * FSAI_WPB, 0, control->gpu_streams[5] >>>
                     ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_tbp,
                       workspace->d_workspace->tap_coef, *(lists[FAR_NBRS]),
                       system->reax_param.num_atom_types,
                       (gpu_ghost_src_ok == TRUE) ? gpu_ghost_src
-                      : ((gpu_fsai_xr == TRUE) ? NULL
+                      : ((gpu_fsai_xr != FALSE) ? NULL
                       : ((gpu_fsai_src_ok == TRUE) ? gpu_fsai_src : NULL)),
                       control->fsai_rcut, control->nonb_cut, gpu_fsai_K, gpu_fsai_col, gpu_fsai_val,
-                      system->n, (gpu_fsai_xr == TRUE) ? 1 : 0 );
+                      fsai_rows, (gpu_fsai_xr != FALSE) ? 1 : 0,
+                      (gpu_fsai_xr == 2) ? system->n : 0, system->my_box,
+                      control->fsai_rcut + (control->vlist_cut - control->nonb_cut) );
                 hipCheckError( );
 
-                /* transposed copy for the product with G^T (gpu_spar_lin_alg.cu) */
-                GPU_Fsai_Transpose( system->n, (gpu_fsai_xr == TRUE) ? system->N : system->n,
+                /* transposed copy for the product with G^T (gpu_spar_lin_alg.cu): a row
+                 * for every column of G, ghost atoms included, when their part of p goes
+                 * to the owners (Coll); rows of the native atoms only otherwise */
+                GPU_Fsai_Transpose( fsai_rows, (gpu_fsai_xr == TRUE) ? system->N : system->n,
                         gpu_fsai_K, control->gpu_block_size, control->gpu_streams[5] );
 
                 gpu_fsai_n = system->n;
+                gpu_fsai_rows = fsai_rows;
                 fsai_age = 0;
             }
         }

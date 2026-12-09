@@ -55,6 +55,7 @@ extern int gpu_ghost_src_ok;
 extern int gpu_fsai_on;
 extern int gpu_fsai_K;
 extern int gpu_fsai_n;
+extern int gpu_fsai_rows;
 extern int *gpu_fsai_col;
 extern real *gpu_fsai_val;
 
@@ -2089,6 +2090,62 @@ GPU_GLOBAL void k_dual_fsai_gather( int const * const col, real const * const va
 }
 
 
+/* part 2 with the rows of ghost atoms (gpu_fsai_xr == 2, mgpu step 151): t = G r for
+ * all rows stored (native and ghost atoms, column-major with stride rows; a row marked
+ * with column -1 in entry 0 is not needed and is skipped, its t is never read),
+ * sums[0..1] = t.t over the n native rows only */
+GPU_GLOBAL void k_dual_fsai_gather_gr( int const * const col, real const * const val,
+        int K, rvec2 const * const r, rvec2 * const t, real * const sums, int rows, int n )
+{
+    extern __shared__ real sdata[];
+    int i, j, k, c;
+    real v, t0, t1, s0, s1;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    sdata[2 * threadIdx.x] = 0.0;
+    sdata[2 * threadIdx.x + 1] = 0.0;
+    if ( i < rows && col[i] >= 0 )
+    {
+        t0 = 0.0;
+        t1 = 0.0;
+        for ( k = 0; k < K; ++k )
+        {
+            v = val[(size_t) k * rows + i];
+            if ( v != 0.0 )
+            {
+                c = col[(size_t) k * rows + i];
+                t0 += v * r[c][0];
+                t1 += v * r[c][1];
+            }
+        }
+        t[i][0] = t0;
+        t[i][1] = t1;
+        if ( i < n )
+        {
+            sdata[2 * threadIdx.x] = t0 * t0;
+            sdata[2 * threadIdx.x + 1] = t1 * t1;
+        }
+    }
+
+    __syncthreads( );
+
+    /* blocks of ghost rows only add nothing */
+    if ( threadIdx.x == 0 && blockIdx.x * blockDim.x < n )
+    {
+        s0 = 0.0;
+        s1 = 0.0;
+        for ( j = 0; j < blockDim.x; ++j )
+        {
+            s0 += sdata[2 * j];
+            s1 += sdata[2 * j + 1];
+        }
+        atomicAdd( &sums[0], s0 );
+        atomicAdd( &sums[1], s1 );
+    }
+}
+
+
 /* part 3: p += G^T t (p zeroed in part 1) */
 GPU_GLOBAL void k_dual_fsai_scatter( int const * const col, real const * const val,
         int K, rvec2 const * const t, rvec2 * const p, int n )
@@ -2144,11 +2201,11 @@ static int fsai_trows = 0;
 static int fsai_t_ok = FALSE;
 
 
-/* number of entries of every column of G: cnt[c] (zeroed before) */
+/* number of entries of every column of G below rows: cnt[c] (zeroed before) */
 GPU_GLOBAL void k_fsai_t_count( int const * const col, real const * const val,
-        int K, int n, int * const cnt )
+        int K, int n, int * const cnt, int rows )
 {
-    int i, k;
+    int i, k, c;
 
     i = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -2161,7 +2218,11 @@ GPU_GLOBAL void k_fsai_t_count( int const * const col, real const * const val,
     {
         if ( val[(size_t) k * n + i] != 0.0 )
         {
-            atomicAdd( &cnt[col[(size_t) k * n + i]], 1 );
+            c = col[(size_t) k * n + i];
+            if ( c < rows )
+            {
+                atomicAdd( &cnt[c], 1 );
+            }
         }
     }
 }
@@ -2193,8 +2254,8 @@ GPU_GLOBAL void k_fsai_t_max( int const * const v, int n, int * const out )
 }
 
 
-/* rows of G^T: entry (i, c) of G becomes the next entry of row c (cnt zeroed before;
- * afterwards cnt[c] is the number of entries of row c) */
+/* rows of G^T: entry (i, c) of G with c below rows becomes the next entry of row c
+ * (cnt zeroed before; afterwards cnt[c] is the number of entries of row c) */
 GPU_GLOBAL void k_fsai_t_fill( int const * const col, real const * const val,
         int K, int n, int * const cnt, int * const tcol, real * const tval, int rows )
 {
@@ -2214,9 +2275,12 @@ GPU_GLOBAL void k_fsai_t_fill( int const * const col, real const * const val,
         if ( v != 0.0 )
         {
             c = col[(size_t) k * n + i];
-            slot = atomicAdd( &cnt[c], 1 );
-            tcol[(size_t) slot * rows + c] = i;
-            tval[(size_t) slot * rows + c] = v;
+            if ( c < rows )
+            {
+                slot = atomicAdd( &cnt[c], 1 );
+                tcol[(size_t) slot * rows + c] = i;
+                tval[(size_t) slot * rows + c] = v;
+            }
         }
     }
 }
@@ -2256,8 +2320,11 @@ GPU_GLOBAL void k_dual_fsai_tgather( int const * const tcnt, int const * const t
 
 
 /* Builds the transposed copy of the factor that k_fsai_build_warp has just been
- * launched for on stream s (n rows, K entries per row, columns below rows). Waits
- * for the stream: the number of entries per row of G^T sizes the arrays. */
+ * launched for on stream s (n rows, K entries per row): the rows of G^T of the columns
+ * below rows. rows is at least n when every column gets its row, and below n when G
+ * holds rows of ghost atoms and only the native columns are needed (gpu_fsai_xr == 2,
+ * mgpu step 151). Waits for the stream: the number of entries per row of G^T sizes
+ * the arrays. */
 void GPU_Fsai_Transpose( int n, int rows, int K, int block_size, cudaStream_t s )
 {
     fsai_t_ok = FALSE;
@@ -2265,7 +2332,7 @@ void GPU_Fsai_Transpose( int n, int rows, int K, int block_size, cudaStream_t s 
 #if GPU_FSAI_TRANSPOSE
     int blocks, tK;
 
-    if ( n <= 0 || rows < n )
+    if ( n <= 0 || rows <= 0 )
     {
         return;
     }
@@ -2284,7 +2351,7 @@ void GPU_Fsai_Transpose( int n, int rows, int K, int block_size, cudaStream_t s 
     sCudaMemsetAsync( fsai_tcnt, 0, sizeof(int) * rows, s, __FILE__, __LINE__ );
     sCudaMemsetAsync( d_fsai_tmax, 0, sizeof(int), s, __FILE__, __LINE__ );
     k_fsai_t_count <<< blocks, block_size, 0, s >>>
-        ( gpu_fsai_col, gpu_fsai_val, K, n, fsai_tcnt );
+        ( gpu_fsai_col, gpu_fsai_val, K, n, fsai_tcnt, rows );
     k_fsai_t_max <<< (rows + block_size - 1) / block_size, block_size,
                  sizeof(int) * block_size, s >>>
         ( fsai_tcnt, rows, d_fsai_tmax );
@@ -2324,6 +2391,16 @@ static void Dual_FSAI_GT( rvec2 const * const t, rvec2 * const p, int n, int blo
         k_dual_fsai_tgather <<< (fsai_trows + block_size - 1) / block_size, block_size, 0, s >>>
             ( fsai_tcnt, fsai_tcol, fsai_tval, t, p, fsai_trows );
     }
+    else if ( gpu_fsai_xr == 2 )
+    {
+        /* rows of ghost atoms: only the transposed copy has the native columns alone
+         * (none without native atoms) */
+        if ( n > 0 )
+        {
+            fprintf( stderr, "[ERROR] PUREMD_FSAI_XRANK=2 needs the transposed copy of the FSAI factor (GPU_FSAI_TRANSPOSE)\n" );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+        }
+    }
     else
     {
         k_dual_fsai_scatter <<< (n + block_size - 1) / block_size, block_size, 0, s >>>
@@ -2361,9 +2438,27 @@ static void Dual_FSAI_Step( reax_system const * const system,
         sCudaMemsetAsync( &workspace->d_workspace->p2[n], 0,
                 sizeof(rvec2) * (system->N - n), s, __FILE__, __LINE__ );
     }
-    k_dual_fsai_gather <<< blocks, block_size, sizeof(real) * 2 * block_size, s >>>
-        ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
-          workspace->d_workspace->q2, sums, n );
+    if ( gpu_fsai_xr == 2 )
+    {
+        /* rows of ghost atoms (mgpu step 151): the ghost entries of r are all that
+         * other ranks have to send; t of the ghost rows is computed here, so p of the
+         * native atoms is complete without a Coll */
+        if ( system->N > n )
+        {
+            GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->r2,
+                    RVEC2_PTR_TYPE, block_size, s );
+        }
+        k_dual_fsai_gather_gr <<< (gpu_fsai_rows + block_size - 1) / block_size, block_size,
+                              sizeof(real) * 2 * block_size, s >>>
+            ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
+              workspace->d_workspace->q2, sums, gpu_fsai_rows, n );
+    }
+    else
+    {
+        k_dual_fsai_gather <<< blocks, block_size, sizeof(real) * 2 * block_size, s >>>
+            ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
+              workspace->d_workspace->q2, sums, n );
+    }
     Dual_FSAI_GT( workspace->d_workspace->q2, workspace->d_workspace->p2, n, block_size, s );
     cudaCheckError( );
 
@@ -3164,14 +3259,24 @@ static void SR_Fsai_Apply( reax_system const * const system, mpi_datatypes * con
     int const blocks = (n + block_size - 1) / block_size;
     int const xr = (gpu_fsai_xr == TRUE && system->N > n) ? TRUE : FALSE;
 
-    if ( xr == TRUE )
+    if ( xr == TRUE || (gpu_fsai_xr == 2 && system->N > n) )
     {
         GPU_Halo_Dist( system, mpi_data, (void *) in, RVEC2_PTR_TYPE, block_size, s );
     }
     sCudaMemsetAsync( out, 0, sizeof(rvec2) * ((xr == TRUE) ? system->N : n), s,
             __FILE__, __LINE__ );
-    k_dual_fsai_gather <<< blocks, block_size, sizeof(real) * 2 * block_size, s >>>
-        ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, in, t, dummy, n );
+    if ( gpu_fsai_xr == 2 )
+    {
+        /* rows of ghost atoms (mgpu step 151): no Coll */
+        k_dual_fsai_gather_gr <<< (gpu_fsai_rows + block_size - 1) / block_size, block_size,
+                              sizeof(real) * 2 * block_size, s >>>
+            ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, in, t, dummy, gpu_fsai_rows, n );
+    }
+    else
+    {
+        k_dual_fsai_gather <<< blocks, block_size, sizeof(real) * 2 * block_size, s >>>
+            ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, in, t, dummy, n );
+    }
     Dual_FSAI_GT( t, out, n, block_size, s );
     cudaCheckError( );
     if ( xr == TRUE )

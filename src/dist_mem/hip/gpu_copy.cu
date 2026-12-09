@@ -1,5 +1,7 @@
 
 #include <stdlib.h>
+#include <string.h>
+#include <math.h>
 #include "gpu_copy.h"
 
 #include "gpu_utils.h"
@@ -431,6 +433,14 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
 int gpu_halo_ok = FALSE;
 static int halo_enabled = -1;
 static int halo_cuda_aware = 0;
+/* mgpu step 151: direct exchange (see Halo_Direct_Setup) */
+static int halo_direct = -1;
+static int halo_direct_shm = -1;
+static int halo_direct_coll = 1;
+static int halo_direct_ok = FALSE;
+static int *halo_node_of = NULL;
+static void Halo_Direct_Setup( reax_system const * const system,
+        control_params const * const control, mpi_datatypes * const mpi_data, int local_ok );
 /* egress counts and device index lists (out_buffers[i]) */
 static int halo_scnt[6];
 static int *halo_idx[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
@@ -827,6 +837,7 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
     char const *e;
 
     gpu_halo_ok = FALSE;
+    halo_direct_ok = FALSE;
 
     if ( halo_enabled < 0 )
     {
@@ -922,6 +933,7 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
             MPI_Comm_free( &shm );
             node_of = (int *) malloc( sizeof(int) * sz );
             MPI_Allgather( &leader, 1, MPI_INT, node_of, 1, MPI_INT, mpi_data->comm_mesh3D );
+            halo_node_of = node_of;
         }
         for ( d2 = 0; d2 < 3; ++d2 )
         {
@@ -970,6 +982,9 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
     hipStreamSynchronize( control->gpu_streams[0] );
 
     gpu_halo_ok = ok;
+
+    /* mgpu step 151: the direct lists of this ghost region (PUREMD_HALO_DIRECT=1) */
+    Halo_Direct_Setup( system, control, mpi_data, ok );
 }
 
 
@@ -1199,8 +1214,1180 @@ static void Halo_Dist_Dim_Batched( MPI_Comm comm, int kind, void * const x, int 
 }
 
 
-/* Dist (and the position update of Comm_Atoms for kind HALO_KIND_POS) */
-static void Halo_Dist( reax_system const * const system, mpi_datatypes * const mpi_data,
+/*****************************************************************************
+ * mgpu step 151: direct halo exchange (PUREMD_HALO_DIRECT=1, default off).
+ *
+ * The staged exchange fills the ghost region one dimension after the other
+ * (up to 3 stages, each with a host round trip; ghosts of edges and corners
+ * are forwarded). Here every ghost atom is filled from its owner in ONE round
+ * with all neighbor ranks. The setup of the ghost region stays staged, so the
+ * order of the ghost atoms and everything built on it is unchanged; after each
+ * setup the owner (rank, native index) and the periodic shift of every ghost
+ * are sent once through the same staged pattern on the host, and every rank
+ * tells the owners which of their atoms it holds. From then on:
+ *   pack   one kernel gathers the entries for all neighbor ranks (one segment
+ *          per rank) from the list of native indices hd_sidx
+ *   move   one message each way per neighbor rank (device or pinned host
+ *          buffers as PUREMD_HALO_CUDA_AWARE says), or no message at all for
+ *          neighbors on the same node with PUREMD_HALO_SHM=1 (see below)
+ *   unpack one kernel scatters all segments to the ghost slots hd_gidx
+ * Ghosts that are periodic images of this rank's own atoms are copied on the
+ * device (hd_self_*). Positions get the shift of the image: one addition per
+ * coordinate with the same operands as in the staged update, so the ghost
+ * values of every kind are bit for bit those of the staged exchange.
+ * Covered: the solver vectors (GPU_Halo_Dist), the position update
+ * (GPU_Halo_Positions) and the force collection (GPU_Halo_Coll_Forces). The
+ * collection runs the other way: every rank sends the forces on its ghost atoms
+ * to their owners, and one kernel adds, for every native atom, its contributions
+ * in a fixed order (neighbor ranks in the order of hd_rank, then this rank's own
+ * periodic images), so the result does not depend on timing. The order differs
+ * from the staged collection, where the contributions are added dimension by
+ * dimension: the forces agree to rounding, not bit for bit.
+ * PUREMD_HALO_DIRECT_COLL=0 keeps the staged force collection.
+ * PUREMD_HALO_DIRECT=2 does every exchange both ways and compares the ghost
+ * entries bit for bit, and the collected forces to rounding (test mode, slow).
+ *
+ * PUREMD_HALO_SHM=1 (needs PUREMD_HALO_DIRECT=1): hand-over between the GPUs of
+ * one node without the host. The ranks of a node share one block of host
+ * memory (MPI shared window) that every rank registers with its GPU. A rank
+ * packs into its part of the block, a one-thread kernel then publishes the
+ * number of the round (flag), a one-thread kernel waits for the flags of the
+ * neighbors, and the unpack kernel reads the neighbors' parts. All of it is
+ * queued on the caller's stream: no stream synchronization and no MPI call.
+ * Two buffers alternate (ring), so a part is written again only after the
+ * reader has posted the next round, which it queues after its unpack. The
+ * solver vectors, the positions and the forces have a flag, a counter and
+ * buffers of their own (channel), because they run on different streams. A wait that sees no
+ * flag for a very long time gives up and sets an error word that the host
+ * checks at the next exchange (no silent hang on a logic error).
+ * Measured stand-alone (dpp.cpp, steps/step151): on MI300A a round with 3
+ * neighbors takes 18 us against 85 us for the 2 stages with MPI on device
+ * buffers; on A100 with PCIe the shared memory is slower than CUDA-aware MPI.
+ *****************************************************************************/
+#define HD_MAXP (26)
+#define HD_NCH (3)
+#define HD_PAGE (4096)
+#define HD_ERR_OFF (512)
+#define HD_TAB_OFF (1024)
+#define HD_SPIN_CAP (1u << 28)
+#define HD_TR_HOST (0)
+#define HD_TR_DEV (1)
+#define HD_TR_SHM (2)
+
+static int hd_np = 0, hd_nshm = 0, hd_nself = 0, hd_nhost = 0;
+static int hd_rank[HD_MAXP], hd_tr[HD_MAXP], hd_soff[HD_MAXP + 1], hd_roff[HD_MAXP + 1];
+static int hd_poff[HD_MAXP], hd_pcoff[HD_MAXP], hd_pnode[HD_MAXP];
+static int hd_cm = 0;
+static void *hd_ca_atom = NULL, *hd_ca_ptr = NULL, *hd_ca_src = NULL;
+static size_t hd_ca_atom_size = 0, hd_ca_ptr_size = 0, hd_ca_src_size = 0;
+static void *hd_sidx = NULL, *hd_gidx = NULL, *hd_gsh = NULL;
+static void *hd_self_g = NULL, *hd_self_i = NULL, *hd_self_sh = NULL;
+static size_t hd_sidx_size = 0, hd_gidx_size = 0, hd_gsh_size = 0;
+static size_t hd_self_g_size = 0, hd_self_i_size = 0, hd_self_sh_size = 0;
+/* buffers of the MPI transport, one set per channel (0 solver vectors, 1 positions,
+ * 2 forces): a kernel queued on the stream of one channel may still read its buffer
+ * when the next exchange of another channel starts */
+static void *hd_dsbuf_c[3] = { NULL, NULL, NULL }, *hd_drbuf_c[3] = { NULL, NULL, NULL };
+static void *hd_hsbuf_c[3] = { NULL, NULL, NULL }, *hd_hrbuf_c[3] = { NULL, NULL, NULL };
+static size_t hd_dsbuf_size_c[3] = { 0, 0, 0 }, hd_drbuf_size_c[3] = { 0, 0, 0 };
+static size_t hd_hsbuf_size_c[3] = { 0, 0, 0 }, hd_hrbuf_size_c[3] = { 0, 0, 0 };
+/* shared memory of the ranks of this node */
+static MPI_Comm hd_ncomm = MPI_COMM_NULL;
+static MPI_Win hd_win = MPI_WIN_NULL;
+static char *hd_base = NULL, *hd_dbase = NULL;
+static size_t hd_rsize = 0, hd_bufb = 0;
+static int hd_cap = 0, hd_nme = -1, hd_nsz = 0, hd_block_ok = FALSE;
+static int hd_seq[HD_NCH];
+static hipStream_t hd_stream[HD_NCH];
+static int hd_stream_set[HD_NCH] = { FALSE, FALSE, FALSE };
+
+struct hd_segs
+{
+    char const *src[HD_MAXP];
+    int off[HD_MAXP + 1];
+    int np;
+};
+
+struct hd_flags
+{
+    volatile int *f[HD_MAXP];
+    int np;
+};
+
+
+GPU_GLOBAL void k_hd_unpack_real( real * const x, int const * const gidx, hd_segs sg )
+{
+    int p;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( j < sg.off[sg.np] )
+    {
+        p = 0;
+        while ( j >= sg.off[p + 1] )
+        {
+            ++p;
+        }
+        x[gidx[j]] = ((real const *) sg.src[p])[j - sg.off[p]];
+    }
+}
+
+
+GPU_GLOBAL void k_hd_unpack_rvec2( rvec2 * const x, int const * const gidx, hd_segs sg )
+{
+    int p;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( j < sg.off[sg.np] )
+    {
+        p = 0;
+        while ( j >= sg.off[p + 1] )
+        {
+            ++p;
+        }
+        real const * const b = ((real const *) sg.src[p]) + 2 * (size_t) (j - sg.off[p]);
+        x[gidx[j]][0] = b[0];
+        x[gidx[j]][1] = b[1];
+    }
+}
+
+
+/* positions: copy, then the shift of the periodic image (gsh: -1, 0 or 1 per
+ * dimension; one addition per coordinate, as in the staged update) */
+GPU_GLOBAL void k_hd_unpack_pos( reax_atom * const atoms, int const * const gidx,
+        int const * const gsh, hd_segs sg, real l0, real l1, real l2 )
+{
+    int p;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( j < sg.off[sg.np] )
+    {
+        p = 0;
+        while ( j >= sg.off[p + 1] )
+        {
+            ++p;
+        }
+        real const * const b = ((real const *) sg.src[p]) + 3 * (size_t) (j - sg.off[p]);
+        const int g = gidx[j];
+        atoms[g].x[0] = b[0];
+        atoms[g].x[1] = b[1];
+        atoms[g].x[2] = b[2];
+        if ( gsh[3 * j] != 0 )
+        {
+            atoms[g].x[0] += gsh[3 * j] * l0;
+        }
+        if ( gsh[3 * j + 1] != 0 )
+        {
+            atoms[g].x[1] += gsh[3 * j + 1] * l1;
+        }
+        if ( gsh[3 * j + 2] != 0 )
+        {
+            atoms[g].x[2] += gsh[3 * j + 2] * l2;
+        }
+    }
+}
+
+
+/* periodic images of this rank's own atoms */
+GPU_GLOBAL void k_hd_self_real( real * const x, int const * const sg, int const * const si, int k )
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( j < k )
+    {
+        x[sg[j]] = x[si[j]];
+    }
+}
+
+
+GPU_GLOBAL void k_hd_self_rvec2( rvec2 * const x, int const * const sg, int const * const si, int k )
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( j < k )
+    {
+        x[sg[j]][0] = x[si[j]][0];
+        x[sg[j]][1] = x[si[j]][1];
+    }
+}
+
+
+GPU_GLOBAL void k_hd_self_pos( reax_atom * const atoms, int const * const sg, int const * const si,
+        int const * const sh, int k, real l0, real l1, real l2 )
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( j < k )
+    {
+        const int g = sg[j], i = si[j];
+        atoms[g].x[0] = atoms[i].x[0];
+        atoms[g].x[1] = atoms[i].x[1];
+        atoms[g].x[2] = atoms[i].x[2];
+        if ( sh[3 * j] != 0 )
+        {
+            atoms[g].x[0] += sh[3 * j] * l0;
+        }
+        if ( sh[3 * j + 1] != 0 )
+        {
+            atoms[g].x[1] += sh[3 * j + 1] * l1;
+        }
+        if ( sh[3 * j + 2] != 0 )
+        {
+            atoms[g].x[2] += sh[3 * j + 2] * l2;
+        }
+    }
+}
+
+
+GPU_GLOBAL void k_hd_pack_rvec( rvec const * const f, rvec * const buf,
+        int const * const gidx, int k )
+{
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( j < k )
+    {
+        buf[j][0] = f[gidx[j]][0];
+        buf[j][1] = f[gidx[j]][1];
+        buf[j][2] = f[gidx[j]][2];
+    }
+}
+
+
+/* force collection: native atom ca_atom[i] gets its contributions ca_src[ca_ptr[i]..ca_ptr[i+1])
+ * in that order; an entry below the number of received entries is a position in the
+ * received segments, others are ghost slots of this rank (own periodic images) */
+GPU_GLOBAL void k_hd_coll_rvec( rvec * const f, int const * const ca_atom,
+        int const * const ca_ptr, int const * const ca_src, int m, hd_segs sg )
+{
+    int p, t, c;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i < m )
+    {
+        const int a = ca_atom[i];
+        const int ns = sg.off[sg.np];
+        real v0 = f[a][0], v1 = f[a][1], v2 = f[a][2];
+
+        for ( t = ca_ptr[i]; t < ca_ptr[i + 1]; ++t )
+        {
+            c = ca_src[t];
+            if ( c < ns )
+            {
+                p = 0;
+                while ( c >= sg.off[p + 1] )
+                {
+                    ++p;
+                }
+                real const * const b = ((real const *) sg.src[p]) + 3 * (size_t) (c - sg.off[p]);
+                v0 += b[0];
+                v1 += b[1];
+                v2 += b[2];
+            }
+            else
+            {
+                v0 += f[c - ns][0];
+                v1 += f[c - ns][1];
+                v2 += f[c - ns][2];
+            }
+        }
+        f[a][0] = v0;
+        f[a][1] = v1;
+        f[a][2] = v2;
+    }
+}
+
+
+/* shared memory: everything this rank packed before is visible, then the round number */
+GPU_GLOBAL void k_hd_post( volatile int * const flag, int v )
+{
+    if ( blockIdx.x == 0 && threadIdx.x == 0 )
+    {
+        __threadfence_system( );
+        *flag = v;
+    }
+}
+
+
+/* shared memory: until every neighbor on the node has published round v */
+GPU_GLOBAL void k_hd_wait( hd_flags fl, int v, volatile int * const err )
+{
+    if ( blockIdx.x == 0 && threadIdx.x == 0 )
+    {
+        unsigned int spins = 0;
+        int p = 0;
+
+        while ( p < fl.np )
+        {
+            if ( *(fl.f[p]) - v >= 0 )
+            {
+                ++p;
+            }
+            else if ( ++spins > HD_SPIN_CAP )
+            {
+                *err = 1;
+                break;
+            }
+        }
+        __threadfence_system( );
+    }
+}
+
+
+/* owner rank, owner's native index and periodic shift (3) of every atom, sent through
+ * the staged pattern on the host (5 ints per atom); returns FALSE if the lists do not fit */
+static int Halo_Direct_Tags( reax_system const * const system, mpi_datatypes * const mpi_data,
+        int * const tag )
+{
+    int d, k, j, c, dir, src, g, ok, ret, nreq;
+    int *sb[2], *rb[2];
+    MPI_Request req[4];
+    MPI_Comm const comm = mpi_data->comm_mesh3D;
+
+    ok = TRUE;
+    for ( j = 0; j < system->N; ++j )
+    {
+        tag[5 * j] = (j < system->n) ? system->my_rank : -1;
+        tag[5 * j + 1] = (j < system->n) ? j : -1;
+        tag[5 * j + 2] = 0;
+        tag[5 * j + 3] = 0;
+        tag[5 * j + 4] = 0;
+    }
+
+    for ( d = 0; d < 3; ++d )
+    {
+        if ( halo_self[2 * d] == TRUE )
+        {
+            /* as Halo_Self_Fill: ghosts of neighbor 2d+k from egress list 2d+1-k */
+            for ( k = 0; k < 2; ++k )
+            {
+                dir = 2 * d + k;
+                src = 2 * d + 1 - k;
+                if ( halo_rcnt[dir] != halo_scnt[src] )
+                {
+                    ok = FALSE;
+                    continue;
+                }
+                for ( j = 0; j < halo_scnt[src]; ++j )
+                {
+                    g = halo_rstr[dir] + j;
+                    for ( c = 0; c < 5; ++c )
+                    {
+                        tag[5 * g + c] = tag[5 * mpi_data->out_buffers[src].index[j] + c];
+                    }
+                    tag[5 * g + 2 + d] += system->my_nbrs[dir].prdc[d];
+                }
+            }
+            continue;
+        }
+
+        nreq = 0;
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            sb[k] = (int *) malloc( sizeof(int) * 5 * (halo_scnt[dir] + 1) );
+            rb[k] = (int *) malloc( sizeof(int) * 5 * (halo_rcnt[dir] + 1) );
+            for ( j = 0; j < halo_scnt[dir]; ++j )
+            {
+                for ( c = 0; c < 5; ++c )
+                {
+                    sb[k][5 * j + c] = tag[5 * mpi_data->out_buffers[dir].index[j] + c];
+                }
+            }
+            ret = MPI_Irecv( rb[k], 5 * halo_rcnt[dir], MPI_INT, halo_rank[dir],
+                    HALO_TAG + 48 + 2 * d + 1 - k, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            ret = MPI_Isend( sb[k], 5 * halo_scnt[dir], MPI_INT, halo_rank[dir],
+                    HALO_TAG + 48 + dir, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        ret = MPI_Waitall( nreq, req, MPI_STATUSES_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+        for ( k = 0; k < 2; ++k )
+        {
+            dir = 2 * d + k;
+            for ( j = 0; j < halo_rcnt[dir]; ++j )
+            {
+                g = halo_rstr[dir] + j;
+                for ( c = 0; c < 5; ++c )
+                {
+                    tag[5 * g + c] = rb[k][5 * j + c];
+                }
+                tag[5 * g + 2 + d] += system->my_nbrs[dir].prdc[d];
+            }
+            free( sb[k] );
+            free( rb[k] );
+        }
+    }
+
+    return ok;
+}
+
+
+/* (re)creates the shared block of the node for cap entries per buffer; returns FALSE
+ * if the block cannot be registered with the GPU */
+static int Halo_Direct_Shm_Block( int cap )
+{
+    char *mine;
+    MPI_Aint qsz;
+    int du;
+    size_t total;
+
+    if ( hd_win != MPI_WIN_NULL )
+    {
+        hipHostUnregister( hd_base );
+        hipGetLastError( );
+        MPI_Win_free( &hd_win );
+        hd_win = MPI_WIN_NULL;
+    }
+    hd_cap = cap;
+    hd_bufb = ((sizeof(rvec) * (size_t) cap + HD_PAGE - 1) / HD_PAGE) * HD_PAGE;
+    hd_rsize = HD_PAGE + 2 * HD_NCH * hd_bufb;
+    total = hd_rsize * hd_nsz;
+    MPI_Win_allocate_shared( (hd_nme == 0) ? (MPI_Aint) (total + HD_PAGE) : 0, 1, MPI_INFO_NULL,
+            hd_ncomm, &mine, &hd_win );
+    MPI_Win_shared_query( hd_win, 0, &qsz, &du, &hd_base );
+    hd_base = (char *) (((size_t) hd_base + HD_PAGE - 1) & ~((size_t) HD_PAGE - 1));
+    /* first touch by the owner: the pages of a rank on its own NUMA domain */
+    memset( hd_base + (size_t) hd_nme * hd_rsize, 0, hd_rsize );
+    MPI_Barrier( hd_ncomm );
+    memset( hd_seq, 0, sizeof(hd_seq) );
+    memset( hd_stream_set, 0, sizeof(hd_stream_set) );
+    hd_dbase = NULL;
+    if ( hipHostRegister( hd_base, total, hipHostRegisterMapped ) != hipSuccess
+            || hipHostGetDevicePointer( (void **) &hd_dbase, hd_base, 0 ) != hipSuccess
+            || hd_dbase == NULL )
+    {
+        hipGetLastError( );
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+
+/* direct lists of the current ghost region (called at the end of GPU_Halo_Setup by
+ * every rank; local_ok: this rank's staged lists are consistent) */
+static void Halo_Direct_Setup( reax_system const * const system,
+        control_params const * const control, mpi_datatypes * const mpi_data, int local_ok )
+{
+    static int printed = FALSE;
+    int i, j, p, r, g, ok, gok, ret, nreq, np, nall, S, R, need, gneed, me;
+    int *tag, *creq, *csnd, *fill, *hs, *hg, *hsh, *hself, *allp;
+    int *ctl;
+    MPI_Request *req;
+    MPI_Comm const comm = mpi_data->comm_mesh3D;
+    char const *e;
+
+    halo_direct_ok = FALSE;
+    if ( halo_direct < 0 )
+    {
+        e = getenv( "PUREMD_HALO_DIRECT" );
+        halo_direct = (e != NULL) ? atoi( e ) : 0;
+        if ( halo_direct < 0 || halo_direct > 2 )
+        {
+            halo_direct = 1;
+        }
+        e = getenv( "PUREMD_HALO_SHM" );
+        halo_direct_shm = (halo_direct != 0 && e != NULL && atoi( e ) != 0) ? 1 : 0;
+        e = getenv( "PUREMD_HALO_DIRECT_COLL" );
+        halo_direct_coll = (e == NULL || atoi( e ) != 0) ? 1 : 0;
+    }
+    if ( halo_direct == 0 )
+    {
+        return;
+    }
+
+    /* kernels queued by earlier exchanges may still read the lists replaced below */
+    hipDeviceSynchronize( );
+    hipCheckError( );
+
+    me = system->my_rank;
+    ok = local_ok;
+    tag = (int *) malloc( sizeof(int) * 5 * (system->N + 1) );
+    creq = (int *) calloc( control->nprocs, sizeof(int) );
+    csnd = (int *) calloc( control->nprocs, sizeof(int) );
+    fill = (int *) calloc( control->nprocs, sizeof(int) );
+    allp = (int *) malloc( sizeof(int) * control->nprocs );
+
+    /* every exchange below is done by all ranks whatever they find, so that no rank waits
+     * for a message; the verdict is taken together at the end */
+    if ( Halo_Direct_Tags( system, mpi_data, tag ) == FALSE )
+    {
+        ok = FALSE;
+    }
+    hd_nself = 0;
+    for ( g = system->n; g < system->N; ++g )
+    {
+        r = tag[5 * g];
+        if ( r < 0 || r >= control->nprocs || tag[5 * g + 1] < 0 )
+        {
+            ok = FALSE;
+            tag[5 * g] = me;
+            tag[5 * g + 1] = 0;
+            r = me;
+        }
+        if ( r == me )
+        {
+            ++hd_nself;
+        }
+        else
+        {
+            ++creq[r];
+        }
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm );
+    MPI_Alltoall( creq, 1, MPI_INT, csnd, 1, MPI_INT, comm );
+
+    /* neighbor ranks: those on this node first when they are served through shared memory */
+    nall = 0;
+    for ( j = 0; j < 2; ++j )
+    {
+        for ( r = 0; r < control->nprocs; ++r )
+        {
+            if ( r != me && (creq[r] > 0 || csnd[r] > 0) )
+            {
+                i = (halo_direct_shm == 1 && halo_node_of != NULL
+                        && halo_node_of[r] == halo_node_of[me]) ? 0 : 1;
+                if ( i == j )
+                {
+                    allp[nall++] = r;
+                }
+            }
+        }
+        if ( j == 0 )
+        {
+            hd_nshm = nall;
+        }
+    }
+    np = nall;
+
+    /* my requests to the owners (their native indices, in the order of my ghost slots), and
+     * theirs to me: the entries I pack for them */
+    S = 0;
+    R = 0;
+    for ( p = 0; p < np; ++p )
+    {
+        S += csnd[allp[p]];
+        R += creq[allp[p]];
+    }
+    hs = (int *) malloc( sizeof(int) * (S + 1) );
+    hg = (int *) malloc( sizeof(int) * (R + 1) );
+    hsh = (int *) malloc( sizeof(int) * 3 * (R + 1) );
+    hself = (int *) malloc( sizeof(int) * 5 * (hd_nself + 1) );
+    {
+        int * const hreq = (int *) malloc( sizeof(int) * (R + 1) );
+        int * const so = (int *) malloc( sizeof(int) * (np + 1) );
+        int * const ro = (int *) malloc( sizeof(int) * (np + 1) );
+        int ns = 0;
+
+        so[0] = 0;
+        ro[0] = 0;
+        for ( p = 0; p < np; ++p )
+        {
+            so[p + 1] = so[p] + csnd[allp[p]];
+            ro[p + 1] = ro[p] + creq[allp[p]];
+            fill[allp[p]] = ro[p];
+        }
+        for ( g = system->n; g < system->N; ++g )
+        {
+            r = tag[5 * g];
+            if ( r == me )
+            {
+                hself[ns] = g;
+                hself[hd_nself + ns] = tag[5 * g + 1];
+                hself[2 * hd_nself + 3 * ns] = tag[5 * g + 2];
+                hself[2 * hd_nself + 3 * ns + 1] = tag[5 * g + 3];
+                hself[2 * hd_nself + 3 * ns + 2] = tag[5 * g + 4];
+                ++ns;
+            }
+            else
+            {
+                j = fill[r]++;
+                hg[j] = g;
+                hreq[j] = tag[5 * g + 1];
+                hsh[3 * j] = tag[5 * g + 2];
+                hsh[3 * j + 1] = tag[5 * g + 3];
+                hsh[3 * j + 2] = tag[5 * g + 4];
+            }
+        }
+        req = (MPI_Request *) malloc( sizeof(MPI_Request) * (2 * np + 1) );
+        nreq = 0;
+        for ( p = 0; p < np; ++p )
+        {
+            ret = MPI_Irecv( hs + so[p], so[p + 1] - so[p], MPI_INT, allp[p], HALO_TAG + 60,
+                    comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        for ( p = 0; p < np; ++p )
+        {
+            ret = MPI_Isend( hreq + ro[p], ro[p + 1] - ro[p], MPI_INT, allp[p], HALO_TAG + 60,
+                    comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        ret = MPI_Waitall( nreq, req, MPI_STATUSES_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+        free( req );
+        free( hreq );
+
+        if ( np > HD_MAXP )
+        {
+            ok = FALSE;
+        }
+        hd_np = (np > HD_MAXP) ? 0 : np;
+        if ( hd_nshm > hd_np )
+        {
+            hd_nshm = hd_np;
+        }
+        hd_nhost = 0;
+        for ( p = 0; p < hd_np; ++p )
+        {
+            hd_rank[p] = allp[p];
+            hd_soff[p] = so[p];
+            hd_roff[p] = ro[p];
+            /* transport as for the staged exchange: 0 host buffers, 1 and 3 device buffers
+             * on the node, 2 device buffers everywhere */
+            hd_tr[p] = (p < hd_nshm) ? HD_TR_SHM
+                : ((halo_cuda_aware == 2 || (halo_cuda_aware >= 1 && halo_node_of != NULL
+                                && halo_node_of[allp[p]] == halo_node_of[me])) ? HD_TR_DEV : HD_TR_HOST);
+            if ( hd_tr[p] == HD_TR_HOST )
+            {
+                ++hd_nhost;
+            }
+        }
+        hd_soff[hd_np] = so[hd_np];
+        hd_roff[hd_np] = ro[hd_np];
+        free( so );
+        free( ro );
+    }
+    for ( j = 0; j < S && np <= HD_MAXP; ++j )
+    {
+        if ( hs[j] < 0 || hs[j] >= system->n )
+        {
+            ok = FALSE;
+            hs[j] = 0;
+        }
+    }
+
+    /* shared memory of the node: all ranks of the node take part */
+    if ( halo_direct_shm == 1 )
+    {
+        if ( hd_ncomm == MPI_COMM_NULL )
+        {
+            MPI_Comm_split_type( comm, MPI_COMM_TYPE_SHARED, me, MPI_INFO_NULL, &hd_ncomm );
+            MPI_Comm_rank( hd_ncomm, &hd_nme );
+            MPI_Comm_size( hd_ncomm, &hd_nsz );
+        }
+        /* every kernel that reads or writes the block has finished on every rank */
+        MPI_Barrier( hd_ncomm );
+        need = (hd_soff[hd_nshm] > hd_roff[hd_nshm]) ? hd_soff[hd_nshm] : hd_roff[hd_nshm];
+        MPI_Allreduce( &need, &gneed, 1, MPI_INT, MPI_MAX, hd_ncomm );
+        if ( hd_win == MPI_WIN_NULL || gneed > hd_cap )
+        {
+            hd_block_ok = Halo_Direct_Shm_Block( (int) (gneed * 1.25) + 1024 );
+        }
+        gok = hd_block_ok;
+        MPI_Allreduce( MPI_IN_PLACE, &gok, 1, MPI_INT, MPI_MIN, hd_ncomm );
+        if ( gok == TRUE )
+        {
+            MPI_Group gc, gn;
+
+            /* where my segment for each neighbor starts, for the neighbors to read */
+            ctl = (int *) (hd_base + (size_t) hd_nme * hd_rsize + HD_TAB_OFF);
+            ctl[0] = hd_nshm;
+            for ( p = 0; p < hd_nshm; ++p )
+            {
+                ctl[1 + 4 * p] = hd_rank[p];
+                ctl[2 + 4 * p] = hd_soff[p];
+                ctl[3 + 4 * p] = hd_soff[p + 1] - hd_soff[p];
+                ctl[4 + 4 * p] = hd_roff[p];
+            }
+            MPI_Barrier( hd_ncomm );
+            MPI_Comm_group( comm, &gc );
+            MPI_Comm_group( hd_ncomm, &gn );
+            for ( p = 0; p < hd_nshm; ++p )
+            {
+                MPI_Group_translate_ranks( gc, 1, &hd_rank[p], gn, &hd_pnode[p] );
+                hd_poff[p] = -1;
+                hd_pcoff[p] = -1;
+                if ( hd_pnode[p] != MPI_UNDEFINED )
+                {
+                    /* the neighbor's segment for me (Dist) and with my atoms' forces (Coll) */
+                    ctl = (int *) (hd_base + (size_t) hd_pnode[p] * hd_rsize + HD_TAB_OFF);
+                    for ( j = 0; j < ctl[0] && j < HD_MAXP; ++j )
+                    {
+                        if ( ctl[1 + 4 * j] == me && ctl[3 + 4 * j] == hd_roff[p + 1] - hd_roff[p] )
+                        {
+                            hd_poff[p] = ctl[2 + 4 * j];
+                            hd_pcoff[p] = ctl[4 + 4 * j];
+                        }
+                    }
+                }
+                if ( hd_poff[p] < 0 )
+                {
+                    gok = FALSE;
+                }
+            }
+            MPI_Group_free( &gc );
+            MPI_Group_free( &gn );
+        }
+        if ( gok == FALSE )
+        {
+            ok = FALSE;
+        }
+    }
+
+    /* force collection: the contributions of every native atom, received entries in the
+     * order of the neighbor ranks first, then this rank's own periodic images */
+    {
+        int * const cnt = (int *) calloc( system->n + 1, sizeof(int) );
+        int * const slot = (int *) malloc( sizeof(int) * (system->n + 1) );
+        int *ca, *cp, *cs, m;
+
+        for ( j = 0; j < hd_nself; ++j )
+        {
+            if ( hself[hd_nself + j] < 0 || hself[hd_nself + j] >= system->n )
+            {
+                ok = FALSE;
+                hself[hd_nself + j] = 0;
+            }
+        }
+        for ( j = 0; j < S && np <= HD_MAXP; ++j )
+        {
+            ++cnt[hs[j]];
+        }
+        for ( j = 0; j < hd_nself; ++j )
+        {
+            ++cnt[hself[hd_nself + j]];
+        }
+        m = 0;
+        for ( i = 0; i < system->n; ++i )
+        {
+            if ( cnt[i] > 0 )
+            {
+                ++m;
+            }
+        }
+        ca = (int *) malloc( sizeof(int) * (m + 1) );
+        cp = (int *) malloc( sizeof(int) * (m + 2) );
+        cs = (int *) malloc( sizeof(int) * (S + hd_nself + 1) );
+        m = 0;
+        cp[0] = 0;
+        for ( i = 0; i < system->n; ++i )
+        {
+            if ( cnt[i] > 0 )
+            {
+                ca[m] = i;
+                slot[i] = cp[m];
+                cp[m + 1] = cp[m] + cnt[i];
+                ++m;
+            }
+        }
+        for ( j = 0; j < S && np <= HD_MAXP; ++j )
+        {
+            cs[slot[hs[j]]++] = j;
+        }
+        for ( j = 0; j < hd_nself; ++j )
+        {
+            cs[slot[hself[hd_nself + j]]++] = ((np <= HD_MAXP) ? S : 0) + hself[j];
+        }
+        hd_cm = m;
+        Halo_Grow_Device( &hd_ca_atom, &hd_ca_atom_size, sizeof(int) * (m + 1) );
+        Halo_Grow_Device( &hd_ca_ptr, &hd_ca_ptr_size, sizeof(int) * (m + 2) );
+        Halo_Grow_Device( &hd_ca_src, &hd_ca_src_size, sizeof(int) * (S + hd_nself + 1) );
+        hipMemcpy( hd_ca_atom, ca, sizeof(int) * m, hipMemcpyHostToDevice );
+        hipMemcpy( hd_ca_ptr, cp, sizeof(int) * (m + 1), hipMemcpyHostToDevice );
+        hipMemcpy( hd_ca_src, cs, sizeof(int) * cp[m], hipMemcpyHostToDevice );
+        hipCheckError( );
+        free( cnt );
+        free( slot );
+        free( ca );
+        free( cp );
+        free( cs );
+    }
+
+    Halo_Grow_Device( &hd_sidx, &hd_sidx_size, sizeof(int) * (S + 1) );
+    Halo_Grow_Device( &hd_gidx, &hd_gidx_size, sizeof(int) * (R + 1) );
+    Halo_Grow_Device( &hd_gsh, &hd_gsh_size, sizeof(int) * 3 * (R + 1) );
+    Halo_Grow_Device( &hd_self_g, &hd_self_g_size, sizeof(int) * (hd_nself + 1) );
+    Halo_Grow_Device( &hd_self_i, &hd_self_i_size, sizeof(int) * (hd_nself + 1) );
+    Halo_Grow_Device( &hd_self_sh, &hd_self_sh_size, sizeof(int) * 3 * (hd_nself + 1) );
+    hipMemcpy( hd_sidx, hs, sizeof(int) * S, hipMemcpyHostToDevice );
+    hipMemcpy( hd_gidx, hg, sizeof(int) * R, hipMemcpyHostToDevice );
+    hipMemcpy( hd_gsh, hsh, sizeof(int) * 3 * R, hipMemcpyHostToDevice );
+    hipMemcpy( hd_self_g, hself, sizeof(int) * hd_nself, hipMemcpyHostToDevice );
+    hipMemcpy( hd_self_i, hself + hd_nself, sizeof(int) * hd_nself, hipMemcpyHostToDevice );
+    hipMemcpy( hd_self_sh, hself + 2 * hd_nself, sizeof(int) * 3 * hd_nself, hipMemcpyHostToDevice );
+    hipCheckError( );
+
+    MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm );
+    halo_direct_ok = ok;
+    if ( printed == FALSE && me == MASTER_NODE )
+    {
+        fprintf( stderr, "[INFO] direct halo exchange: %s (rank 0: %d neighbor rank(s), %d of them through shared memory, %d with host buffers)\n",
+                (ok == TRUE) ? "on" : "NOT possible, staged exchange used", hd_np, hd_nshm, hd_nhost );
+        printed = TRUE;
+    }
+
+    free( tag );
+    free( creq );
+    free( csnd );
+    free( fill );
+    free( allp );
+    free( hs );
+    free( hg );
+    free( hsh );
+    free( hself );
+}
+
+
+/* one direct round: the ghost entries of x (kind as in Halo_Dist) from their owners */
+static void Halo_Direct_Dist( reax_system const * const system, MPI_Comm comm, int kind,
+        void * const x, hipStream_t s, int block_size, size_t es )
+{
+    const int S = hd_soff[hd_np], R = hd_roff[hd_np];
+    const int S0 = hd_soff[hd_nshm], R0 = hd_roff[hd_nshm];
+    const int ch = (kind == HALO_KIND_POS) ? 1 : 0;
+    int p, k, seq, ring, nreq, ret;
+    char *me_ctl;
+    hd_segs sg;
+    hd_flags fl;
+    MPI_Request req[2 * HD_MAXP];
+    real const * const L = system->big_box.box_norms;
+
+    seq = 0;
+    ring = 0;
+
+    /* the exchanges of a channel are ordered by their stream (rounds through shared
+     * memory are numbered in the order of their kernels, and the buffers of the MPI
+     * transport are reused): one stream at a time */
+    if ( hd_stream_set[ch] == TRUE && hd_stream[ch] != s )
+    {
+        hipStreamSynchronize( hd_stream[ch] );
+    }
+    hd_stream[ch] = s;
+    hd_stream_set[ch] = TRUE;
+
+    if ( hd_nself > 0 )
+    {
+        k = (hd_nself + block_size - 1) / block_size;
+        if ( kind == HALO_KIND_REAL )
+        {
+            k_hd_self_real <<< k, block_size, 0, s >>>
+                ( (real *) x, (int *) hd_self_g, (int *) hd_self_i, hd_nself );
+        }
+        else if ( kind == HALO_KIND_RVEC2 )
+        {
+            k_hd_self_rvec2 <<< k, block_size, 0, s >>>
+                ( (rvec2 *) x, (int *) hd_self_g, (int *) hd_self_i, hd_nself );
+        }
+        else
+        {
+            k_hd_self_pos <<< k, block_size, 0, s >>>
+                ( (reax_atom *) x, (int *) hd_self_g, (int *) hd_self_i, (int *) hd_self_sh,
+                  hd_nself, L[0], L[1], L[2] );
+        }
+        hipCheckError( );
+    }
+
+    if ( hd_nshm > 0 )
+    {
+        me_ctl = hd_base + (size_t) hd_nme * hd_rsize;
+        if ( *((volatile int *) (me_ctl + HD_ERR_OFF)) != 0 )
+        {
+            fprintf( stderr, "[ERROR] p%d: direct halo exchange through shared memory: a neighbor never published its round\n",
+                    system->my_rank );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+        }
+        seq = ++hd_seq[ch];
+        ring = seq & 1;
+        me_ctl = hd_dbase + (size_t) hd_nme * hd_rsize;
+        if ( S0 > 0 )
+        {
+            char * const sb = me_ctl + HD_PAGE + (size_t) (2 * ch + ring) * hd_bufb;
+
+            k = (S0 + block_size - 1) / block_size;
+            if ( kind == HALO_KIND_REAL )
+            {
+                k_halo_pack_real <<< k, block_size, 0, s >>>
+                    ( (real *) x, (real *) sb, (int *) hd_sidx, S0 );
+            }
+            else if ( kind == HALO_KIND_RVEC2 )
+            {
+                k_halo_pack_rvec2 <<< k, block_size, 0, s >>>
+                    ( (rvec2 *) x, (rvec2 *) sb, (int *) hd_sidx, S0 );
+            }
+            else
+            {
+                k_halo_pack_pos <<< k, block_size, 0, s >>>
+                    ( (reax_atom *) x, (rvec *) sb, (int *) hd_sidx, S0 );
+            }
+        }
+        k_hd_post <<< 1, 32, 0, s >>> ( (volatile int *) (me_ctl + 64 * ch), seq );
+        hipCheckError( );
+    }
+
+    if ( hd_np > hd_nshm )
+    {
+        if ( es * (S - S0 + 1) > hd_dsbuf_size_c[ch] || es * (R - R0 + 1) > hd_drbuf_size_c[ch] )
+        {
+            /* kernels of this channel may still read the buffers that are replaced */
+            hipStreamSynchronize( s );
+        }
+        Halo_Grow_Device( &hd_dsbuf_c[ch], &hd_dsbuf_size_c[ch], es * (S - S0 + 1) );
+        Halo_Grow_Device( &hd_drbuf_c[ch], &hd_drbuf_size_c[ch], es * (R - R0 + 1) );
+        if ( S - S0 > 0 )
+        {
+            k = (S - S0 + block_size - 1) / block_size;
+            if ( kind == HALO_KIND_REAL )
+            {
+                k_halo_pack_real <<< k, block_size, 0, s >>>
+                    ( (real *) x, (real *) hd_dsbuf_c[ch], ((int *) hd_sidx) + S0, S - S0 );
+            }
+            else if ( kind == HALO_KIND_RVEC2 )
+            {
+                k_halo_pack_rvec2 <<< k, block_size, 0, s >>>
+                    ( (rvec2 *) x, (rvec2 *) hd_dsbuf_c[ch], ((int *) hd_sidx) + S0, S - S0 );
+            }
+            else
+            {
+                k_halo_pack_pos <<< k, block_size, 0, s >>>
+                    ( (reax_atom *) x, (rvec *) hd_dsbuf_c[ch], ((int *) hd_sidx) + S0, S - S0 );
+            }
+        }
+        if ( hd_nhost > 0 )
+        {
+            Halo_Grow_Host( &hd_hsbuf_c[ch], &hd_hsbuf_size_c[ch], es * (S - S0 + 1) );
+            Halo_Grow_Host( &hd_hrbuf_c[ch], &hd_hrbuf_size_c[ch], es * (R - R0 + 1) );
+            for ( p = hd_nshm; p < hd_np; ++p )
+            {
+                if ( hd_tr[p] == HD_TR_HOST && hd_soff[p + 1] > hd_soff[p] )
+                {
+                    hipMemcpyAsync( (char *) hd_hsbuf_c[ch] + es * (hd_soff[p] - S0),
+                            (char *) hd_dsbuf_c[ch] + es * (hd_soff[p] - S0),
+                            es * (hd_soff[p + 1] - hd_soff[p]), hipMemcpyDeviceToHost, s );
+                }
+            }
+        }
+        hipStreamSynchronize( s );
+        hipCheckError( );
+
+        nreq = 0;
+        for ( p = hd_nshm; p < hd_np; ++p )
+        {
+            ret = MPI_Irecv( ((hd_tr[p] == HD_TR_HOST) ? (char *) hd_hrbuf_c[ch] : (char *) hd_drbuf_c[ch])
+                    + es * (hd_roff[p] - R0), (int) (es * (hd_roff[p + 1] - hd_roff[p])), MPI_BYTE,
+                    hd_rank[p], HALO_TAG + 40, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        for ( p = hd_nshm; p < hd_np; ++p )
+        {
+            ret = MPI_Isend( ((hd_tr[p] == HD_TR_HOST) ? (char *) hd_hsbuf_c[ch] : (char *) hd_dsbuf_c[ch])
+                    + es * (hd_soff[p] - S0), (int) (es * (hd_soff[p + 1] - hd_soff[p])), MPI_BYTE,
+                    hd_rank[p], HALO_TAG + 40, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        ret = MPI_Waitall( nreq, req, MPI_STATUSES_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+        for ( p = hd_nshm; p < hd_np; ++p )
+        {
+            if ( hd_tr[p] == HD_TR_HOST && hd_roff[p + 1] > hd_roff[p] )
+            {
+                hipMemcpyAsync( (char *) hd_drbuf_c[ch] + es * (hd_roff[p] - R0),
+                        (char *) hd_hrbuf_c[ch] + es * (hd_roff[p] - R0),
+                        es * (hd_roff[p + 1] - hd_roff[p]), hipMemcpyHostToDevice, s );
+            }
+        }
+    }
+
+    if ( hd_nshm > 0 )
+    {
+        fl.np = hd_nshm;
+        for ( p = 0; p < hd_nshm; ++p )
+        {
+            fl.f[p] = (volatile int *) (hd_dbase + (size_t) hd_pnode[p] * hd_rsize + 64 * ch);
+        }
+        k_hd_wait <<< 1, 32, 0, s >>>
+            ( fl, seq, (volatile int *) (hd_dbase + (size_t) hd_nme * hd_rsize + HD_ERR_OFF) );
+        hipCheckError( );
+    }
+
+    if ( R > 0 )
+    {
+        sg.np = hd_np;
+        for ( p = 0; p < hd_np; ++p )
+        {
+            sg.off[p] = hd_roff[p];
+            sg.src[p] = (p < hd_nshm)
+                ? hd_dbase + (size_t) hd_pnode[p] * hd_rsize + HD_PAGE
+                    + (size_t) (2 * ch + ring) * hd_bufb + es * hd_poff[p]
+                : (char *) hd_drbuf_c[ch] + es * (hd_roff[p] - R0);
+        }
+        sg.off[hd_np] = R;
+        k = (R + block_size - 1) / block_size;
+        if ( kind == HALO_KIND_REAL )
+        {
+            k_hd_unpack_real <<< k, block_size, 0, s >>> ( (real *) x, (int *) hd_gidx, sg );
+        }
+        else if ( kind == HALO_KIND_RVEC2 )
+        {
+            k_hd_unpack_rvec2 <<< k, block_size, 0, s >>> ( (rvec2 *) x, (int *) hd_gidx, sg );
+        }
+        else
+        {
+            k_hd_unpack_pos <<< k, block_size, 0, s >>>
+                ( (reax_atom *) x, (int *) hd_gidx, (int *) hd_gsh, sg, L[0], L[1], L[2] );
+        }
+        hipCheckError( );
+    }
+}
+
+
+/* one direct round the other way: the forces on the ghost atoms to their owners */
+static void Halo_Direct_Coll_Forces( reax_system const * const system, MPI_Comm comm,
+        rvec * const f, hipStream_t s, int block_size )
+{
+    const int S = hd_soff[hd_np], R = hd_roff[hd_np];
+    const int S0 = hd_soff[hd_nshm], R0 = hd_roff[hd_nshm];
+    const int ch = 2;
+    const size_t es = sizeof(rvec);
+    int p, k, seq, ring, nreq, ret;
+    char *me_ctl;
+    hd_segs sg;
+    hd_flags fl;
+    MPI_Request req[2 * HD_MAXP];
+
+    seq = 0;
+    ring = 0;
+
+    if ( hd_stream_set[ch] == TRUE && hd_stream[ch] != s )
+    {
+        hipStreamSynchronize( hd_stream[ch] );
+    }
+    hd_stream[ch] = s;
+    hd_stream_set[ch] = TRUE;
+
+    if ( hd_nshm > 0 )
+    {
+        me_ctl = hd_base + (size_t) hd_nme * hd_rsize;
+        if ( *((volatile int *) (me_ctl + HD_ERR_OFF)) != 0 )
+        {
+            fprintf( stderr, "[ERROR] p%d: direct halo exchange through shared memory: a neighbor never published its round\n",
+                    system->my_rank );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+        }
+        seq = ++hd_seq[ch];
+        ring = seq & 1;
+        me_ctl = hd_dbase + (size_t) hd_nme * hd_rsize;
+        if ( R0 > 0 )
+        {
+            k = (R0 + block_size - 1) / block_size;
+            k_hd_pack_rvec <<< k, block_size, 0, s >>>
+                ( f, (rvec *) (me_ctl + HD_PAGE + (size_t) (2 * ch + ring) * hd_bufb),
+                  (int *) hd_gidx, R0 );
+        }
+        k_hd_post <<< 1, 32, 0, s >>> ( (volatile int *) (me_ctl + 64 * ch), seq );
+        hipCheckError( );
+    }
+
+    if ( hd_np > hd_nshm )
+    {
+        if ( es * (R - R0 + 1) > hd_dsbuf_size_c[ch] || es * (S - S0 + 1) > hd_drbuf_size_c[ch] )
+        {
+            hipStreamSynchronize( s );
+        }
+        Halo_Grow_Device( &hd_dsbuf_c[ch], &hd_dsbuf_size_c[ch], es * (R - R0 + 1) );
+        Halo_Grow_Device( &hd_drbuf_c[ch], &hd_drbuf_size_c[ch], es * (S - S0 + 1) );
+        if ( R - R0 > 0 )
+        {
+            k = (R - R0 + block_size - 1) / block_size;
+            k_hd_pack_rvec <<< k, block_size, 0, s >>>
+                ( f, (rvec *) hd_dsbuf_c[ch], ((int *) hd_gidx) + R0, R - R0 );
+        }
+        if ( hd_nhost > 0 )
+        {
+            Halo_Grow_Host( &hd_hsbuf_c[ch], &hd_hsbuf_size_c[ch], es * (R - R0 + 1) );
+            Halo_Grow_Host( &hd_hrbuf_c[ch], &hd_hrbuf_size_c[ch], es * (S - S0 + 1) );
+            for ( p = hd_nshm; p < hd_np; ++p )
+            {
+                if ( hd_tr[p] == HD_TR_HOST && hd_roff[p + 1] > hd_roff[p] )
+                {
+                    hipMemcpyAsync( (char *) hd_hsbuf_c[ch] + es * (hd_roff[p] - R0),
+                            (char *) hd_dsbuf_c[ch] + es * (hd_roff[p] - R0),
+                            es * (hd_roff[p + 1] - hd_roff[p]), hipMemcpyDeviceToHost, s );
+                }
+            }
+        }
+        hipStreamSynchronize( s );
+        hipCheckError( );
+
+        nreq = 0;
+        for ( p = hd_nshm; p < hd_np; ++p )
+        {
+            ret = MPI_Irecv( ((hd_tr[p] == HD_TR_HOST) ? (char *) hd_hrbuf_c[ch] : (char *) hd_drbuf_c[ch])
+                    + es * (hd_soff[p] - S0), (int) (es * (hd_soff[p + 1] - hd_soff[p])), MPI_BYTE,
+                    hd_rank[p], HALO_TAG + 41, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        for ( p = hd_nshm; p < hd_np; ++p )
+        {
+            ret = MPI_Isend( ((hd_tr[p] == HD_TR_HOST) ? (char *) hd_hsbuf_c[ch] : (char *) hd_dsbuf_c[ch])
+                    + es * (hd_roff[p] - R0), (int) (es * (hd_roff[p + 1] - hd_roff[p])), MPI_BYTE,
+                    hd_rank[p], HALO_TAG + 41, comm, &req[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        ret = MPI_Waitall( nreq, req, MPI_STATUSES_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+        for ( p = hd_nshm; p < hd_np; ++p )
+        {
+            if ( hd_tr[p] == HD_TR_HOST && hd_soff[p + 1] > hd_soff[p] )
+            {
+                hipMemcpyAsync( (char *) hd_drbuf_c[ch] + es * (hd_soff[p] - S0),
+                        (char *) hd_hrbuf_c[ch] + es * (hd_soff[p] - S0),
+                        es * (hd_soff[p + 1] - hd_soff[p]), hipMemcpyHostToDevice, s );
+            }
+        }
+    }
+
+    if ( hd_nshm > 0 )
+    {
+        fl.np = hd_nshm;
+        for ( p = 0; p < hd_nshm; ++p )
+        {
+            fl.f[p] = (volatile int *) (hd_dbase + (size_t) hd_pnode[p] * hd_rsize + 64 * ch);
+        }
+        k_hd_wait <<< 1, 32, 0, s >>>
+            ( fl, seq, (volatile int *) (hd_dbase + (size_t) hd_nme * hd_rsize + HD_ERR_OFF) );
+        hipCheckError( );
+    }
+
+    if ( hd_cm > 0 )
+    {
+        sg.np = hd_np;
+        for ( p = 0; p < hd_np; ++p )
+        {
+            sg.off[p] = hd_soff[p];
+            sg.src[p] = (p < hd_nshm)
+                ? hd_dbase + (size_t) hd_pnode[p] * hd_rsize + HD_PAGE
+                    + (size_t) (2 * ch + ring) * hd_bufb + es * hd_pcoff[p]
+                : (char *) hd_drbuf_c[ch] + es * (hd_soff[p] - S0);
+        }
+        sg.off[hd_np] = S;
+        k = (hd_cm + block_size - 1) / block_size;
+        k_hd_coll_rvec <<< k, block_size, 0, s >>>
+            ( f, (int *) hd_ca_atom, (int *) hd_ca_ptr, (int *) hd_ca_src, hd_cm, sg );
+        hipCheckError( );
+    }
+}
+
+
+/* Dist (and the position update of Comm_Atoms for kind HALO_KIND_POS), one
+ * dimension after the other */
+static void Halo_Dist_Staged( reax_system const * const system, mpi_datatypes * const mpi_data,
         int kind, void * const x, hipStream_t s, int block_size )
 {
     int d, k, dir, ret, nreq, blocks;
@@ -1364,6 +2551,73 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
 }
 
 
+/* Dist (and the position update of Comm_Atoms for kind HALO_KIND_POS): staged, or in
+ * one round with PUREMD_HALO_DIRECT=1. PUREMD_HALO_DIRECT=2 is the test mode: every
+ * exchange is done both ways and the ghost entries are compared bit for bit. */
+static void Halo_Dist( reax_system const * const system, mpi_datatypes * const mpi_data,
+        int kind, void * const x, hipStream_t s, int block_size )
+{
+    static long checked[3] = { 0, 0, 0 }, differ = 0;
+    static char *h1 = NULL, *h2 = NULL;
+    static size_t h_size = 0;
+    const size_t es = (kind == HALO_KIND_REAL) ? sizeof(real)
+        : ((kind == HALO_KIND_RVEC2) ? sizeof(rvec2) : sizeof(rvec));
+    const size_t ex = (kind == HALO_KIND_POS) ? sizeof(reax_atom) : es;
+    const int ng = system->N - system->n;
+    int j, bad;
+
+    if ( halo_direct_ok == FALSE )
+    {
+        Halo_Dist_Staged( system, mpi_data, kind, x, s, block_size );
+        return;
+    }
+
+    Halo_Direct_Dist( system, mpi_data->comm_mesh3D, kind, x, s, block_size, es );
+    if ( halo_direct != 2 )
+    {
+        return;
+    }
+
+    if ( ex * (ng + 1) > h_size )
+    {
+        h_size = ex * (ng + 1) * 5 / 4;
+        h1 = (char *) realloc( h1, h_size );
+        h2 = (char *) realloc( h2, h_size );
+    }
+    /* copies on the stream of the kernels, so that they are ordered with them */
+    hipMemcpyAsync( h1, (char *) x + ex * system->n, ex * ng, hipMemcpyDeviceToHost, s );
+    hipStreamSynchronize( s );
+    Halo_Dist_Staged( system, mpi_data, kind, x, s, block_size );
+    hipMemcpyAsync( h2, (char *) x + ex * system->n, ex * ng, hipMemcpyDeviceToHost, s );
+    hipStreamSynchronize( s );
+    hipCheckError( );
+    bad = 0;
+    for ( j = 0; j < ng; ++j )
+    {
+        if ( memcmp( h1 + ex * j, h2 + ex * j, ex ) != 0 )
+        {
+            ++bad;
+        }
+    }
+    ++checked[kind];
+    if ( bad > 0 )
+    {
+        if ( differ < 20 )
+        {
+            fprintf( stderr, "[WARNING] p%d: direct halo exchange: %d of %d ghost entries differ from the staged exchange (kind %d)\n",
+                    system->my_rank, bad, ng, kind );
+        }
+        differ += bad;
+    }
+    if ( kind == HALO_KIND_POS && (checked[kind] == 1 || checked[kind] % 500 == 0) )
+    {
+        fprintf( stderr, "[INFO] p%d: direct halo exchange compared with the staged one: %ld solver vector and %ld position exchanges, %ld ghost entries differ\n",
+                system->my_rank, checked[HALO_KIND_REAL] + checked[HALO_KIND_RVEC2],
+                checked[HALO_KIND_POS], differ );
+    }
+}
+
+
 /* Dist of a solver vector (REAL_PTR_TYPE or RVEC2_PTR_TYPE) on the device.
  *
  * returns: TRUE if the ghost entries were filled */
@@ -1421,7 +2675,7 @@ extern "C" int GPU_Halo_Positions( reax_system * const system,
 /* Coll of the force vector on the device (same order of additions as Coll)
  *
  * returns: TRUE if the ghost forces were folded into their owners */
-extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
+static int Halo_Coll_Forces_Staged( reax_system const * const system,
         mpi_datatypes * const mpi_data, rvec * const f, int block_size,
         hipStream_t s )
 {
@@ -1429,11 +2683,6 @@ extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
     size_t const es = sizeof(rvec);
     MPI_Request req[4];
     MPI_Comm const comm = mpi_data->comm_mesh3D;
-
-    if ( gpu_halo_ok == FALSE )
-    {
-        return FALSE;
-    }
 
     for ( d = 2; d >= 0; --d )
     {
@@ -1554,6 +2803,87 @@ extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
 }
 
 
+/* Coll of the force vector on the device: staged (same order of additions as Coll), or
+ * in one round with PUREMD_HALO_DIRECT=1 (fixed order, see Halo_Direct_Setup). With
+ * PUREMD_HALO_DIRECT=2 both are done and the collected forces are compared.
+ *
+ * returns: TRUE if the ghost forces were folded into their owners */
+extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
+        mpi_datatypes * const mpi_data, rvec * const f, int block_size,
+        hipStream_t s )
+{
+    static void *dsave = NULL;
+    static size_t dsave_size = 0, h_size = 0;
+    static real *h1 = NULL, *h2 = NULL;
+    static long checked = 0;
+    static double worst = 0.0;
+    double dmax, fmax, t;
+    int j;
+
+    if ( gpu_halo_ok == FALSE )
+    {
+        return FALSE;
+    }
+    if ( halo_direct_ok == FALSE || halo_direct_coll == 0 )
+    {
+        return Halo_Coll_Forces_Staged( system, mpi_data, f, block_size, s );
+    }
+    if ( halo_direct != 2 )
+    {
+        Halo_Direct_Coll_Forces( system, mpi_data->comm_mesh3D, f, s, block_size );
+        return TRUE;
+    }
+
+    /* test mode: direct, then staged from the same input */
+    Halo_Grow_Device( &dsave, &dsave_size, sizeof(rvec) * (system->N + 1) );
+    if ( sizeof(rvec) * (system->n + 1) > h_size )
+    {
+        h_size = sizeof(rvec) * (system->n + 1) * 5 / 4;
+        h1 = (real *) realloc( h1, h_size );
+        h2 = (real *) realloc( h2, h_size );
+    }
+    /* all copies on the stream of the kernels, so that they are ordered with them (a
+     * blocking device to device copy was seen to overlap the kernels launched after it) */
+    hipMemcpyAsync( dsave, f, sizeof(rvec) * system->N, hipMemcpyDeviceToDevice, s );
+    Halo_Direct_Coll_Forces( system, mpi_data->comm_mesh3D, f, s, block_size );
+    hipMemcpyAsync( h1, f, sizeof(rvec) * system->n, hipMemcpyDeviceToHost, s );
+    hipMemcpyAsync( f, dsave, sizeof(rvec) * system->N, hipMemcpyDeviceToDevice, s );
+    hipStreamSynchronize( s );
+    Halo_Coll_Forces_Staged( system, mpi_data, f, block_size, s );
+    hipMemcpyAsync( h2, f, sizeof(rvec) * system->n, hipMemcpyDeviceToHost, s );
+    hipStreamSynchronize( s );
+    hipCheckError( );
+    dmax = 0.0;
+    fmax = 0.0;
+    for ( j = 0; j < 3 * system->n; ++j )
+    {
+        t = fabs( h1[j] - h2[j] );
+        if ( !(t <= dmax) )
+        {
+            dmax = t;
+        }
+        t = fabs( h2[j] );
+        if ( t > fmax )
+        {
+            fmax = t;
+        }
+    }
+    t = (fmax > 0.0) ? dmax / fmax : dmax;
+    if ( !(t <= worst) )
+    {
+        worst = t;
+    }
+    ++checked;
+    if ( checked == 1 || checked % 500 == 0 || !(t <= 1.0e-10) )
+    {
+        fprintf( stderr, "[%s] p%d: direct force collection compared with the staged one: %ld collections, largest difference so far %.3e of the largest force component (this one: %.3e)\n",
+                (t <= 1.0e-10) ? "INFO" : "WARNING", system->my_rank, checked, worst, t );
+    }
+
+    return TRUE;
+}
+
+
 /*****************************************************************************
  * mgpu step 2b: ghost -> native map for the FSAI pattern with several ranks.
  * Ghosts that are periodic images of this rank's own atoms (dimensions with
@@ -1645,6 +2975,15 @@ extern "C" void GPU_Fsai_Src_Setup( reax_system const * const system,
 /*****************************************************************************
  * mgpu step 3a: halo Coll of an rvec2 vector (FSAI across ranks) and the switch.
  *****************************************************************************/
+/* mgpu step 151: PUREMD_FSAI_XRANK=2 keeps the same preconditioner with one halo exchange
+ * per application instead of two. The rows of G of the ghost atoms next to the native
+ * atoms are built on this rank too (from the positions, like the native rows), so after
+ * the Dist of r the products t = G r of those rows are computed here and p = G^T t of the
+ * native atoms needs no Coll. A ghost row that reaches a native atom needs atoms up to
+ * 2 fsai_rcut outside the domain, which the halo (at least nonb_cut deep) must cover:
+ * otherwise the switch falls back to 1.
+ * Value of gpu_fsai_xr: FALSE (factor of the native block only), TRUE (Dist of r and
+ * Coll of p, the default with several ranks), 2 (ghost rows). */
 int gpu_fsai_xr = FALSE;
 
 
@@ -1656,10 +2995,19 @@ extern "C" int GPU_Fsai_Cross_Rank( control_params const * const control )
     if ( enabled < 0 )
     {
         e = getenv( "PUREMD_FSAI_XRANK" );
-        enabled = (e == NULL || atoi( e ) != 0) ? 1 : 0;
+        enabled = (e == NULL) ? 1 : atoi( e );
+        if ( enabled != 0 && enabled != 2 )
+        {
+            enabled = 1;
+        }
+        if ( enabled == 2 && 2.0 * control->fsai_rcut > control->nonb_cut )
+        {
+            fprintf( stderr, "[WARNING] PUREMD_FSAI_XRANK=2 needs 2 fsai_rcut <= nonb_cut: using 1\n" );
+            enabled = 1;
+        }
     }
 
-    return (enabled == 1 && control->nprocs > 1 && gpu_halo_ok == TRUE) ? TRUE : FALSE;
+    return (enabled != 0 && control->nprocs > 1 && gpu_halo_ok == TRUE) ? enabled : FALSE;
 }
 
 
