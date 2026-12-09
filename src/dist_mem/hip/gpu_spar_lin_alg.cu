@@ -2894,6 +2894,9 @@ static real cg_chain_xsum[2] = { 0.0, 0.0 };
 static int cg_chain_xsum_ok = FALSE;
 /* the sums are over all ranks already (Dual_CG_Chained_Shm) */
 static int cg_chain_xsum_global = FALSE;
+/* relative residuals |D^{-1} r| / |b| of the two systems for the solution that the last
+ * GPU_dual_CG call returned (diagnostic, GPU_Dual_CG_Last_Res) */
+static real cg_last_res[2] = { -1.0, -1.0 };
 
 
 /* step 55: FSAI preconditioned dual CG without a host round trip inside an
@@ -3040,6 +3043,8 @@ static int Dual_CG_Chained( reax_system const * const system,
     }
 
     cg_chain_pred = (need >= 0) ? need : done;
+    cg_last_res[0] = SQRT( h_cgs[2 + CGS_W * done + 4] ) / SQRT( h_cgs[0] );
+    cg_last_res[1] = SQRT( h_cgs[2 + CGS_W * done + 5] ) / SQRT( h_cgs[1] );
 
     /* x after the last queued update */
     cg_chain_xsum[0] = h_cgs[2 + CGS_W * done + 6];
@@ -3276,6 +3281,8 @@ static int Dual_CG_Chained_Shm( reax_system const * const system,
     }
 
     cg_chain_pred = (need >= 0) ? need : done;
+    cg_last_res[0] = SQRT( h_cgs[2 + CGS_W * done + 4] ) / SQRT( h_cgs[0] );
+    cg_last_res[1] = SQRT( h_cgs[2 + CGS_W * done + 5] ) / SQRT( h_cgs[1] );
 
     /* x after the last queued update, summed over all ranks */
     cg_chain_xsum[0] = h_cgs[2 + CGS_W * done + 6];
@@ -3708,6 +3715,68 @@ static int Dual_CG_SR( reax_system const * const system,
 }
 
 
+/* Diagnostic (PUREMD_QCHECK): continues the solve of the last GPU_dual_CG call from x
+ * down to the tolerance tol and copies the solution of the native atoms to xt
+ * (host, system->n entries). x, the queue depth of the chained solvers and the
+ * sums of the last solve are left as they were, so the run goes on as without
+ * the check.
+ *
+ * returns: number of iterations of the continued solve */
+int GPU_Dual_CG_Tight( reax_system const * const system,
+        control_params const * const control,
+        simulation_data * const data, storage * const workspace,
+        sparse_matrix const * const H, rvec2 const * const b, real tol,
+        rvec2 * const x, rvec2 * const xt, mpi_datatypes * const mpi_data,
+        hipStream_t s )
+{
+    static rvec2 *xs = NULL;
+    static int xs_cap = 0;
+    const int pred = cg_chain_pred;
+    const real res0 = cg_last_res[0], res1 = cg_last_res[1];
+    int it;
+
+    if ( xs_cap < system->N )
+    {
+        hipStreamSynchronize( s );
+        if ( xs != NULL )
+        {
+            hipFree( xs );
+        }
+        xs_cap = (int) (system->N * 1.2) + 1;
+        hipMalloc( (void **) &xs, sizeof(rvec2) * xs_cap );
+        hipCheckError( );
+    }
+
+    sHipMemcpyAsync( xs, x, sizeof(rvec2) * system->N, hipMemcpyDeviceToDevice,
+            s, __FILE__, __LINE__ );
+
+    it = GPU_dual_CG( system, control, data, workspace, H, b, tol, x, mpi_data, FALSE, s );
+
+    sHipMemcpyAsync( xt, x, sizeof(rvec2) * system->n, hipMemcpyDeviceToHost,
+            s, __FILE__, __LINE__ );
+    sHipMemcpyAsync( x, xs, sizeof(rvec2) * system->N, hipMemcpyDeviceToDevice,
+            s, __FILE__, __LINE__ );
+    hipStreamSynchronize( s );
+
+    cg_chain_pred = pred;
+    cg_last_res[0] = res0;
+    cg_last_res[1] = res1;
+    cg_chain_xsum_ok = FALSE;
+    cg_chain_xsum_global = FALSE;
+
+    return it;
+}
+
+
+/* Diagnostic: relative residuals |D^{-1} r| / |b| of the two systems for the solution
+ * of the last GPU_dual_CG call (negative: not set by the solver that ran) */
+void GPU_Dual_CG_Last_Res( real * const res )
+{
+    res[0] = cg_last_res[0];
+    res[1] = cg_last_res[1];
+}
+
+
 /* Sums of the entries of the solution of the last GPU_dual_CG call, if that
  * solve returned them with its scalars (chained solver); they are handed out
  * once.
@@ -3936,6 +4005,11 @@ int GPU_dual_CG( reax_system const * const system,
         Update_Timing_Info( &time, &data->timing.cm_solver_vector_ops );
 #endif
     }
+
+    /* (with FSAI both systems stop together; otherwise the system that goes on alone
+     * below is reported as it was here) */
+    cg_last_res[0] = r_norm[0] / b_norm[0];
+    cg_last_res[1] = r_norm[1] / b_norm[1];
 
     if ( r_norm[0] / b_norm[0] > tol && r_norm[1] / b_norm[1] <= tol )
     {

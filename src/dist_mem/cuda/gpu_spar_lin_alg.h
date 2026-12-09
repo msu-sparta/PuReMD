@@ -42,6 +42,13 @@ int GPU_dual_CG( reax_system const * const, control_params const * const,
 
 int GPU_Dual_CG_X_Sum( real * const );
 
+void GPU_Dual_CG_Last_Res( real * const );
+
+int GPU_Dual_CG_Tight( reax_system const * const, control_params const * const,
+        simulation_data * const, storage * const,
+        sparse_matrix const * const, rvec2 const * const, real,
+        rvec2 * const, rvec2 * const, mpi_datatypes * const, cudaStream_t );
+
 int GPU_CG( reax_system const * const, control_params const * const,
         simulation_data * const, storage * const,
         sparse_matrix const * const, real const * const, real,

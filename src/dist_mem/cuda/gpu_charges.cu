@@ -737,6 +737,76 @@ static void Calculate_Charges_ACKS2( reax_system const * const system,
 }
 
 
+#if defined(DUAL_SOLVER)
+/* see PUREMD_QCHECK in QEq */
+static void Charge_Check_QEq( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data, int iters,
+        real tol, cudaStream_t s )
+{
+    int i, it, ret;
+    real u, d, loc[2], glob[2], st[2], gt[2], mx, gmx, res[2];
+    reax_atom *at;
+    rvec2 *xt;
+
+    GPU_Dual_CG_Last_Res( res );
+    at = (reax_atom *) malloc( sizeof(reax_atom) * (system->n + 1) );
+    xt = (rvec2 *) malloc( sizeof(rvec2) * (system->n + 1) );
+    if ( at == NULL || xt == NULL )
+    {
+        fprintf( stderr, "[ERROR] p%d: PUREMD_QCHECK: no memory\n", system->my_rank );
+        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
+    }
+
+    /* charges of this step */
+    sCudaMemcpyAsync( at, system->d_my_atoms, sizeof(reax_atom) * system->n,
+            cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+    cudaStreamSynchronize( s );
+
+    it = GPU_Dual_CG_Tight( system, control, data, workspace,
+            &workspace->d_workspace->H, workspace->d_workspace->b, tol,
+            workspace->d_workspace->x, xt, mpi_data, s );
+
+    loc[0] = 0.0;
+    loc[1] = 0.0;
+    for ( i = 0; i < system->n; ++i )
+    {
+        loc[0] += xt[i][0];
+        loc[1] += xt[i][1];
+    }
+    ret = MPI_Allreduce( loc, glob, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
+    Check_MPI_Error( ret, __FILE__, __LINE__ );
+    u = glob[0] / glob[1];
+
+    st[0] = 0.0;
+    st[1] = (real) system->n;
+    mx = 0.0;
+    for ( i = 0; i < system->n; ++i )
+    {
+        d = at[i].q - (xt[i][0] - u * xt[i][1]);
+        st[0] += d * d;
+        if ( FABS( d ) > mx )
+        {
+            mx = FABS( d );
+        }
+    }
+    ret = MPI_Allreduce( st, gt, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
+    Check_MPI_Error( ret, __FILE__, __LINE__ );
+    ret = MPI_Allreduce( &mx, &gmx, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+    Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+    if ( system->my_rank == MASTER_NODE )
+    {
+        fprintf( stderr, "[INFO] QCHECK step %d: %d iterations, charges against the solve continued to %.0e (%d more): rms difference %.3e, largest %.3e (e); residuals at the stop %.3e %.3e\n",
+                data->step, iters, tol, it, SQRT( gt[0] / gt[1] ), gmx, res[0], res[1] );
+    }
+
+    free( xt );
+    free( at );
+}
+#endif
+
+
 /* Main driver method for QEq kernel
  *  1) init / setup routines for preconditioning of linear solver
  *  2) compute preconditioner
@@ -888,6 +958,32 @@ void QEq( reax_system const * const system, control_params const * const control
 
 #if defined(LOG_PERFORMANCE)
     data->timing.cm_solver_iters += iters;
+#endif
+
+#if defined(DUAL_SOLVER)
+    /* diagnostic, off by default: PUREMD_QCHECK=<k> compares the charges of every
+     * k-th step with those of the same solve continued to the tolerance
+     * PUREMD_QCHECK_TOL (default 1e-12); the run itself is not changed */
+    {
+        static int qcheck = -1;
+        static real qcheck_tol = 1.0e-12;
+
+        if ( qcheck < 0 )
+        {
+            char const * const e = getenv( "PUREMD_QCHECK" );
+            char const * const e2 = getenv( "PUREMD_QCHECK_TOL" );
+
+            qcheck = (e != NULL && atoi( e ) > 0) ? atoi( e ) : 0;
+            if ( e2 != NULL && atof( e2 ) > 0.0 )
+            {
+                qcheck_tol = atof( e2 );
+            }
+        }
+        if ( qcheck > 0 && control->cm_solver_type == CG_S && data->step % qcheck == 0 )
+        {
+            Charge_Check_QEq( system, control, data, workspace, mpi_data, iters, qcheck_tol, s );
+        }
+    }
 #endif
 }
 

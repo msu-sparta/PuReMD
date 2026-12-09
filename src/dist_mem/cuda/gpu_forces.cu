@@ -3581,6 +3581,18 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 gpu_fsai_xr = GPU_Fsai_Cross_Rank( control );
                 /* mgpu step 151: with gpu_fsai_xr == 2 also the rows of the ghost atoms */
                 const int fsai_rows = (gpu_fsai_xr == 2) ? system->N : system->n;
+                /* diagnostic, off by default: PUREMD_FSAI_ORDER=1 orders the pattern of a
+                 * single rank by the original atom ids, as it is ordered with several
+                 * ranks. The factor depends on the order of the atoms, so only then a run
+                 * on one rank and a run on several ranks have the same preconditioner. */
+                static int fsai_id_order = -1;
+                if ( fsai_id_order < 0 ) {
+                    char const * const eo = getenv( "PUREMD_FSAI_ORDER" );
+                    fsai_id_order = (eo != NULL && atoi( eo ) == 1 && control->nprocs == 1) ? 1 : 0;
+                    if ( fsai_id_order == 1 ) {
+                        fprintf( stderr, "[INFO] FSAI pattern ordered by the original atom ids (PUREMD_FSAI_ORDER=1)\n" );
+                    }
+                }
 
                 sCudaCheckMalloc( (void **) &gpu_fsai_col, &fsai_col_size,
                         sizeof(int) * (size_t) FSAI_KMAX * fsai_rows, __FILE__, __LINE__ );
@@ -3596,7 +3608,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                       : ((gpu_fsai_xr != FALSE) ? NULL
                       : ((gpu_fsai_src_ok == TRUE) ? gpu_fsai_src : NULL)),
                       control->fsai_rcut, control->nonb_cut, gpu_fsai_K, gpu_fsai_col, gpu_fsai_val,
-                      fsai_rows, (gpu_fsai_xr != FALSE) ? 1 : 0,
+                      fsai_rows, (gpu_fsai_xr != FALSE || fsai_id_order == 1) ? 1 : 0,
                       (gpu_fsai_xr == 2) ? system->n : 0, system->my_box,
                       control->fsai_rcut + (control->vlist_cut - control->nonb_cut) );
                 cudaCheckError( );
