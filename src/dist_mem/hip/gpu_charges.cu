@@ -46,6 +46,15 @@ extern int *gpu_ghost_src;
 extern int gpu_ghost_src_ok;
 /* several ranks: device halo exchange usable (gpu_copy.cu) */
 extern int gpu_halo_ok;
+/* mgpu step 151 (PUREMD_QEQ_GHOST_X, see gpu_spar_lin_alg.cu) */
+extern int gpu_qeq_gx_x0;
+extern int gpu_qeq_gx_final;
+extern int gpu_qeq_gx_cnt;
+/* solves after a setup of the ghost region before the history of a ghost atom holds all
+ * the solutions the extrapolation reads, and the window after which the initial guess is
+ * exchanged again for that many solves */
+#define GX_NEED (4)
+#define GX_WIN (64)
 
 
 //TODO: move k_jacob and jacboi to gpu_lin_alg.cu
@@ -316,19 +325,116 @@ void Sort_Matrix_Rows( sparse_matrix * const A, storage * const workspace,
 }
 
 
+/* PUREMD_QEQ_GHOST_X=2: the exchange of x that mode 1 skips is done here, the ghost
+ * entries are compared with what this rank holds, and the local values are kept (the run
+ * goes on as with mode 1). which: 0 initial guess, 1 solution */
+static void Ghost_X_Check( reax_system const * const system,
+        control_params const * const control, storage const * const workspace,
+        mpi_datatypes * const mpi_data, int which, hipStream_t s )
+{
+    static void *h_loc = NULL, *h_ref = NULL;
+    static size_t loc_size = 0, ref_size = 0;
+    static double stat[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    static int calls = 0;
+    const int ng = system->N - system->n;
+    int i, ret;
+    double d, all[6];
+    rvec2 *loc, *ref;
+
+    if ( ng > 0 )
+    {
+        sHipHostMallocCheck( &h_loc, &loc_size, sizeof(rvec2) * ng,
+                hipHostMallocNumaUser | hipHostMallocPortable, TRUE, SAFE_ZONE, __FILE__, __LINE__ );
+        sHipHostMallocCheck( &h_ref, &ref_size, sizeof(rvec2) * ng,
+                hipHostMallocNumaUser | hipHostMallocPortable, TRUE, SAFE_ZONE, __FILE__, __LINE__ );
+        sHipMemcpyAsync( h_loc, &workspace->d_workspace->x[system->n], sizeof(rvec2) * ng,
+                hipMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+    }
+    GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->x, RVEC2_PTR_TYPE,
+            control->gpu_block_size, s );
+    if ( ng > 0 )
+    {
+        sHipMemcpyAsync( h_ref, &workspace->d_workspace->x[system->n], sizeof(rvec2) * ng,
+                hipMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+        sHipMemcpyAsync( &workspace->d_workspace->x[system->n], h_loc, sizeof(rvec2) * ng,
+                hipMemcpyHostToDevice, s, __FILE__, __LINE__ );
+        hipStreamSynchronize( s );
+
+        loc = (rvec2 *) h_loc;
+        ref = (rvec2 *) h_ref;
+        /* stat: entries compared, entries that differ, largest difference; per kind */
+        for ( i = 0; i < ng; ++i )
+        {
+            d = FABS( loc[i][0] - ref[i][0] );
+            if ( FABS( loc[i][1] - ref[i][1] ) > d )
+            {
+                d = FABS( loc[i][1] - ref[i][1] );
+            }
+            stat[which] += 1.0;
+            if ( d != 0.0 )
+            {
+                stat[2 + which] += 1.0;
+            }
+            if ( d > stat[4 + which] )
+            {
+                stat[4 + which] = d;
+            }
+        }
+    }
+
+    if ( which == 1 )
+    {
+        ++calls;
+        if ( calls <= 4 || calls % 250 == 0 )
+        {
+            ret = MPI_Allreduce( stat, all, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            ret = MPI_Allreduce( &stat[4], &all[4], 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            if ( system->my_rank == MASTER_NODE )
+            {
+                fprintf( stderr, "[INFO] QEQ_GHOST_X test after %d solves: ghost entries of the initial guess compared %.0f, differing %.0f, largest difference %.3e; of the solution compared %.0f, differing %.0f, largest difference %.3e\n",
+                        calls, all[0], all[2], all[4], all[1], all[3], all[5] );
+            }
+        }
+    }
+}
+
+
 static void Spline_Extrapolate_Charges_QEq( reax_system const * const system,
         control_params const * const control,
         simulation_data const * const data,
         storage const * const workspace,
-        mpi_datatypes const * const mpi_data, hipStream_t s )
+        mpi_datatypes * const mpi_data, hipStream_t s )
 {
-    k_spline_extrapolate_charges_qeq <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+    int nx;
+
+    /* mgpu step 151 (PUREMD_QEQ_GHOST_X): once the history of the ghost atoms holds the
+     * last solutions, their initial guess is extrapolated here like that of the native
+     * atoms and the solver does not exchange x before its first product */
+    nx = system->n;
+    gpu_qeq_gx_x0 = FALSE;
+    if ( control->nprocs > 1 && GPU_QEq_Ghost_X( system, control ) != 0
+            && gpu_halo_ok == TRUE && gpu_ghost_src_ok == FALSE
+            && gpu_qeq_gx_cnt % GX_WIN >= GX_NEED )
+    {
+        nx = system->N;
+        gpu_qeq_gx_x0 = TRUE;
+    }
+
+    k_spline_extrapolate_charges_qeq <<< (nx + control->gpu_block_size - 1) / control->gpu_block_size,
+                                     control->gpu_block_size, 0, s >>>
         ( system->d_my_atoms, system->reax_param.d_sbp, 
           control->cm_init_guess_extrap1, control->cm_init_guess_extrap2,
           workspace->d_workspace->b_s, workspace->d_workspace->b_t,
           workspace->d_workspace->s, workspace->d_workspace->t,
-          workspace->d_workspace->b, workspace->d_workspace->x, system->n );
+          workspace->d_workspace->b, workspace->d_workspace->x, nx );
     hipCheckError( );
+
+    if ( gpu_qeq_gx_x0 == TRUE && GPU_QEq_Ghost_X( system, control ) == 2 )
+    {
+        Ghost_X_Check( system, control, workspace, mpi_data, 0, s );
+    }
 }
 
 
@@ -617,6 +723,43 @@ static void Calculate_Charges_QEq( reax_system const * const system,
 
     u = all_sum[0] / all_sum[1];
 
+#if defined(DUAL_SOLVER)
+    /* mgpu step 151 (PUREMD_QEQ_GHOST_X): the solver kept the ghost entries of x equal to
+     * those of their owners, so the charge and the history of the last solutions are set
+     * for the ghost atoms as for the native ones, without an exchange */
+    if ( control->nprocs > 1 && GPU_QEq_Ghost_X( system, control ) != 0 )
+    {
+        if ( gpu_qeq_gx_final == TRUE && gpu_halo_ok == TRUE && gpu_ghost_src_ok == FALSE )
+        {
+            real *dq;
+
+            gpu_qeq_gx_final = FALSE;
+            if ( GPU_QEq_Ghost_X( system, control ) == 2 )
+            {
+                Ghost_X_Check( system, control, workspace, mpi_data, 1, s );
+            }
+
+            sHipCheckMalloc( &workspace->d_workspace->scratch[5],
+                    &workspace->d_workspace->scratch_size[5],
+                    sizeof(real) * system->N, __FILE__, __LINE__ );
+            dq = (real *) workspace->d_workspace->scratch[5];
+
+            k_extrapolate_charges_qeq_part2 <<< (system->N + control->gpu_block_size - 1)
+                / control->gpu_block_size, control->gpu_block_size, 0, s >>>
+                ( system->d_my_atoms, workspace->d_workspace->s, workspace->d_workspace->t,
+                  workspace->d_workspace->x, u, dq, system->N );
+            hipCheckError( );
+
+            ++gpu_qeq_gx_cnt;
+
+            return;
+        }
+
+        /* the history of the ghost atoms is not continued by this solve */
+        gpu_qeq_gx_cnt = 0;
+    }
+#endif
+
     /* mgpu step 151 (PUREMD_HALO_CHARGES=1, default off): the charges of the ghost atoms
      * through the device halo exchange. Without it (and without CUDA-aware MPI at
      * compile time) the charges of all native atoms are copied to the host, exchanged
@@ -629,7 +772,9 @@ static void Calculate_Charges_QEq( reax_system const * const system,
         {
             char const * const e = getenv( "PUREMD_HALO_CHARGES" );
 
-            halo_charges = (e != NULL && atoi( e ) != 0) ? 1 : 0;
+            /* on with PUREMD_MGPU_AUTO=1 unless it is set */
+            halo_charges = (e != NULL) ? ((atoi( e ) != 0) ? 1 : 0)
+                : ((GPU_Halo_Auto( ) == TRUE) ? 1 : 0);
             if ( system->my_rank == MASTER_NODE && control->nprocs > 1 )
             {
                 fprintf( stderr, "[INFO] charges of the ghost atoms after the solve: %s\n",
@@ -742,15 +887,16 @@ static void Charge_Check_QEq( reax_system const * const system,
         storage * const workspace, mpi_datatypes * const mpi_data, int iters,
         real tol, hipStream_t s )
 {
-    int i, it, ret;
-    real u, d, loc[2], glob[2], st[2], gt[2], mx, gmx, res[2];
+    int i, it, ret, dg;
+    real u, d, loc[2], glob[2], st[2], gt[2], mx, gmx, res[2], dia[8], est, gest;
     reax_atom *at;
-    rvec2 *xt;
+    rvec2 *xt, *zt;
 
     GPU_Dual_CG_Last_Res( res );
     at = (reax_atom *) malloc( sizeof(reax_atom) * (system->n + 1) );
     xt = (rvec2 *) malloc( sizeof(rvec2) * (system->n + 1) );
-    if ( at == NULL || xt == NULL )
+    zt = (rvec2 *) malloc( sizeof(rvec2) * (system->n + 1) );
+    if ( at == NULL || xt == NULL || zt == NULL )
     {
         fprintf( stderr, "[ERROR] p%d: PUREMD_QCHECK: no memory\n", system->my_rank );
         MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
@@ -760,6 +906,11 @@ static void Charge_Check_QEq( reax_system const * const system,
     sHipMemcpyAsync( at, system->d_my_atoms, sizeof(reax_atom) * system->n,
             hipMemcpyDeviceToHost, s, __FILE__, __LINE__ );
     hipStreamSynchronize( s );
+
+    /* residual of the solution as it is, and what the preconditioner makes of it */
+    dg = GPU_Dual_CG_Diag( system, control, data, workspace,
+            &workspace->d_workspace->H, workspace->d_workspace->b,
+            workspace->d_workspace->x, mpi_data, dia, zt, s );
 
     it = GPU_Dual_CG_Tight( system, control, data, workspace,
             &workspace->d_workspace->H, workspace->d_workspace->b, tol,
@@ -793,12 +944,31 @@ static void Charge_Check_QEq( reax_system const * const system,
     ret = MPI_Allreduce( &mx, &gmx, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
     Check_MPI_Error( ret, __FILE__, __LINE__ );
 
+    /* estimate of the charge error from the preconditioned residuals: z_s - u z_t */
+    est = 0.0;
+    for ( i = 0; dg == TRUE && i < system->n; ++i )
+    {
+        d = zt[i][0] - u * zt[i][1];
+        est += d * d;
+    }
+    ret = MPI_Allreduce( &est, &gest, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
+    Check_MPI_Error( ret, __FILE__, __LINE__ );
+
     if ( system->my_rank == MASTER_NODE )
     {
-        fprintf( stderr, "[INFO] QCHECK step %d: %d iterations, charges against the solve continued to %.0e (%d more): rms difference %.3e, largest %.3e (e); residuals at the stop %.3e %.3e\n",
+        fprintf( stderr, "[INFO] QCHECK step %d: %d iterations, charges against the solve continued to %.0e (%d more): rms difference %.3e, largest %.3e (e); residuals at the stop %.3e %.3e",
                 data->step, iters, tol, it, SQRT( gt[0] / gt[1] ), gmx, res[0], res[1] );
+        if ( dg == TRUE )
+        {
+            fprintf( stderr, "; recomputed |D^-1 r|/|b| %.3e %.3e, sqrt(r.Mr) %.3e %.3e, |Mr|/|b| %.3e %.3e, rms of Mr_s - u Mr_t %.3e",
+                    SQRT( dia[0] / dia[6] ), SQRT( dia[1] / dia[7] ), SQRT( FABS( dia[2] ) ),
+                    SQRT( FABS( dia[3] ) ), SQRT( dia[4] / dia[6] ), SQRT( dia[5] / dia[7] ),
+                    SQRT( gest / gt[1] ) );
+        }
+        fprintf( stderr, "\n" );
     }
 
+    free( zt );
     free( xt );
     free( at );
 }

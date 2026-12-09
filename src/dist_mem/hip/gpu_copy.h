@@ -61,6 +61,14 @@ int GPU_Halo_Coll_Forces( reax_system const * const, mpi_datatypes * const,
 
 int GPU_Halo_Setup_Epoch( void );
 
+int GPU_Halo_Auto( void );
+
+int GPU_Halo_Auto_Step( void );
+
+int GPU_Halo_Auto_Queue( void );
+
+void GPU_Halo_Auto_Queue_Used( int );
+
 int GPU_Halo_Shm_Chain_Ok( void );
 
 int GPU_Halo_Shm_Error( void );

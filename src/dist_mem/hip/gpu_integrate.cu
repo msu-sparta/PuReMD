@@ -1265,6 +1265,12 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
         /* single rank: refresh the ghost positions or, on rebuild steps,
          * exchange and bin all atoms on the device, and skip the atom round
          * trip through the host */
+        /* PUREMD_MGPU_AUTO=1: a candidate of the exchange path has had its steps: the
+         * ghost region is set up again from the same lists, with the next candidate */
+        if ( GPU_Halo_Auto_Step( ) == TRUE && renbr == FALSE ) {
+            GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
+        }
+
         host_comm = TRUE;
         if ( renbr == FALSE
                 && GPU_Comm_Positions_Self( system, control, mpi_data ) == TRUE ) {
@@ -1391,6 +1397,11 @@ int GPU_Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system* system,
             Update_Grid( system, control, MPI_COMM_WORLD );
         }
 
+        /* PUREMD_MGPU_AUTO=1: next candidate of the exchange path (see Velocity_Verlet_NVE) */
+        if ( GPU_Halo_Auto_Step( ) == TRUE && renbr == FALSE ) {
+            GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
+        }
+
         GPU_Copy_Atoms_Device_to_Host( system, control );
         Comm_Atoms( system, control, data, workspace, mpi_data, renbr );
 
@@ -1511,6 +1522,11 @@ int GPU_Velocity_Verlet_Berendsen_NVT( reax_system* system, control_params* cont
             Update_Grid( system, control, MPI_COMM_WORLD );
         }
 
+        /* PUREMD_MGPU_AUTO=1: next candidate of the exchange path (see Velocity_Verlet_NVE) */
+        if ( GPU_Halo_Auto_Step( ) == TRUE && renbr == FALSE ) {
+            GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
+        }
+
         GPU_Copy_Atoms_Device_to_Host( system, control );
         Comm_Atoms( system, control, data, workspace, mpi_data, renbr );
 
@@ -1617,6 +1633,11 @@ int GPU_Velocity_Verlet_Berendsen_NPT( reax_system* system, control_params* cont
 
         if ( renbr == TRUE ) {
             Update_Grid( system, control, MPI_COMM_WORLD );
+        }
+
+        /* PUREMD_MGPU_AUTO=1: next candidate of the exchange path (see Velocity_Verlet_NVE) */
+        if ( GPU_Halo_Auto_Step( ) == TRUE && renbr == FALSE ) {
+            GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
         }
 
         GPU_Copy_Atoms_Device_to_Host( system, control );

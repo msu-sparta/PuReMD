@@ -894,12 +894,102 @@ GPU_DEVICE real fsai_cm_entry( real r, real gam, real const * const tc )
   #define FSAI_WPB (1)
 #endif
 #define FSAI_LDIM ((FSAI_KMAX * (FSAI_KMAX + 1)) / 2)
+/* PUREMD_FSAI_ORDER=2, 3, 4 (experiment): cells of the whole simulation box that order
+ * the pattern. An atom and its periodic images fall into the same cell.
+ * mode 2: cells in the order x, y, z; 3: along the Morton curve; 4: along the Hilbert
+ * curve (both on the cube of 2^bits cells per dimension that holds the grid). */
+typedef struct
+{
+    real min[3];
+    real inv[3];
+    int n[3];
+    int mode;
+    int bits;
+} fsai_cells;
+
+
+GPU_DEVICE unsigned long long fsai_key_of( real const * const x, fsai_cells const * const g )
+{
+    unsigned int c[3], M, P, Q, t;
+    unsigned long long key;
+    long long v;
+    int d, b;
+
+    for ( d = 0; d < 3; ++d )
+    {
+        v = ((long long) floor( (x[d] - g->min[d]) * g->inv[d] )) % g->n[d];
+        if ( v < 0 )
+        {
+            v += g->n[d];
+        }
+        c[d] = (unsigned int) v;
+    }
+
+    if ( g->mode == 2 )
+    {
+        return ((unsigned long long) c[0] * g->n[1] + c[1]) * g->n[2] + c[2];
+    }
+
+    if ( g->mode == 4 )
+    {
+        /* J. Skilling, AIP Conf. Proc. 707, 381 (2004): axes to transposed Hilbert index */
+        M = 1U << (g->bits - 1);
+        for ( Q = M; Q > 1; Q >>= 1 )
+        {
+            P = Q - 1;
+            for ( d = 0; d < 3; ++d )
+            {
+                if ( c[d] & Q )
+                {
+                    c[0] ^= P;
+                }
+                else
+                {
+                    t = (c[0] ^ c[d]) & P;
+                    c[0] ^= t;
+                    c[d] ^= t;
+                }
+            }
+        }
+        for ( d = 1; d < 3; ++d )
+        {
+            c[d] ^= c[d - 1];
+        }
+        t = 0;
+        for ( Q = M; Q > 1; Q >>= 1 )
+        {
+            if ( c[2] & Q )
+            {
+                t ^= Q - 1;
+            }
+        }
+        for ( d = 0; d < 3; ++d )
+        {
+            c[d] ^= t;
+        }
+    }
+
+    /* bits of the three numbers in turn, highest first */
+    key = 0;
+    for ( b = g->bits - 1; b >= 0; --b )
+    {
+        for ( d = 0; d < 3; ++d )
+        {
+            key = (key << 1) | ((c[d] >> b) & 1U);
+        }
+    }
+
+    return key;
+}
+
+
 #define FSAI_LT(a, b) L[((a) * ((a) + 1)) / 2 + (b)]
 GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_atom * const my_atoms,
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         real const * const tap_coef, reax_list far_nbr_list, int num_atom_types,
         int const * const ghost_src, real rcut, real cutoff, int K, int * const col,
-        real * const val, int n, int gid_order, int n_nat, simulation_box box, real band )
+        real * const val, int n, int gid_order, int n_nat, simulation_box box, real band,
+        fsai_cells cells )
 {
     __shared__ double sL[FSAI_WPB][FSAI_LDIM];
     __shared__ double sd[FSAI_WPB][FSAI_KMAX];
@@ -928,6 +1018,7 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
     }
     rvec_Copy( x_i, my_atoms[i].x );
     const int oid_i = my_atoms[i].orig_id;
+    const unsigned long long cell_i = (gid_order == 2) ? fsai_key_of( x_i, &cells ) : 0;
     if ( lane == 0 ) {
         sfail[w] = FALSE;
     }
@@ -953,8 +1044,16 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
         if ( pj < pe ) {
             j = far_nbr_list.far_nbr_list.nbr[pj];
             js = (ghost_src != NULL) ? ghost_src[j] : j;
-            /* several ranks (mgpu step 3a): global order, ghosts included */
-            if ( (gid_order != 0) ? (my_atoms[j].orig_id < oid_i) : (js < i) ) {
+            /* several ranks (mgpu step 3a): global order, ghosts included; gid_order 2:
+             * by cell of the whole box, then by id */
+            int pre;
+            if ( gid_order == 2 ) {
+                const unsigned long long cell_j = fsai_key_of( my_atoms[j].x, &cells );
+                pre = (cell_j < cell_i || (cell_j == cell_i && my_atoms[j].orig_id < oid_i)) ? 1 : 0;
+            } else {
+                pre = ((gid_order != 0) ? (my_atoms[j].orig_id < oid_i) : (js < i)) ? 1 : 0;
+            }
+            if ( pre != 0 ) {
                 r = norm3d( my_atoms[j].x[0] - x_i[0], my_atoms[j].x[1] - x_i[1],
                         my_atoms[j].x[2] - x_i[2] );
                 ok = (r <= rcut) ? 1 : 0;
@@ -3585,14 +3684,50 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 /* diagnostic, off by default: PUREMD_FSAI_ORDER=1 orders the pattern of a
                  * single rank by the original atom ids, as it is ordered with several
                  * ranks. The factor depends on the order of the atoms, so only then a run
-                 * on one rank and a run on several ranks have the same preconditioner. */
+                 * on one rank and a run on several ranks have the same preconditioner.
+                 * PUREMD_FSAI_ORDER=2 (experiment, any number of ranks): by the cell of the
+                 * atom in a grid over the whole box (cells of about vlist_cut / 2, as the
+                 * local order of a single rank; other length in Angstrom with
+                 * PUREMD_FSAI_ORDER_CELL), then by id. Positions of periodic images
+                 * are folded back, which is exact except within rounding of a cell face.
+                 * 3 and 4: the cells along the Morton and along the Hilbert curve. */
+                static real fsai_order_cell = -1.0;
                 static int fsai_id_order = -1;
+                fsai_cells fc;
                 if ( fsai_id_order < 0 ) {
                     char const * const eo = getenv( "PUREMD_FSAI_ORDER" );
-                    fsai_id_order = (eo != NULL && atoi( eo ) == 1 && control->nprocs == 1) ? 1 : 0;
-                    if ( fsai_id_order == 1 ) {
-                        fprintf( stderr, "[INFO] FSAI pattern ordered by the original atom ids (PUREMD_FSAI_ORDER=1)\n" );
+                    fsai_id_order = (eo != NULL) ? atoi( eo ) : 0;
+                    char const * const ec = getenv( "PUREMD_FSAI_ORDER_CELL" );
+                    if ( fsai_id_order < 0 || fsai_id_order > 4
+                            || (fsai_id_order == 1 && control->nprocs > 1) ) {
+                        fsai_id_order = 0;
                     }
+                    fsai_order_cell = (ec != NULL && atof( ec ) > 0.0) ? atof( ec )
+                        : control->vlist_cut / 2.0;
+                    if ( fsai_id_order == 1 && system->my_rank == MASTER_NODE ) {
+                        fprintf( stderr, "[INFO] FSAI pattern ordered by the original atom ids (PUREMD_FSAI_ORDER=1)\n" );
+                    } else if ( fsai_id_order >= 2 && system->my_rank == MASTER_NODE ) {
+                        fprintf( stderr, "[INFO] FSAI pattern ordered by cells of the whole box (%.3f A, %s), then atom ids (PUREMD_FSAI_ORDER=%d)\n",
+                                fsai_order_cell, (fsai_id_order == 2) ? "in the order x, y, z"
+                                : ((fsai_id_order == 3) ? "Morton curve" : "Hilbert curve"),
+                                fsai_id_order );
+                    }
+                }
+                fc.mode = fsai_id_order;
+                fc.bits = 1;
+                for ( int d = 0; d < 3; ++d ) {
+                    fc.n[d] = (int) (system->big_box.box_norms[d] / fsai_order_cell);
+                    if ( fc.n[d] < 1 ) {
+                        fc.n[d] = 1;
+                    }
+                    if ( fc.n[d] > (1 << 20) ) {
+                        fc.n[d] = 1 << 20;
+                    }
+                    while ( (1 << fc.bits) < fc.n[d] ) {
+                        ++fc.bits;
+                    }
+                    fc.min[d] = system->big_box.min[d];
+                    fc.inv[d] = fc.n[d] / system->big_box.box_norms[d];
                 }
 
                 sHipCheckMalloc( (void **) &gpu_fsai_col, &fsai_col_size,
@@ -3609,9 +3744,11 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                       : ((gpu_fsai_xr != FALSE) ? NULL
                       : ((gpu_fsai_src_ok == TRUE) ? gpu_fsai_src : NULL)),
                       control->fsai_rcut, control->nonb_cut, gpu_fsai_K, gpu_fsai_col, gpu_fsai_val,
-                      fsai_rows, (gpu_fsai_xr != FALSE || fsai_id_order == 1) ? 1 : 0,
+                      fsai_rows,
+                      (fsai_id_order >= 2 && (control->nprocs == 1 || gpu_fsai_xr != FALSE)) ? 2
+                      : ((gpu_fsai_xr != FALSE || fsai_id_order == 1) ? 1 : 0),
                       (gpu_fsai_xr == 2) ? system->n : 0, system->my_box,
-                      control->fsai_rcut + (control->vlist_cut - control->nonb_cut) );
+                      control->fsai_rcut + (control->vlist_cut - control->nonb_cut), fc );
                 hipCheckError( );
 
                 /* transposed copy for the product with G^T (gpu_spar_lin_alg.cu): a row

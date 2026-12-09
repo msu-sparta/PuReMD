@@ -56,9 +56,19 @@ extern "C" void GPU_Copy_Grid_Host_to_Device( control_params const * const contr
 
 
 /* Copy atom info from host to device */
+/* mgpu step 151 (PUREMD_QEQ_GHOST_X, gpu_spar_lin_alg.cu): solves whose solution the
+ * history of the ghost atoms holds; zero whenever the atoms of the host replace those of
+ * the device or the ghost region is set up */
+extern int gpu_qeq_gx_cnt;
+extern int gpu_qeq_gx_final;
+
+
 extern "C" void GPU_Copy_Atoms_Host_to_Device( reax_system * const system,
         control_params const * const control )
 {
+    gpu_qeq_gx_cnt = 0;
+    gpu_qeq_gx_final = FALSE;
+
     sCudaMemcpyAsync( system->d_my_atoms, system->my_atoms, sizeof(reax_atom) * system->N,
             cudaMemcpyHostToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
 
@@ -315,6 +325,9 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
         control_params const * const control, mpi_datatypes * const mpi_data )
 {
     int i, self, cnt;
+
+    gpu_qeq_gx_cnt = 0;
+    gpu_qeq_gx_final = FALSE;
 
     self = TRUE;
     for ( i = 0; i < 6; ++i )
@@ -670,6 +683,286 @@ static void Halo_Tune_Step( MPI_Comm comm, int rank )
     }
 }
 
+/*****************************************************************************
+ * mgpu step 151: the exchange path chosen by timing (PUREMD_MGPU_AUTO=1, default off).
+ * The candidates are tried in turn, each for the steps between two setups of the
+ * ghost region (the lists and the shared memory of a path are set up there), in
+ * HA_ROUNDS rounds. The measure of a candidate is the median wall time of a step in
+ * its interval, the largest over the ranks, and the smallest over the rounds.
+ * Candidates:
+ *   staged exchange with host buffers        staged exchange with device buffers
+ *   direct exchange with host buffers        direct exchange with device buffers
+ *   direct exchange through the shared memory of the node (neighbors on other nodes
+ *     with MPI)
+ *   the same with the charge solver queued across ranks (all ranks on one node)
+ * Device buffers are tried only if PUREMD_HALO_CUDA_AWARE (1, 2 or 3) says that MPI
+ * takes them; 3 counts as 1 here. Every candidate computes the same values, so the
+ * steps of the trials are valid steps of the run. With this switch PUREMD_FSAI_XRANK=2
+ * and PUREMD_HALO_CHARGES=1 are the defaults, and PUREMD_HALO_DIRECT, PUREMD_HALO_SHM
+ * and PUREMD_CG_SHM are not read.
+ *****************************************************************************/
+#define HA_MAXC (6)
+#define HA_SMP (64)
+#define HA_MIN_SMP (8)
+/* steps of a candidate, if the ghost region is not set up anew earlier */
+#define HA_WIN (20)
+#define HA_ROUNDS (2)
+static int ha_on = -1;
+/* 0 before the first setup, 1 first steps (not timed), 2 trials, 3 chosen */
+static int ha_phase = 0;
+static int ha_user_ca = 0;
+static int ha_nc = 0;
+static int ha_win = 0;
+/* per candidate: device buffers, direct, shared memory, queued solver */
+static int ha_cfg[HA_MAXC][4];
+static double ha_best[HA_MAXC];
+/* wall times of the steps of the current interval */
+static double ha_smp[HA_SMP];
+static int ha_ns = 0;
+static double ha_last = -1.0;
+static int ha_queue = 0;
+static int ha_queue_used = FALSE;
+static int ha_setups = 0;
+
+
+extern "C" int GPU_Halo_Auto( void )
+{
+    char const *e;
+
+    if ( ha_on < 0 )
+    {
+        e = getenv( "PUREMD_MGPU_AUTO" );
+        ha_on = (e != NULL && atoi( e ) == 1) ? 1 : 0;
+    }
+
+    return (ha_on == 1) ? TRUE : FALSE;
+}
+
+
+/* 1 if the charge solver is to run queued across ranks until the next setup of the
+ * ghost region */
+/* Called by the integrators once per step, before the positions are exchanged: takes
+ * the wall time of the step that ended. TRUE: the candidate has had its steps; the
+ * caller then repeats the setup of the ghost region (GPU_Copy_Self_Ghost_Index_Host_to_Device,
+ * the same lists), which moves on to the next candidate. The count is the same on all
+ * ranks. Without this the trials would last as long as the ghost region does, which is
+ * hundreds of steps for a solid at low temperature. */
+extern "C" int GPU_Halo_Auto_Step( void )
+{
+    double now;
+
+    if ( GPU_Halo_Auto( ) == FALSE || ha_phase == 0 || ha_phase == 3 )
+    {
+        return FALSE;
+    }
+
+    now = MPI_Wtime( );
+    if ( ha_last >= 0.0 && ha_ns < HA_SMP )
+    {
+        ha_smp[ha_ns++] = now - ha_last;
+    }
+    ha_last = now;
+
+    return (ha_ns >= HA_WIN) ? TRUE : FALSE;
+}
+
+
+extern "C" int GPU_Halo_Auto_Queue( void )
+{
+    return ha_queue;
+}
+
+
+/* the solver reports whether it runs queued (once per setup of the ghost region, the
+ * same value on every rank) */
+extern "C" void GPU_Halo_Auto_Queue_Used( int used )
+{
+    ha_queue_used = used;
+}
+
+
+static char const * Halo_Auto_Name( int const * const c )
+{
+    if ( c[3] != 0 )
+    {
+        return "direct exchange through shared memory, charge solver queued";
+    }
+    if ( c[2] != 0 )
+    {
+        return "direct exchange through shared memory on the node";
+    }
+    if ( c[1] != 0 )
+    {
+        return (c[0] != 0) ? "direct exchange, device buffers" : "direct exchange, host buffers";
+    }
+    return (c[0] != 0) ? "staged exchange, device buffers" : "staged exchange, host buffers";
+}
+
+
+static void Halo_Auto_Apply( int const * const c )
+{
+    halo_cuda_aware = (c[0] != 0) ? ha_user_ca : 0;
+    halo_direct = c[1];
+    halo_direct_shm = c[2];
+    ha_queue = c[3];
+    ha_queue_used = FALSE;
+    ha_ns = 0;
+    ha_last = -1.0;
+}
+
+
+static void Halo_Auto_Add( int ca, int direct, int shm, int queue )
+{
+    ha_cfg[ha_nc][0] = ca;
+    ha_cfg[ha_nc][1] = direct;
+    ha_cfg[ha_nc][2] = shm;
+    ha_cfg[ha_nc][3] = queue;
+    ha_best[ha_nc] = -1.0;
+    ++ha_nc;
+}
+
+
+/* called by every rank at each setup of the ghost region, before the lists of the new
+ * region are set up; direct_ok: the direct exchange was in use in the interval that
+ * ends here (the same value on every rank) */
+static void Halo_Auto_Setup( reax_system const * const system,
+        control_params const * const control, MPI_Comm comm, int direct_ok )
+{
+    static const int first[4] = { 0, 0, 0, 0 };
+    int c, k, k2, cur, best, one_node, shared, ca;
+    double med, t;
+
+    ++ha_setups;
+
+    if ( ha_phase == 3 )
+    {
+        return;
+    }
+
+    if ( ha_phase == 0 )
+    {
+        ha_user_ca = (halo_cuda_aware == 3) ? 1 : halo_cuda_aware;
+        Halo_Auto_Apply( first );
+        ha_phase = 1;
+        return;
+    }
+
+    if ( ha_phase == 1 )
+    {
+        /* halo_node_of[r]: lowest rank on the node of rank r (set at the first setup) */
+        one_node = (halo_node_of != NULL) ? TRUE : FALSE;
+        shared = FALSE;
+        for ( k = 0; halo_node_of != NULL && k < control->nprocs; ++k )
+        {
+            if ( halo_node_of[k] != halo_node_of[0] )
+            {
+                one_node = FALSE;
+            }
+            if ( halo_node_of[k] != k )
+            {
+                shared = TRUE;
+            }
+        }
+        ca = (ha_user_ca >= 1) ? 1 : 0;
+        ha_nc = 0;
+        Halo_Auto_Add( 0, 0, 0, 0 );
+        if ( ca == 1 )
+        {
+            Halo_Auto_Add( 1, 0, 0, 0 );
+        }
+        Halo_Auto_Add( 0, 1, 0, 0 );
+        if ( ca == 1 )
+        {
+            Halo_Auto_Add( 1, 1, 0, 0 );
+        }
+        if ( shared == TRUE )
+        {
+            Halo_Auto_Add( ca, 1, 1, 0 );
+        }
+        if ( shared == TRUE && one_node == TRUE )
+        {
+            Halo_Auto_Add( ca, 1, 1, 1 );
+        }
+        ha_win = 0;
+        ha_phase = 2;
+        Halo_Auto_Apply( ha_cfg[0] );
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[INFO] exchange path (PUREMD_MGPU_AUTO=1): %d candidates, each timed for up to %d steps, %d rounds\n",
+                    ha_nc, HA_WIN, HA_ROUNDS );
+        }
+        return;
+    }
+
+    /* the interval of a candidate ends here; with too few steps in it the candidate
+     * goes on for another interval */
+    if ( ha_ns < HA_MIN_SMP )
+    {
+        ha_last = -1.0;
+        return;
+    }
+
+    cur = ha_win % ha_nc;
+    for ( k = 1; k < ha_ns; ++k )
+    {
+        t = ha_smp[k];
+        for ( k2 = k - 1; k2 >= 0 && ha_smp[k2] > t; --k2 )
+        {
+            ha_smp[k2 + 1] = ha_smp[k2];
+        }
+        ha_smp[k2 + 1] = t;
+    }
+    med = 0.5 * (ha_smp[(ha_ns - 1) / 2] + ha_smp[ha_ns / 2]);
+    /* the path was not available: what ran was another candidate */
+    if ( (ha_cfg[cur][1] != 0 && direct_ok == FALSE)
+            || (ha_cfg[cur][3] != 0 && ha_queue_used == FALSE) )
+    {
+        med = 1.0e30;
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &med, 1, MPI_DOUBLE, MPI_MAX, comm );
+    if ( ha_best[cur] < 0.0 || med < ha_best[cur] )
+    {
+        ha_best[cur] = med;
+    }
+    ++ha_win;
+
+    if ( ha_win >= HA_ROUNDS * ha_nc )
+    {
+        best = 0;
+        for ( c = 0; c < ha_nc; ++c )
+        {
+            if ( ha_best[c] < ha_best[best] )
+            {
+                best = c;
+            }
+            if ( system->my_rank == MASTER_NODE )
+            {
+                if ( ha_best[c] < 1.0e29 )
+                {
+                    fprintf( stderr, "[INFO] exchange path trial: %s: %.3f ms per step\n",
+                            Halo_Auto_Name( ha_cfg[c] ), 1.0e3 * ha_best[c] );
+                }
+                else
+                {
+                    fprintf( stderr, "[INFO] exchange path trial: %s: not available\n",
+                            Halo_Auto_Name( ha_cfg[c] ) );
+                }
+            }
+        }
+        ha_phase = 3;
+        Halo_Auto_Apply( ha_cfg[best] );
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[INFO] exchange path chosen at setup %d of the ghost region: %s\n",
+                    ha_setups, Halo_Auto_Name( ha_cfg[best] ) );
+        }
+    }
+    else
+    {
+        Halo_Auto_Apply( ha_cfg[ha_win % ha_nc] );
+    }
+}
+
 #define HALO_TAG (7000)
 #define HALO_KIND_REAL (0)
 #define HALO_KIND_RVEC2 (1)
@@ -839,6 +1132,8 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
 {
     int i, cnt, ghosts, ok;
     char const *e;
+    /* the direct exchange was in use since the last setup (Halo_Auto_Setup) */
+    const int direct_was_ok = (gpu_halo_ok == TRUE) ? halo_direct_ok : FALSE;
 
     gpu_halo_ok = FALSE;
     halo_direct_ok = FALSE;
@@ -866,6 +1161,12 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
     if ( halo_enabled == 0 || control->nprocs < 2 )
     {
         return;
+    }
+
+    /* mgpu step 151: the path for the steps up to the next setup (PUREMD_MGPU_AUTO=1) */
+    if ( GPU_Halo_Auto( ) == TRUE )
+    {
+        Halo_Auto_Setup( system, control, mpi_data->comm_mesh3D, direct_was_ok );
     }
 
     ok = TRUE;
@@ -3113,7 +3414,7 @@ extern "C" int GPU_Fsai_Cross_Rank( control_params const * const control )
     if ( enabled < 0 )
     {
         e = getenv( "PUREMD_FSAI_XRANK" );
-        enabled = (e == NULL) ? 1 : atoi( e );
+        enabled = (e == NULL) ? ((GPU_Halo_Auto( ) == TRUE) ? 2 : 1) : atoi( e );
         if ( enabled != 0 && enabled != 2 )
         {
             enabled = 1;
