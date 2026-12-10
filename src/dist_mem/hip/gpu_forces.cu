@@ -4360,6 +4360,7 @@ static hipEvent_t GPU_Join_Streams( control_params const * const control )
  * PUREMD_EST_FIRST=0 only counts (one line from rank 0 after 20 reneighboring steps and
  * then every 100). */
 static int est_first = -2;
+static int est_first_show = FALSE;
 static int est_first_need[3] = { FALSE, FALSE, FALSE };
 static int est_first_step = -1;
 static long est_first_cnt[3] = { 0, 0, 0 };
@@ -4391,9 +4392,12 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
         if ( est_first == -2 ) {
             char const * const e = getenv( "PUREMD_EST_FIRST" );
 
-            est_first = (e != NULL) ? ((atoi( e ) == 1) ? 1 : 0) : -1;
-            if ( est_first == 1 && system->my_rank == MASTER_NODE ) {
-                fprintf( stderr, "[INFO] reneighboring steps: storage estimated before the first pass of the force setup (PUREMD_EST_FIRST=1)\n" );
+            /* on by default; PUREMD_EST_FIRST=0: off, the passes are only counted.
+             * The counts are printed when the switch is set. */
+            est_first = (e == NULL || atoi( e ) == 1) ? 1 : 0;
+            est_first_show = (e != NULL) ? TRUE : FALSE;
+            if ( est_first == 0 && system->my_rank == MASTER_NODE ) {
+                fprintf( stderr, "[INFO] reneighboring steps: storage not estimated before the first pass of the force setup (PUREMD_EST_FIRST=0)\n" );
             }
         }
 
@@ -4461,7 +4465,7 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
             if ( est_done == TRUE ) {
                 ++est_first_cnt[2];
             }
-            if ( system->my_rank == MASTER_NODE && (est_first_cnt[0] == 20
+            if ( est_first_show == TRUE && system->my_rank == MASTER_NODE && (est_first_cnt[0] == 20
                         || (est_first_cnt[0] > 20 && est_first_cnt[0] % 100 == 0)) ) {
                 fprintf( stderr, "[INFO] p%d: %ld reneighboring steps: first pass of the force setup failed in %ld, storage estimated first in %ld (charge matrix %d, bonds %d, hydrogen bonds %d)\n",
                         system->my_rank, est_first_cnt[0], est_first_cnt[1], est_first_cnt[2],

@@ -47,10 +47,11 @@ static double evt_t[EVT_NUM];
 static long evt_n = 0;
 
 
-/* mgpu step 151 (PUREMD_COMM_BYTES=1): the atom messages of a reneighboring step travel
- * as bytes of the records instead of through their MPI struct types, whose records
- * have a gap and are packed and unpacked element by element by the MPI library. All
- * ranks run the same binary on the same kind of host, so the bytes are the records. */
+/* mgpu step 151: the atom messages of a reneighboring step travel as bytes of the
+ * records instead of through their MPI struct types, whose records have a gap and are
+ * packed and unpacked element by element by the MPI library. All ranks run the same
+ * binary on the same kind of host, so the bytes are the records. On by default;
+ * PUREMD_COMM_BYTES=0 sends through the struct types. */
 static int comm_bytes = -1;
 
 
@@ -60,7 +61,7 @@ static int Comm_Bytes( void )
     {
         char const * const e = getenv( "PUREMD_COMM_BYTES" );
 
-        comm_bytes = (e != NULL && atoi( e ) == 1) ? TRUE : FALSE;
+        comm_bytes = (e == NULL || atoi( e ) == 1) ? TRUE : FALSE;
     }
 
     return comm_bytes;

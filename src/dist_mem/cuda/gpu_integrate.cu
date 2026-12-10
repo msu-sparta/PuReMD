@@ -1182,7 +1182,8 @@ static int Renbr_Dev_Mode( reax_system const * const system,
     {
         char const * const e = getenv( "PUREMD_RENBR_DEVICE" );
 
-        renbr_dev_mode = (e != NULL && control->nprocs > 1) ? atoi( e ) : 0;
+        /* on by default with several ranks; PUREMD_RENBR_DEVICE=0: exchange on the host */
+        renbr_dev_mode = (control->nprocs > 1) ? ((e != NULL) ? atoi( e ) : 1) : 0;
         if ( renbr_dev_mode != 1 && renbr_dev_mode != 2 )
         {
             renbr_dev_mode = 0;
@@ -1190,7 +1191,7 @@ static int Renbr_Dev_Mode( reax_system const * const system,
 #if defined(GPU_DEVICE_PACK)
         renbr_dev_mode = 0;
 #endif
-        if ( renbr_dev_mode != 0 && system->my_rank == MASTER_NODE )
+        if ( renbr_dev_mode != 0 && e != NULL && system->my_rank == MASTER_NODE )
         {
             fprintf( stderr, "[INFO] reneighboring steps: atoms sorted and ghost atoms exchanged on the device (PUREMD_RENBR_DEVICE=%d)%s\n",
                     renbr_dev_mode, (renbr_dev_mode == 2)
@@ -2195,7 +2196,8 @@ static void GPU_Save_Reference_Positions( reax_system const * const system,
 }
 
 
-/* mgpu step 151: PUREMD_BOND_CAND_SYNC=1, see GPU_Displacement_Exceeded */
+/* mgpu step 151: on by default, PUREMD_BOND_CAND_SYNC=0 turns it off; see
+ * GPU_Displacement_Exceeded */
 static int Bond_Cand_Sync( reax_system const * const system )
 {
     static int mode = -1;
@@ -2203,8 +2205,8 @@ static int Bond_Cand_Sync( reax_system const * const system )
     if ( mode < 0 ) {
         char const * const e = getenv( "PUREMD_BOND_CAND_SYNC" );
 
-        mode = (e != NULL && atoi( e ) == 1) ? TRUE : FALSE;
-        if ( mode == TRUE && system->my_rank == MASTER_NODE ) {
+        mode = (e == NULL || atoi( e ) == 1) ? TRUE : FALSE;
+        if ( mode == TRUE && e != NULL && system->my_rank == MASTER_NODE ) {
             fprintf( stderr, "[INFO] bond candidates collected again on all ranks in the same steps (PUREMD_BOND_CAND_SYNC=1)\n" );
         }
     }

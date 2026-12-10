@@ -3458,7 +3458,7 @@ extern "C" void GPU_Fsai_Src_Setup( reax_system const * const system,
  * 2 fsai_rcut outside the domain, which the halo (at least nonb_cut deep) must cover:
  * otherwise the switch falls back to 1.
  * Value of gpu_fsai_xr: FALSE (factor of the native block only), TRUE (Dist of r and
- * Coll of p, the default with several ranks), 2 (ghost rows). */
+ * Coll of p), 2 (ghost rows, the default with several ranks). */
 int gpu_fsai_xr = FALSE;
 
 
@@ -3470,14 +3470,19 @@ extern "C" int GPU_Fsai_Cross_Rank( control_params const * const control )
     if ( enabled < 0 )
     {
         e = getenv( "PUREMD_FSAI_XRANK" );
-        enabled = (e == NULL) ? ((GPU_Halo_Auto( ) == TRUE) ? 2 : 1) : atoi( e );
+        /* 2 by default where the halo covers it; PUREMD_FSAI_XRANK=1: Dist of r and
+         * Coll of p (the default before Dec 10, 2026) */
+        enabled = (e == NULL) ? 2 : atoi( e );
         if ( enabled != 0 && enabled != 2 )
         {
             enabled = 1;
         }
         if ( enabled == 2 && 2.0 * control->fsai_rcut > control->nonb_cut )
         {
-            fprintf( stderr, "[WARNING] PUREMD_FSAI_XRANK=2 needs 2 fsai_rcut <= nonb_cut: using 1\n" );
+            if ( e != NULL )
+            {
+                fprintf( stderr, "[WARNING] PUREMD_FSAI_XRANK=2 needs 2 fsai_rcut <= nonb_cut: using 1\n" );
+            }
             enabled = 1;
         }
     }

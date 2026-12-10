@@ -3006,12 +3006,13 @@ int GPU_QEq_Ghost_X( reax_system const * const system,
     {
         char const * const e = getenv( "PUREMD_QEQ_GHOST_X" );
 
-        gpu_qeq_gx = (e != NULL) ? atoi( e ) : 0;
+        /* on by default; PUREMD_QEQ_GHOST_X=0 turns it off */
+        gpu_qeq_gx = (e != NULL) ? atoi( e ) : 1;
         if ( gpu_qeq_gx < 0 || gpu_qeq_gx > 2 || control->nprocs == 1 )
         {
             gpu_qeq_gx = 0;
         }
-        if ( gpu_qeq_gx != 0 && system->my_rank == MASTER_NODE )
+        if ( gpu_qeq_gx != 0 && e != NULL && system->my_rank == MASTER_NODE )
         {
             fprintf( stderr, "[INFO] charge solver: s and t of the ghost atoms kept current on every rank, no exchange of the initial guess or of the ghost charges (PUREMD_QEQ_GHOST_X=%d%s)\n",
                     gpu_qeq_gx, (gpu_qeq_gx == 2) ? ", test mode" : "" );
@@ -3029,8 +3030,9 @@ static int Dual_CG_Lazy( reax_system const * const system,
     {
         char const * const e = getenv( "PUREMD_CG_LAZY" );
 
-        cg_lazy = (e != NULL && atoi( e ) != 0 && control->nprocs > 1) ? 1 : 0;
-        if ( cg_lazy == 1 && system->my_rank == MASTER_NODE )
+        /* on by default; PUREMD_CG_LAZY=0 turns it off */
+        cg_lazy = ((e == NULL || atoi( e ) != 0) && control->nprocs > 1) ? 1 : 0;
+        if ( cg_lazy == 1 && e != NULL && system->my_rank == MASTER_NODE )
         {
             fprintf( stderr, "[INFO] charge solver: stopping test before the preconditioner is applied (PUREMD_CG_LAZY=1)\n" );
         }
