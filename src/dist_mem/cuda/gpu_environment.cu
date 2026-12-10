@@ -22,11 +22,87 @@ static void compute_nearest_multiple_warp( int blocks, int *new_blocks )
 }
 
 
+/* GPU of this rank.
+ *
+ * The rule so far is (rank in the process grid) modulo (GPUs per node). The MPI library
+ * may number the ranks of the process grid differently from the ranks of the job
+ * (MPI_Cart_create with reorder), and then this rule can put two ranks of a node on one
+ * GPU and none on another (seen with cray-mpich: 8 ranks on 2 nodes, grid 2x2x2).
+ * The ranks of a node therefore compare the GPUs the rule gives them: if these load
+ * the GPUs of the node unevenly, the rank within the node is used instead.
+ * PUREMD_GPU_ASSIGN=0 keeps the rule so far in any case, PUREMD_GPU_ASSIGN=1 uses the
+ * rank within the node in any case. */
+static int GPU_Device_Of_Rank( reax_system const * const system,
+        control_params const * const control )
+{
+    int dev, mode, node_rank, node_size, i, cmin, cmax, uneven;
+    int *devs, *cnt;
+    MPI_Comm node_comm;
+    char const * const e = getenv( "PUREMD_GPU_ASSIGN" );
+
+    dev = system->my_rank % control->gpus_per_node;
+    mode = (e != NULL) ? atoi( e ) : -1;
+
+    if ( mode == 0 )
+    {
+        return dev;
+    }
+
+    if ( MPI_Comm_split_type( MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0,
+                MPI_INFO_NULL, &node_comm ) != MPI_SUCCESS )
+    {
+        return dev;
+    }
+    MPI_Comm_rank( node_comm, &node_rank );
+    MPI_Comm_size( node_comm, &node_size );
+
+    devs = (int *) malloc( sizeof(int) * node_size );
+    cnt = (int *) calloc( control->gpus_per_node, sizeof(int) );
+    if ( devs == NULL || cnt == NULL )
+    {
+        fprintf( stderr, "[ERROR] not enough memory for the GPU assignment. Terminating...\n" );
+        exit( INSUFFICIENT_MEMORY );
+    }
+
+    MPI_Allgather( &dev, 1, MPI_INT, devs, 1, MPI_INT, node_comm );
+
+    for ( i = 0; i < node_size; ++i )
+    {
+        ++cnt[devs[i]];
+    }
+    cmin = cnt[0];
+    cmax = cnt[0];
+    for ( i = 1; i < control->gpus_per_node; ++i )
+    {
+        cmin = MIN( cmin, cnt[i] );
+        cmax = MAX( cmax, cnt[i] );
+    }
+    uneven = (cmax - cmin > 1) ? TRUE : FALSE;
+
+    if ( mode == 1 || uneven == TRUE )
+    {
+        dev = node_rank % control->gpus_per_node;
+
+        if ( node_rank == 0 )
+        {
+            fprintf( stderr, "[INFO] p%d: GPUs assigned by the rank within the node (%d ranks on this node, %d GPUs; by the rank in the process grid a GPU would get %d to %d ranks)\n",
+                    system->my_rank, node_size, control->gpus_per_node, cmin, cmax );
+        }
+    }
+
+    free( cnt );
+    free( devs );
+    MPI_Comm_free( &node_comm );
+
+    return dev;
+}
+
+
 extern "C" void GPU_Setup_Environment( reax_system const * const system,
         control_params * const control )
 {
     int i, least_priority, greatest_priority, is_stream_priority_supported;
-    int deviceCount;
+    int deviceCount, dev;
     cudaError_t ret;
 #if defined(USE_CUBLAS)
     cublasStatus_t ret_cublas;
@@ -48,24 +124,25 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
 
     /* assign the GPU for each process */
     //TODO: handle condition where # CPU procs > # GPUs
-    ret = cudaSetDevice( system->my_rank % control->gpus_per_node );
+    dev = GPU_Device_Of_Rank( system, control );
+    ret = cudaSetDevice( dev );
 
     if ( ret == cudaErrorInvalidDevice )
     {
         fprintf( stderr, "[ERROR] invalid CUDA device ID set (%d). Terminating...\n",
-              system->my_rank % control->gpus_per_node );
+              dev );
         exit( CANNOT_INITIALIZE );
     }
     else if ( ret == cudaErrorDeviceAlreadyInUse )
     {
         fprintf( stderr, "[ERROR] CUDA device with specified ID already in use (%d). Terminating...\n",
-                system->my_rank % control->gpus_per_node );
+                dev );
         exit( CANNOT_INITIALIZE );
     }
 
     ret = cudaDeviceGetAttribute( &is_stream_priority_supported,
             cudaDevAttrStreamPrioritiesSupported,
-            system->my_rank % control->gpus_per_node );
+            dev );
 
     if ( ret != cudaSuccess )
     {
