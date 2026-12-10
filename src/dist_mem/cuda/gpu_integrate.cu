@@ -1160,6 +1160,9 @@ typedef struct
 } renbr_dev_result;
 
 static int renbr_dev_mode = -1;
+/* TRUE if PUREMD_RENBR_DEVICE is set: the note about the first reneighboring step, which
+ * always goes through the host, is then printed */
+static int renbr_dev_show = FALSE;
 static reax_atom *rd_atoms = NULL;
 static size_t rd_atoms_size = 0;
 static int *rd_h_grid = NULL;
@@ -1184,6 +1187,7 @@ static int Renbr_Dev_Mode( reax_system const * const system,
 
         /* on by default with several ranks; PUREMD_RENBR_DEVICE=0: exchange on the host */
         renbr_dev_mode = (control->nprocs > 1) ? ((e != NULL) ? atoi( e ) : 1) : 0;
+        renbr_dev_show = (e != NULL) ? TRUE : FALSE;
         if ( renbr_dev_mode != 1 && renbr_dev_mode != 2 )
         {
             renbr_dev_mode = 0;
@@ -2427,7 +2431,8 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
                 rd_done = TRUE;
                 Evs_Mark( EVS_HOST );
             } else if ( renbr_dev_mode == 1 ) {
-                if ( rd_n_host < 3 && system->my_rank == MASTER_NODE ) {
+                if ( rd_n_host < 3 && (renbr_dev_show == TRUE || rd_n_dev > 0)
+                        && system->my_rank == MASTER_NODE ) {
                     fprintf( stderr, "[INFO] step %d: reneighboring on the device not possible on at least one rank (after %ld steps on the device), exchange on the host\n",
                             data->step, rd_n_dev );
                 }
