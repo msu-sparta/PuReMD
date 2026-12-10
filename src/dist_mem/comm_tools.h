@@ -57,6 +57,9 @@ int SendRecv( reax_system * const, mpi_datatypes * const, MPI_Datatype,
 void Comm_Atoms( reax_system * const, control_params * const, simulation_data * const, storage * const,
         mpi_datatypes * const, int );
 
+int Comm_Transfer_List( reax_system const * const, mpi_datatypes * const,
+        reax_atom ** const, size_t * const, int );
+
 #ifdef __cplusplus
 }
 #endif

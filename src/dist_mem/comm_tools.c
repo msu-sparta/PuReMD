@@ -28,6 +28,7 @@
 
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 
 
 /* mgpu step 151 (diagnostic, PUREMD_EVT_TIMING=1): host time of the parts of the atom
@@ -842,6 +843,179 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
     }
 
     return end;
+}
+
+
+/* The atoms that change rank in a reneighboring step, for the atom exchange on the
+ * device (PUREMD_RENBR_DEVICE): the steps of SendRecv with the transfer functions,
+ * applied to a list that holds only the atoms outside of the box of this rank instead
+ * of to all atoms of the rank. The atoms take the same way as in Comm_Atoms (one
+ * dimension after the other, forwarded by the rank that receives them) and arrive in
+ * the same order.
+ *
+ * list: on entry the cnt atoms outside of the box, in index order; on return the
+ *   atoms that arrived and stay on this rank, in the order in which Comm_Atoms
+ *   appends them to the atoms of the rank
+ * returns: number of atoms that arrived
+ *
+ * Every rank calls it in the same step, also with cnt = 0: the messages are empty
+ * then. The messages are bytes of mpi_atom records. */
+int Comm_Transfer_List( reax_system const * const system, mpi_datatypes * const mpi_data,
+        reax_atom ** const list, size_t * const list_size, int cnt )
+{
+    static mpi_atom *obuf[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+    static size_t obuf_size[6] = { 0, 0, 0, 0, 0, 0 };
+    static mpi_atom *ibuf = NULL;
+    static size_t ibuf_size = 0;
+    int i, d, dd, p, k, start, end, top, ret, bytes;
+    int ocnt[6], add[6], icnt[2];
+    real dx;
+    reax_atom *atoms;
+    simulation_box const * const my_box = &system->my_box;
+    neighbor_proc const *nbr[2];
+    MPI_Request req[2];
+    MPI_Status stat;
+    const MPI_Comm comm = mpi_data->comm_mesh3D;
+    /* tags apart from those of SendRecv and of the halo exchanges */
+    const int tag = 7100;
+
+    for ( p = 0; p < 6; ++p )
+    {
+        ocnt[p] = 0;
+    }
+    start = 0;
+    end = cnt;
+
+    for ( d = 0; d < 3; ++d )
+    {
+        atoms = *list;
+        nbr[0] = &system->my_nbrs[2 * d];
+        nbr[1] = &system->my_nbrs[2 * d + 1];
+
+        /* Count_Transfer_Atoms */
+        for ( p = 0; p < 6; ++p )
+        {
+            add[p] = 0;
+        }
+        for ( i = start; i < end; ++i )
+        {
+            for ( dd = d; dd < 3; ++dd )
+            {
+                if ( atoms[i].x[dd] < my_box->min[dd] )
+                {
+                    ++add[2 * dd];
+                    break;
+                }
+                else if ( atoms[i].x[dd] >= my_box->max[dd] )
+                {
+                    ++add[2 * dd + 1];
+                    break;
+                }
+            }
+        }
+        for ( p = 2 * d; p < 6; ++p )
+        {
+            if ( (size_t) (ocnt[p] + add[p]) >= (size_t) INT_MAX / sizeof(mpi_atom) )
+            {
+                fprintf( stderr, "[ERROR] p%d: PUREMD_RENBR_DEVICE: a message of %d atoms that change rank does not fit an MPI count\n",
+                        system->my_rank, ocnt[p] + add[p] );
+                MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+            }
+            srealloc_check( (void **) &obuf[p], &obuf_size[p],
+                    sizeof(mpi_atom) * (ocnt[p] + add[p] + 1),
+                    TRUE, SAFE_ZONE, __FILE__, __LINE__ );
+        }
+
+        /* Sort_Transfer_Atoms */
+        for ( i = start; i < end; ++i )
+        {
+            for ( dd = d; dd < 3; ++dd )
+            {
+                p = -1;
+                if ( atoms[i].x[dd] < my_box->min[dd] )
+                {
+                    p = 2 * dd;
+                }
+                else if ( atoms[i].x[dd] >= my_box->max[dd] )
+                {
+                    p = 2 * dd + 1;
+                }
+                if ( p >= 0 )
+                {
+                    Pack_MPI_Atom( &obuf[p][ocnt[p]], &atoms[i], i );
+                    atoms[i].orig_id = -1;
+                    ++ocnt[p];
+                    break;
+                }
+            }
+        }
+        start = end;
+
+        /* both messages of dimension d; the first message received is the one that
+         * the neighbor in the negative direction sent in the positive direction */
+        for ( k = 0; k < 2; ++k )
+        {
+            ret = MPI_Isend( obuf[2 * d + k], ocnt[2 * d + k] * (int) sizeof(mpi_atom),
+                    MPI_BYTE, nbr[k]->rank, tag + 2 * d + k, comm, &req[k] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        for ( k = 0; k < 2; ++k )
+        {
+            ret = MPI_Probe( nbr[k]->rank, tag + 2 * d + 1 - k, comm, &stat );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            ret = MPI_Get_count( &stat, MPI_BYTE, &bytes );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            if ( bytes == MPI_UNDEFINED || bytes % (int) sizeof(mpi_atom) != 0 )
+            {
+                fprintf( stderr, "[ERROR] p%d: PUREMD_RENBR_DEVICE: message of atoms that change rank with a part of a record\n",
+                        system->my_rank );
+                MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+            }
+            icnt[k] = bytes / (int) sizeof(mpi_atom);
+
+            smalloc_check( (void **) &ibuf, &ibuf_size, sizeof(mpi_atom) * (icnt[k] + 1),
+                    TRUE, SAFE_ZONE, __FILE__, __LINE__ );
+            ret = MPI_Recv( ibuf, bytes, MPI_BYTE, nbr[k]->rank, tag + 2 * d + 1 - k,
+                    comm, MPI_STATUS_IGNORE );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+            /* Unpack_Transfer_Message */
+            srealloc_check( (void **) list, list_size,
+                    sizeof(reax_atom) * (end + icnt[k] + 1),
+                    TRUE, SAFE_ZONE, __FILE__, __LINE__ );
+            atoms = *list;
+            dx = nbr[k]->prdc[d] * system->big_box.box_norms[d];
+            for ( i = 0; i < icnt[k]; ++i )
+            {
+                memset( &atoms[end + i], 0, sizeof(reax_atom) );
+                Unpack_MPI_Atom( &atoms[end + i], &ibuf[i] );
+                if ( nbr[k]->prdc[d] )
+                {
+                    atoms[end + i].x[d] += dx;
+                }
+            }
+            end += icnt[k];
+        }
+        ret = MPI_Waitall( 2, req, MPI_STATUSES_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+    }
+
+    /* the atoms that arrived and were not sent on */
+    atoms = *list;
+    top = 0;
+    for ( i = cnt; i < end; ++i )
+    {
+        if ( atoms[i].orig_id >= 0 )
+        {
+            if ( top != i )
+            {
+                memcpy( &atoms[top], &atoms[i], sizeof(reax_atom) );
+            }
+            ++top;
+        }
+    }
+
+    return top;
 }
 
 

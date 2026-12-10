@@ -2,6 +2,8 @@
 
 #include "gpu_forces.h"
 
+#include "gpu_allocate.h"
+
 #include "gpu_bonds.h"
 #include "gpu_bond_orders.h"
 #include "gpu_charges.h"
@@ -4345,11 +4347,29 @@ static hipEvent_t GPU_Join_Streams( control_params const * const control )
 }
 
 
+/* mgpu step 151, PUREMD_EST_FIRST=1 (default off): storage estimates before the first pass
+ * of the force setup in a reneighboring step.
+ *
+ * The rows of the bond list, the hydrogen bond list and the charge matrix are sized per
+ * atom index. A reneighboring step reorders the atoms, so some rows no longer fit: the
+ * first pass of GPU_Init_Forces fails for that list, the storage is estimated from the new
+ * neighbor list, and the setup of the list is computed again (for the charge matrix with
+ * the preconditioner). With the switch, a list whose first pass has failed in an earlier
+ * reneighboring step is estimated before the first pass of the later ones: the same
+ * kernels on the same neighbor list give the same row sizes, and the setup runs once.
+ * PUREMD_EST_FIRST=0 only counts (one line from rank 0 after 20 reneighboring steps and
+ * then every 100). */
+static int est_first = -2;
+static int est_first_need[3] = { FALSE, FALSE, FALSE };
+static int est_first_step = -1;
+static long est_first_cnt[3] = { 0, 0, 0 };
+
+
 extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace, reax_list ** const lists,
         output_controls * const out_control, mpi_datatypes * const mpi_data )
 {
-    int charge_flag, ret;
+    int charge_flag, ret, first_pass, est_done;
     static int init_forces_done = FALSE, nonbonded_forces_part1_done = FALSE;
     hipEvent_t forces_done;
 #if defined(LOG_PERFORMANCE)
@@ -4368,6 +4388,48 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
     }
 
     if ( init_forces_done == FALSE ) {
+        if ( est_first == -2 ) {
+            char const * const e = getenv( "PUREMD_EST_FIRST" );
+
+            est_first = (e != NULL) ? ((atoi( e ) == 1) ? 1 : 0) : -1;
+            if ( est_first == 1 && system->my_rank == MASTER_NODE ) {
+                fprintf( stderr, "[INFO] reneighboring steps: storage estimated before the first pass of the force setup (PUREMD_EST_FIRST=1)\n" );
+            }
+        }
+
+        /* first pass of this step, and of a reneighboring step? */
+        first_pass = FALSE;
+        est_done = FALSE;
+        if ( data->step != est_first_step ) {
+            est_first_step = data->step;
+            if ( IS_RENBR_STEP( control, data ) == TRUE ) {
+                first_pass = TRUE;
+            }
+        }
+
+        if ( est_first == 1 && first_pass == TRUE ) {
+            const int ec = (charge_flag == TRUE) ? est_first_need[0] : FALSE;
+            const int eb = est_first_need[1];
+            const int eh = est_first_need[2];
+
+            if ( ec == TRUE || eb == TRUE || eh == TRUE ) {
+                /* the estimate of the charge matrix counts the rows of the atoms of
+                 * this rank: their number changed with the exchange of atoms, and the
+                 * force setup would update it only after this estimate */
+                workspace->d_workspace->H.n = system->n;
+
+                GPU_Estimate_Storages( system, control, data, workspace, lists,
+                        ec, eb, eh, data->step - data->prev_steps );
+
+                /* storage for the new estimates, as before the second pass */
+                workspace->realloc[RE_CM] = ec;
+                workspace->realloc[RE_BONDS] = eb;
+                workspace->realloc[RE_HBONDS] = eh;
+                GPU_Reallocate_Part2( system, control, data, workspace, lists, mpi_data );
+                est_done = TRUE;
+            }
+        }
+
         if ( charge_flag == TRUE ) {
             ret = GPU_Init_Forces( system, control, data,
                     workspace, lists, out_control );
@@ -4378,6 +4440,33 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
 
         if ( ret == SUCCESS ) {
             init_forces_done = TRUE;
+        }
+
+        if ( first_pass == TRUE && est_first >= 0 ) {
+            ++est_first_cnt[0];
+            if ( ret != SUCCESS ) {
+                ++est_first_cnt[1];
+                /* the lists that did not fit are estimated first from the next
+                 * reneighboring step on */
+                if ( workspace->realloc[RE_CM] == TRUE ) {
+                    est_first_need[0] = TRUE;
+                }
+                if ( workspace->realloc[RE_BONDS] == TRUE ) {
+                    est_first_need[1] = TRUE;
+                }
+                if ( workspace->realloc[RE_HBONDS] == TRUE ) {
+                    est_first_need[2] = TRUE;
+                }
+            }
+            if ( est_done == TRUE ) {
+                ++est_first_cnt[2];
+            }
+            if ( system->my_rank == MASTER_NODE && (est_first_cnt[0] == 20
+                        || (est_first_cnt[0] > 20 && est_first_cnt[0] % 100 == 0)) ) {
+                fprintf( stderr, "[INFO] p%d: %ld reneighboring steps: first pass of the force setup failed in %ld, storage estimated first in %ld (charge matrix %d, bonds %d, hydrogen bonds %d)\n",
+                        system->my_rank, est_first_cnt[0], est_first_cnt[1], est_first_cnt[2],
+                        est_first_need[0], est_first_need[1], est_first_need[2] );
+            }
         }
     }
 

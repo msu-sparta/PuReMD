@@ -1,4 +1,5 @@
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "gpu_integrate.h"
@@ -444,6 +445,25 @@ GPU_DEVICE static inline int Rebuild_Within_Cell( rvec const x,
 }
 
 
+/* Within 2.0e-6 of a face of grid cell c, or outside of it: such an atom can also be
+ * within the loosened bounds of a neighboring cell */
+GPU_DEVICE static inline int Rebuild_Near_Face( rvec const x,
+        rvec const * const cell_min, rvec const * const cell_max, int c )
+{
+    int d;
+
+    for ( d = 0; d < 3; ++d )
+    {
+        if ( x[d] <= cell_min[c][d] + 2.0e-6 || x[d] >= cell_max[c][d] - 2.0e-6 )
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+
 /* Grid cell of a ghost atom (Get_Boundary_Grid_Cell) */
 GPU_DEVICE static inline int Rebuild_Boundary_Cell( rvec const x,
         rebuild_geom const * const geo, int * const native )
@@ -700,12 +720,22 @@ GPU_GLOBAL void k_rebuild_ghost_scatter( reax_atom * const my_atoms,
 
 
 /* Grid cell of each ghost atom and the starts of the runs of atoms
- * (an atom outside the loosened cell of the atom before it) */
+ * (an atom outside the loosened cell of the atom before it).
+ *
+ * The host scan (Bin_Boundary_Atoms) keeps an atom in the run of the atom before it while
+ * it is within the bounds of the cell of that run, loosened by 1.0e-6. The cell of the run
+ * is the cell of the atom before, unless that atom lies at a face of its cell and was kept
+ * in the run of the neighboring cell. exact == 0: the cell of the atom before is taken, and
+ * k_rebuild_ghost_bin raises the flag where that was not the cell of the run (about one
+ * ghost atom in a million; the step is then left to the host). exact != 0: where the atom
+ * before lies at a face, the cell of its run is found by following the host scan from the
+ * last atom before it that is clear of the faces (its run is in its own cell). */
+#define REBUILD_BACK_MAX (64)
 GPU_GLOBAL void k_rebuild_ghost_cells( reax_atom const * const my_atoms,
         rebuild_geom geo, rvec const * const cell_min, rvec const * const cell_max,
-        int n, int m, int * const cell_of, int * const run_mark, int * const err )
+        int n, int m, int exact, int * const cell_of, int * const run_mark, int * const err )
 {
-    int k, c, cp, native;
+    int k, c, cp, native, i, j;
 
     k = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -721,13 +751,44 @@ GPU_GLOBAL void k_rebuild_ghost_cells( reax_atom const * const my_atoms,
     if ( native == TRUE
             || Rebuild_Within( my_atoms[n + k].x, geo.ext_min, geo.ext_max ) == FALSE )
     {
-        *err = 1;
+        *err = 2;
     }
 
     run_mark[k] = k;
     if ( k > 0 )
     {
         cp = Rebuild_Boundary_Cell( my_atoms[n + k - 1].x, &geo, &native );
+
+        if ( exact != 0
+                && Rebuild_Near_Face( my_atoms[n + k - 1].x, cell_min, cell_max, cp ) == TRUE )
+        {
+            j = k - 1;
+            while ( j > 0 )
+            {
+                cp = Rebuild_Boundary_Cell( my_atoms[n + j].x, &geo, &native );
+                if ( Rebuild_Near_Face( my_atoms[n + j].x, cell_min, cell_max, cp ) == FALSE )
+                {
+                    break;
+                }
+                if ( k - j > REBUILD_BACK_MAX )
+                {
+                    /* a long row of atoms at cell faces: left to the host */
+                    *err = 7;
+                    break;
+                }
+                --j;
+            }
+
+            /* cell of the run of atom j, then of the atoms up to k - 1 */
+            cp = Rebuild_Boundary_Cell( my_atoms[n + j].x, &geo, &native );
+            for ( i = j + 1; i < k; ++i )
+            {
+                if ( Rebuild_Within_Cell( my_atoms[n + i].x, cell_min, cell_max, cp ) == FALSE )
+                {
+                    cp = Rebuild_Boundary_Cell( my_atoms[n + i].x, &geo, &native );
+                }
+            }
+        }
 
         if ( Rebuild_Within_Cell( my_atoms[n + k].x, cell_min, cell_max, cp ) == TRUE )
         {
@@ -762,7 +823,7 @@ GPU_GLOBAL void k_rebuild_ghost_bin( reax_atom const * const my_atoms,
     {
         if ( Rebuild_Within_Cell( my_atoms[n + k].x, cell_min, cell_max, c ) == FALSE )
         {
-            *err = 1;
+            *err = 3;
         }
     }
     else
@@ -770,13 +831,13 @@ GPU_GLOBAL void k_rebuild_ghost_bin( reax_atom const * const my_atoms,
         if ( k > 0 && Rebuild_Within_Cell( my_atoms[n + k].x, cell_min, cell_max,
                     cell_of[run_str[k - 1]] ) == TRUE )
         {
-            *err = 1;
+            *err = 4;
         }
 
         /* a grid cell holds one run only */
         if ( atomicAdd( &run_cnt[c], 1 ) != 0 )
         {
-            *err = 1;
+            *err = 5;
         }
 
         str[c] = n + k;
@@ -999,7 +1060,7 @@ static int GPU_Comm_Atoms_Self( reax_system * const system,
     {
         blocks = (m + bs - 1) / bs;
         k_rebuild_ghost_cells <<< blocks, bs, 0, s >>>
-            ( d_atoms, geo, d_cell_lim, d_cell_lim + total, n, m,
+            ( d_atoms, geo, d_cell_lim, d_cell_lim + total, n, m, 0,
               cell_of, run_mark, d_err );
         cudaCheckError( );
 
@@ -1067,6 +1128,962 @@ static int GPU_Comm_Atoms_Self( reax_system * const system,
 #else
     return FALSE;
 #endif
+}
+
+
+/* ---- reneighboring steps on the device with several ranks (PUREMD_RENBR_DEVICE) ----
+ *
+ * The same result as Comm_Atoms followed by the copy of all atoms to the device:
+ *  - the atoms outside of the box of the rank are the only ones that go through the
+ *    host: Comm_Transfer_List sends them the way Comm_Atoms does;
+ *  - the atoms that stay and those that arrived are sorted by grid cell (the atoms
+ *    that arrived after those that stayed, as appended by the host);
+ *  - ghost atoms, one dimension after the other: a dimension with one rank takes the
+ *    images on the device (as GPU_Comm_Atoms_Self), a dimension with several ranks
+ *    packs the boundary_atom records on the device and sends them as bytes;
+ *  - the grid cells of the ghost atoms.
+ * Everything is built in separate buffers. The ranks decide together (MPI_Allreduce)
+ * whether the result is taken; if one rank cannot build it (capacity, a case that
+ * the host treats as an error), all ranks take the host path for that step.
+ * PUREMD_RENBR_DEVICE=2 builds it, takes the host path and compares all values. */
+
+typedef struct
+{
+    /* native and all atoms, largest number of native atoms in a grid cell */
+    int n;
+    int N;
+    int max_cell;
+    /* atoms in the list sent to neighbor p; ghost atoms received from neighbor p */
+    int scnt[6];
+    int rstr[6];
+    int rcnt[6];
+} renbr_dev_result;
+
+static int renbr_dev_mode = -1;
+static reax_atom *rd_atoms = NULL;
+static size_t rd_atoms_size = 0;
+static int *rd_h_grid = NULL;
+static size_t rd_h_grid_size = 0;
+static long rd_n_dev = 0, rd_n_host = 0;
+/* why this rank could not build the last reneighboring step on the device (0: it could):
+ * 1 preconditions, 2 atoms of the rank after the transfer, 3 ghost atoms (periodic images),
+ * 4 size of a message, 5 ghost atoms (received), 10 + k: flag k raised by a kernel
+ * (1, 6: atom outside of the box of the rank; 2: ghost atom outside of the ghost region or in
+ * a cell of the rank; 3, 4, 5: ghost atoms of a cell not in one piece; 7: a long row of ghost
+ * atoms at cell faces) */
+static int rd_reason = 0, rd_reason_val[3] = { 0, 0, 0 };
+static int rd_reason_printed = 0;
+
+
+static int Renbr_Dev_Mode( reax_system const * const system,
+        control_params const * const control )
+{
+    if ( renbr_dev_mode == -1 )
+    {
+        char const * const e = getenv( "PUREMD_RENBR_DEVICE" );
+
+        renbr_dev_mode = (e != NULL && control->nprocs > 1) ? atoi( e ) : 0;
+        if ( renbr_dev_mode != 1 && renbr_dev_mode != 2 )
+        {
+            renbr_dev_mode = 0;
+        }
+#if defined(GPU_DEVICE_PACK)
+        renbr_dev_mode = 0;
+#endif
+        if ( renbr_dev_mode != 0 && system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[INFO] reneighboring steps: atoms sorted and ghost atoms exchanged on the device (PUREMD_RENBR_DEVICE=%d)%s\n",
+                    renbr_dev_mode, (renbr_dev_mode == 2)
+                    ? ": built, compared with the host exchange, host result used" : "" );
+        }
+    }
+
+    return renbr_dev_mode;
+}
+
+
+/* Native atoms outside of the box of the rank (Count_Transfer_Atoms); entry n is 0,
+ * so that the exclusive sum ends with the count */
+GPU_GLOBAL void k_rebuild_leave_flags( reax_atom const * const my_atoms,
+        rebuild_geom geo, int n, int * const flag )
+{
+    int i, d, f;
+    real x;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i > n )
+    {
+        return;
+    }
+
+    f = 0;
+    if ( i < n )
+    {
+        for ( d = 0; d < 3; ++d )
+        {
+            x = my_atoms[i].x[d];
+            if ( x < geo.box_min[d] || x >= geo.box_max[d] )
+            {
+                f = 1;
+            }
+        }
+    }
+    flag[i] = f;
+}
+
+
+GPU_GLOBAL void k_rebuild_leave_gather( reax_atom const * const my_atoms,
+        int const * const flag, int const * const pos, int n, reax_atom * const out )
+{
+    int i;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    if ( flag[i] != 0 )
+    {
+        out[pos[i]] = my_atoms[i];
+    }
+}
+
+
+/* Sort keys with several ranks: grid cell | index for the atoms that stay (index
+ * below n) and for the atoms that arrived (index n + k, in the order of arrival);
+ * the atoms that leave get the largest key */
+GPU_GLOBAL void k_rebuild_native_keys_mr( reax_atom const * const my_atoms,
+        reax_atom const * const arrived, int const * const leave,
+        rebuild_geom geo, int n, int na, unsigned long long * const keys, int * const err )
+{
+    int i, d;
+    ivec c;
+    real x;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n + na )
+    {
+        return;
+    }
+
+    if ( i < n && leave[i] != 0 )
+    {
+        keys[i] = ~0ULL;
+        return;
+    }
+
+    for ( d = 0; d < 3; ++d )
+    {
+        x = (i < n) ? my_atoms[i].x[d] : arrived[i - n].x[d];
+
+        /* Bin_My_Atoms: local atom out of the box */
+        if ( x < geo.box_min[d] || x > geo.box_max[d] )
+        {
+            *err = 6;
+        }
+
+        c[d] = (int) ((x - geo.ext_min[d]) * geo.inv_len[d]);
+
+        if ( c[d] >= geo.native_end[d] )
+        {
+            c[d] = geo.native_end[d] - 1;
+        }
+        else if ( c[d] < geo.native_str[d] )
+        {
+            c[d] = geo.native_str[d];
+        }
+    }
+
+    keys[i] = ((unsigned long long) ((c[0] * geo.ncells[1] + c[1]) * geo.ncells[2] + c[2])
+            << REBUILD_CELL_SHIFT) | (unsigned long long) i;
+}
+
+
+GPU_GLOBAL void k_rebuild_native_gather_mr( reax_atom const * const old_atoms,
+        reax_atom const * const arrived, reax_atom * const new_atoms,
+        unsigned long long const * const keys, int n, int n_new, int * const src )
+{
+    int k, i;
+
+    k = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( k >= n_new )
+    {
+        return;
+    }
+
+    i = (int) (keys[k] & ((1ULL << REBUILD_IDX_BITS) - 1ULL));
+
+    if ( i < n )
+    {
+        new_atoms[k] = old_atoms[i];
+    }
+    else
+    {
+        new_atoms[k] = arrived[i - n];
+    }
+    new_atoms[k].imprt_id = -1;
+    src[k] = k;
+}
+
+
+/* Ghost atoms of one dimension for the neighbor ranks (Sort_Boundary_Atoms): the
+ * records of the low boundary region at [0, cnt_lo), then those of the high one */
+GPU_GLOBAL void k_rebuild_ghost_pack( reax_atom const * const my_atoms, int N, int cnt_lo,
+        int const * const flag_hi, int const * const pos_hi,
+        int const * const flag_lo, int const * const pos_lo,
+        int * const index_hi, int * const index_lo, boundary_atom * const buf )
+{
+    int i, j, t;
+
+    i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= N )
+    {
+        return;
+    }
+
+    for ( t = 0; t < 2; ++t )
+    {
+        if ( t == 0 && flag_lo[i] != 0 )
+        {
+            j = pos_lo[i];
+            index_lo[pos_lo[i]] = i;
+        }
+        else if ( t == 1 && flag_hi[i] != 0 )
+        {
+            j = cnt_lo + pos_hi[i];
+            index_hi[pos_hi[i]] = i;
+        }
+        else
+        {
+            continue;
+        }
+
+        buf[j].orig_id = my_atoms[i].orig_id;
+        buf[j].imprt_id = i;
+        buf[j].type = my_atoms[i].type;
+        buf[j].num_bonds = my_atoms[i].num_bonds;
+        buf[j].num_hbonds = my_atoms[i].num_hbonds;
+        buf[j].x[0] = my_atoms[i].x[0];
+        buf[j].x[1] = my_atoms[i].x[1];
+        buf[j].x[2] = my_atoms[i].x[2];
+        buf[j].q = my_atoms[i].q;
+    }
+}
+
+
+/* Ghost atoms received in dimension dim (Unpack_Exchange_Message): cnt1 records of
+ * the neighbor in the negative direction, then those of the other neighbor */
+GPU_GLOBAL void k_rebuild_ghost_unpack( reax_atom * const my_atoms,
+        boundary_atom const * const buf, int N, int cnt1, int cnt, int dim,
+        real dx1, real dx2 )
+{
+    int j, k;
+    reax_atom *a;
+
+    j = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( j >= cnt )
+    {
+        return;
+    }
+
+    a = &my_atoms[N + j];
+
+    a->orig_id = buf[j].orig_id;
+    a->imprt_id = buf[j].imprt_id;
+    a->type = buf[j].type;
+    for ( k = 0; k < MAX_ATOM_NAME_LEN; ++k )
+    {
+        a->name[k] = '\0';
+    }
+    a->x[0] = buf[j].x[0];
+    a->x[1] = buf[j].x[1];
+    a->x[2] = buf[j].x[2];
+    a->x[dim] += (j < cnt1) ? dx1 : dx2;
+    for ( k = 0; k < 3; ++k )
+    {
+        a->v[k] = 0.0;
+        a->f[k] = 0.0;
+        a->f_old[k] = 0.0;
+    }
+    a->q = buf[j].q;
+    for ( k = 0; k < 4; ++k )
+    {
+        a->s[k] = 0.0;
+        a->t[k] = 0.0;
+    }
+    a->Hindex = -1;
+    a->num_bonds = buf[j].num_bonds;
+    a->num_hbonds = buf[j].num_hbonds;
+    a->renumber = -1;
+}
+
+
+/* returns: TRUE if every rank built the atoms of the reneighboring step on the device */
+static int Renbr_Dev_Build( reax_system * const system,
+        control_params const * const control, mpi_datatypes * const mpi_data,
+        renbr_dev_result * const res )
+{
+    static unsigned long long *d_keys = NULL;
+    static size_t d_keys_size = 0;
+    static int *d_ibuf = NULL;
+    static size_t d_ibuf_size = 0;
+    static rvec *d_cell_lim = NULL;
+    static size_t d_cell_lim_size = 0;
+    static int cell_lim_total = -1, cell_order_ok = -1;
+    static void *d_temp = NULL;
+    static size_t d_temp_size = 0;
+    static reax_atom *d_xfer = NULL, *h_list = NULL;
+    static size_t d_xfer_size = 0, h_list_size = 0;
+    static boundary_atom *d_sbuf = NULL, *d_rbuf = NULL, *h_sbuf = NULL, *h_rbuf = NULL;
+    static size_t d_sbuf_size = 0, d_rbuf_size = 0, h_sbuf_cap = 0, h_rbuf_cap = 0;
+    int i, d, k, n, n_new, ntot, nl, na, N, m, cap, total, end_bit, cnt_hi, cnt_lo;
+    int blocks, bs, ok, bad, ret, bytes_in, c[2];
+    int h_out[2], h_cnt[2], self[3];
+    int *flag_hi, *flag_lo, *pos_hi, *pos_lo, *cell_of, *run_mark, *run_str,
+        *run_cnt, *d_err;
+    unsigned long long *keys_sorted;
+    size_t bytes;
+    real dx[2];
+    rebuild_geom geo;
+    rvec *h_cell_lim;
+    grid * const g = &system->my_grid;
+    neighbor_proc const *nbr[2];
+    MPI_Request req[2];
+    MPI_Status stat;
+    cudaStream_t const s = control->gpu_streams[0];
+    const MPI_Comm comm = mpi_data->comm_mesh3D;
+    /* tags apart from those of SendRecv, Comm_Transfer_List and the halo exchanges */
+    const int tag = 7200;
+
+    n = system->n;
+    total = g->total;
+    cap = MIN( system->total_cap, host_atoms_cap );
+    bs = control->gpu_block_size;
+
+    /* cells must be reordered in index order (Reorder_Grid_Cells) */
+    if ( cell_order_ok == -1 )
+    {
+        cell_order_ok = TRUE;
+        for ( i = 0; i < total; ++i )
+        {
+            if ( (g->order[i][0] * g->ncells[1] + g->order[i][1]) * g->ncells[2]
+                    + g->order[i][2] != i )
+            {
+                cell_order_ok = FALSE;
+            }
+        }
+    }
+
+    ok = TRUE;
+    rd_reason = 0;
+    rd_reason_val[0] = n;
+    rd_reason_val[1] = system->N;
+    rd_reason_val[2] = cap;
+    if ( cell_order_ok == FALSE || n <= 0 || n >= cap
+            || n >= (1 << REBUILD_IDX_BITS) || total >= (1 << 29) )
+    {
+        ok = FALSE;
+        rd_reason = 1;
+    }
+    for ( d = 0; d < 3; ++d )
+    {
+        self[d] = ((system->my_nbrs[2 * d].rank == system->my_rank) ? 1 : 0)
+            + ((system->my_nbrs[2 * d + 1].rank == system->my_rank) ? 1 : 0);
+        if ( self[d] == 1 )
+        {
+            ok = FALSE;
+            rd_reason = 1;
+        }
+    }
+
+    /* no rank starts the exchange unless all ranks do */
+    ret = MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+    Check_MPI_Error( ret, __FILE__, __LINE__ );
+    if ( ok == FALSE )
+    {
+        return FALSE;
+    }
+
+    end_bit = REBUILD_CELL_SHIFT;
+    while ( (1 << (end_bit - REBUILD_CELL_SHIFT)) <= total )
+    {
+        ++end_bit;
+    }
+
+    for ( d = 0; d < 3; ++d )
+    {
+        geo.box_min[d] = system->my_box.min[d];
+        geo.box_max[d] = system->my_box.max[d];
+        geo.ext_min[d] = system->my_ext_box.min[d];
+        geo.ext_max[d] = system->my_ext_box.max[d];
+        geo.inv_len[d] = g->inv_len[d];
+        geo.ncells[d] = g->ncells[d];
+        geo.native_str[d] = g->native_str[d];
+        geo.native_end[d] = g->native_end[d];
+        geo.shift_hi[d] = system->my_nbrs[2 * d].prdc[d] * system->big_box.box_norms[d];
+        geo.shift_lo[d] = system->my_nbrs[2 * d + 1].prdc[d] * system->big_box.box_norms[d];
+        geo.bndry_hi_min[d] = system->my_nbrs[2 * d + 1].bndry_min[d];
+        geo.bndry_hi_max[d] = system->my_nbrs[2 * d + 1].bndry_max[d];
+        geo.bndry_lo_min[d] = system->my_nbrs[2 * d].bndry_min[d];
+        geo.bndry_lo_max[d] = system->my_nbrs[2 * d].bndry_max[d];
+    }
+
+    /* buffers */
+    sCudaCheckMalloc( (void **) &rd_atoms, &rd_atoms_size,
+            sizeof(reax_atom) * cap, __FILE__, __LINE__ );
+    sCudaCheckMalloc( (void **) &d_ibuf, &d_ibuf_size,
+            sizeof(int) * (7 * (cap + 1) + total + 2), __FILE__, __LINE__ );
+    sCudaCheckMalloc( (void **) &gpu_ghost_src, &gpu_ghost_src_size,
+            sizeof(int) * cap, __FILE__, __LINE__ );
+    gpu_ghost_src_ok = FALSE;
+    flag_hi = d_ibuf;
+    flag_lo = flag_hi + (cap + 1);
+    pos_hi = flag_lo + (cap + 1);
+    pos_lo = pos_hi + (cap + 1);
+    cell_of = pos_lo + (cap + 1);
+    run_mark = cell_of + (cap + 1);
+    run_str = run_mark + (cap + 1);
+    run_cnt = run_str + (cap + 1);
+    d_err = run_cnt + total;
+
+    /* grid cell bounds (fixed with the box) */
+    if ( cell_lim_total != total )
+    {
+        sCudaCheckMalloc( (void **) &d_cell_lim, &d_cell_lim_size,
+                sizeof(rvec) * 2 * total, __FILE__, __LINE__ );
+        h_cell_lim = (rvec *) smalloc( sizeof(rvec) * 2 * total, __FILE__, __LINE__ );
+        for ( i = 0; i < total; ++i )
+        {
+            rvec_Copy( h_cell_lim[i], g->cells[i].min );
+            rvec_Copy( h_cell_lim[total + i], g->cells[i].max );
+        }
+        sCudaMemcpyAsync( d_cell_lim, h_cell_lim, sizeof(rvec) * 2 * total,
+                cudaMemcpyHostToDevice, s, __FILE__, __LINE__ );
+        cudaStreamSynchronize( s );
+        sfree( h_cell_lim, __FILE__, __LINE__ );
+        cell_lim_total = total;
+    }
+
+    cudaMemsetAsync( run_cnt, 0, sizeof(int) * (total + 2), s );
+
+    /* the atoms outside of the box change rank through the host */
+    k_rebuild_leave_flags <<< (n + 1 + bs - 1) / bs, bs, 0, s >>>
+        ( system->d_my_atoms, geo, n, flag_lo );
+    cudaCheckError( );
+    bytes = 0;
+    cub::DeviceScan::ExclusiveSum( NULL, bytes, flag_lo, pos_lo, n + 1, s );
+    sCudaCheckMalloc( &d_temp, &d_temp_size, bytes, __FILE__, __LINE__ );
+    cub::DeviceScan::ExclusiveSum( d_temp, bytes, flag_lo, pos_lo, n + 1, s );
+    cudaCheckError( );
+    sCudaMemcpyAsync( &h_cnt[0], pos_lo + n, sizeof(int),
+            cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+    cudaStreamSynchronize( s );
+    nl = h_cnt[0];
+
+    if ( nl > 0 )
+    {
+        sCudaCheckMalloc( (void **) &d_xfer, &d_xfer_size,
+                sizeof(reax_atom) * nl, __FILE__, __LINE__ );
+        srealloc_check( (void **) &h_list, &h_list_size, sizeof(reax_atom) * (nl + 1),
+                TRUE, SAFE_ZONE, __FILE__, __LINE__ );
+        k_rebuild_leave_gather <<< (n + bs - 1) / bs, bs, 0, s >>>
+            ( system->d_my_atoms, flag_lo, pos_lo, n, d_xfer );
+        cudaCheckError( );
+        sCudaMemcpyAsync( h_list, d_xfer, sizeof(reax_atom) * nl,
+                cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+        cudaStreamSynchronize( s );
+    }
+
+    na = Comm_Transfer_List( system, mpi_data, &h_list, &h_list_size, nl );
+
+    n_new = n - nl + na;
+    ntot = n + na;
+    /* from here on a rank that cannot go on (bad) still takes part in the messages */
+    bad = FALSE;
+    if ( n_new <= 0 || n_new >= cap || ntot >= (1 << REBUILD_IDX_BITS) )
+    {
+        bad = TRUE;
+        rd_reason = 2;
+        rd_reason_val[0] = n_new;
+    }
+
+    N = n_new;
+    if ( bad == FALSE )
+    {
+        if ( na > 0 )
+        {
+            sCudaCheckMalloc( (void **) &d_xfer, &d_xfer_size,
+                    sizeof(reax_atom) * na, __FILE__, __LINE__ );
+            sCudaMemcpyAsync( d_xfer, h_list, sizeof(reax_atom) * na,
+                    cudaMemcpyHostToDevice, s, __FILE__, __LINE__ );
+            cudaStreamSynchronize( s );
+        }
+
+        /* binning and reordering of the native atoms */
+        sCudaCheckMalloc( (void **) &d_keys, &d_keys_size,
+                sizeof(unsigned long long) * 2 * ntot, __FILE__, __LINE__ );
+        keys_sorted = d_keys + ntot;
+
+        k_rebuild_native_keys_mr <<< (ntot + bs - 1) / bs, bs, 0, s >>>
+            ( system->d_my_atoms, d_xfer, flag_lo, geo, n, na, d_keys, d_err );
+        cudaCheckError( );
+
+        bytes = 0;
+        cub::DeviceRadixSort::SortKeys( NULL, bytes, d_keys, keys_sorted, ntot, 0, end_bit, s );
+        sCudaCheckMalloc( &d_temp, &d_temp_size, bytes, __FILE__, __LINE__ );
+        cub::DeviceRadixSort::SortKeys( d_temp, bytes, d_keys, keys_sorted, ntot, 0, end_bit, s );
+        cudaCheckError( );
+
+        k_rebuild_native_gather_mr <<< (n_new + bs - 1) / bs, bs, 0, s >>>
+            ( system->d_my_atoms, d_xfer, rd_atoms, keys_sorted, n, n_new, gpu_ghost_src );
+        cudaCheckError( );
+
+        k_rebuild_native_cells <<< (total + bs - 1) / bs, bs, 0, s >>>
+            ( keys_sorted, n_new, total, system->d_my_grid.str, system->d_my_grid.end,
+              d_err + 1 );
+        cudaCheckError( );
+    }
+
+    /* ghost atoms, one dimension after the other */
+    for ( d = 0; d < 3; ++d )
+    {
+        cnt_hi = 0;
+        cnt_lo = 0;
+
+        if ( bad == FALSE )
+        {
+            k_rebuild_ghost_flags <<< (N + 1 + bs - 1) / bs, bs, 0, s >>>
+                ( rd_atoms, geo, d, N, flag_hi, flag_lo );
+            cudaCheckError( );
+
+            bytes = 0;
+            cub::DeviceScan::ExclusiveSum( NULL, bytes, flag_hi, pos_hi, N + 1, s );
+            sCudaCheckMalloc( &d_temp, &d_temp_size, bytes, __FILE__, __LINE__ );
+            cub::DeviceScan::ExclusiveSum( d_temp, bytes, flag_hi, pos_hi, N + 1, s );
+            cub::DeviceScan::ExclusiveSum( d_temp, bytes, flag_lo, pos_lo, N + 1, s );
+            cudaCheckError( );
+
+            sCudaMemcpyAsync( &h_cnt[0], pos_hi + N, sizeof(int),
+                    cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+            sCudaMemcpyAsync( &h_cnt[1], pos_lo + N, sizeof(int),
+                    cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+            cudaStreamSynchronize( s );
+            cnt_hi = h_cnt[0];
+            cnt_lo = h_cnt[1];
+
+            if ( cnt_hi > 0 )
+            {
+                sCudaCheckMalloc( (void **) &mpi_data->d_out_buffers[2 * d + 1].index,
+                        &mpi_data->d_out_buffers[2 * d + 1].index_size,
+                        sizeof(int) * cnt_hi, __FILE__, __LINE__ );
+            }
+            if ( cnt_lo > 0 )
+            {
+                sCudaCheckMalloc( (void **) &mpi_data->d_out_buffers[2 * d].index,
+                        &mpi_data->d_out_buffers[2 * d].index_size,
+                        sizeof(int) * cnt_lo, __FILE__, __LINE__ );
+            }
+        }
+
+        if ( self[d] == 2 )
+        {
+            /* one rank in this dimension: images of the atoms of this rank */
+            if ( bad == FALSE && N + cnt_hi + cnt_lo >= cap )
+            {
+                bad = TRUE;
+                rd_reason = 3;
+                rd_reason_val[0] = n_new;
+                rd_reason_val[1] = N + cnt_hi + cnt_lo;
+            }
+            if ( bad == FALSE )
+            {
+                k_rebuild_ghost_scatter <<< (N + bs - 1) / bs, bs, 0, s >>>
+                    ( rd_atoms, geo, d, N, cnt_hi, flag_hi, pos_hi, flag_lo, pos_lo,
+                      mpi_data->d_out_buffers[2 * d + 1].index,
+                      mpi_data->d_out_buffers[2 * d].index, gpu_ghost_src );
+                cudaCheckError( );
+
+                /* the neighbor in the negative direction sends the high region */
+                res->scnt[2 * d + 1] = cnt_hi;
+                res->scnt[2 * d] = cnt_lo;
+                res->rstr[2 * d] = N;
+                res->rcnt[2 * d] = cnt_hi;
+                res->rstr[2 * d + 1] = N + cnt_hi;
+                res->rcnt[2 * d + 1] = cnt_lo;
+                N += cnt_hi + cnt_lo;
+            }
+            continue;
+        }
+
+        /* several ranks in this dimension */
+        nbr[0] = &system->my_nbrs[2 * d];
+        nbr[1] = &system->my_nbrs[2 * d + 1];
+
+        if ( bad == FALSE && ((size_t) cnt_hi >= (size_t) INT_MAX / sizeof(boundary_atom)
+                    || (size_t) cnt_lo >= (size_t) INT_MAX / sizeof(boundary_atom)) )
+        {
+            bad = TRUE;
+            rd_reason = 4;
+        }
+        if ( bad == TRUE )
+        {
+            cnt_hi = 0;
+            cnt_lo = 0;
+        }
+
+        if ( (size_t) (cnt_hi + cnt_lo + 1) > h_sbuf_cap )
+        {
+            if ( h_sbuf != NULL )
+            {
+                sfree_pinned( h_sbuf, __FILE__, __LINE__ );
+            }
+            h_sbuf_cap = (size_t) ((cnt_hi + cnt_lo + 1) * SAFE_ZONE) + 1024;
+            h_sbuf = (boundary_atom *) smalloc_pinned( sizeof(boundary_atom) * h_sbuf_cap,
+                    __FILE__, __LINE__ );
+        }
+
+        if ( cnt_hi + cnt_lo > 0 )
+        {
+            sCudaCheckMalloc( (void **) &d_sbuf, &d_sbuf_size,
+                    sizeof(boundary_atom) * (cnt_hi + cnt_lo), __FILE__, __LINE__ );
+            k_rebuild_ghost_pack <<< (N + bs - 1) / bs, bs, 0, s >>>
+                ( rd_atoms, N, cnt_lo, flag_hi, pos_hi, flag_lo, pos_lo,
+                  mpi_data->d_out_buffers[2 * d + 1].index,
+                  mpi_data->d_out_buffers[2 * d].index, d_sbuf );
+            cudaCheckError( );
+            sCudaMemcpyAsync( h_sbuf, d_sbuf, sizeof(boundary_atom) * (cnt_hi + cnt_lo),
+                    cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+            cudaStreamSynchronize( s );
+        }
+
+        /* the low region to the neighbor in the negative direction, the high region
+         * to the other one (SendRecv with Sort_Boundary_Atoms) */
+        ret = MPI_Isend( h_sbuf, cnt_lo * (int) sizeof(boundary_atom), MPI_BYTE,
+                nbr[0]->rank, tag + 2 * d, comm, &req[0] );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+        ret = MPI_Isend( h_sbuf + cnt_lo, cnt_hi * (int) sizeof(boundary_atom), MPI_BYTE,
+                nbr[1]->rank, tag + 2 * d + 1, comm, &req[1] );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+        for ( k = 0; k < 2; ++k )
+        {
+            ret = MPI_Probe( nbr[k]->rank, tag + 2 * d + 1 - k, comm, &stat );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            ret = MPI_Get_count( &stat, MPI_BYTE, &bytes_in );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            if ( bytes_in == MPI_UNDEFINED || bytes_in % (int) sizeof(boundary_atom) != 0 )
+            {
+                fprintf( stderr, "[ERROR] p%d: PUREMD_RENBR_DEVICE: message of ghost atoms with a part of a record\n",
+                        system->my_rank );
+                MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+            }
+            c[k] = bytes_in / (int) sizeof(boundary_atom);
+        }
+
+        if ( (size_t) (c[0] + c[1] + 1) > h_rbuf_cap )
+        {
+            if ( h_rbuf != NULL )
+            {
+                sfree_pinned( h_rbuf, __FILE__, __LINE__ );
+            }
+            h_rbuf_cap = (size_t) ((c[0] + c[1] + 1) * SAFE_ZONE) + 1024;
+            h_rbuf = (boundary_atom *) smalloc_pinned( sizeof(boundary_atom) * h_rbuf_cap,
+                    __FILE__, __LINE__ );
+        }
+
+        ret = MPI_Recv( h_rbuf, c[0] * (int) sizeof(boundary_atom), MPI_BYTE,
+                nbr[0]->rank, tag + 2 * d + 1, comm, MPI_STATUS_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+        ret = MPI_Recv( h_rbuf + c[0], c[1] * (int) sizeof(boundary_atom), MPI_BYTE,
+                nbr[1]->rank, tag + 2 * d, comm, MPI_STATUS_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+        ret = MPI_Waitall( 2, req, MPI_STATUSES_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+        if ( bad == FALSE && N + c[0] + c[1] >= cap )
+        {
+            bad = TRUE;
+            rd_reason = 5;
+            rd_reason_val[0] = n_new;
+            rd_reason_val[1] = N + c[0] + c[1];
+        }
+        if ( bad == FALSE )
+        {
+            if ( c[0] + c[1] > 0 )
+            {
+                dx[0] = nbr[0]->prdc[d] * system->big_box.box_norms[d];
+                dx[1] = nbr[1]->prdc[d] * system->big_box.box_norms[d];
+                sCudaCheckMalloc( (void **) &d_rbuf, &d_rbuf_size,
+                        sizeof(boundary_atom) * (c[0] + c[1]), __FILE__, __LINE__ );
+                sCudaMemcpyAsync( d_rbuf, h_rbuf, sizeof(boundary_atom) * (c[0] + c[1]),
+                        cudaMemcpyHostToDevice, s, __FILE__, __LINE__ );
+                k_rebuild_ghost_unpack <<< (c[0] + c[1] + bs - 1) / bs, bs, 0, s >>>
+                    ( rd_atoms, d_rbuf, N, c[0], c[0] + c[1], d, dx[0], dx[1] );
+                cudaCheckError( );
+                cudaStreamSynchronize( s );
+            }
+
+            res->scnt[2 * d] = cnt_lo;
+            res->scnt[2 * d + 1] = cnt_hi;
+            res->rstr[2 * d] = N;
+            res->rcnt[2 * d] = c[0];
+            res->rstr[2 * d + 1] = N + c[0];
+            res->rcnt[2 * d + 1] = c[1];
+            N += c[0] + c[1];
+        }
+    }
+
+    h_out[0] = 1;
+    h_out[1] = 0;
+    if ( bad == FALSE )
+    {
+        /* grid cells of the ghost atoms */
+        m = N - n_new;
+        if ( m > 0 )
+        {
+            blocks = (m + bs - 1) / bs;
+
+            k_rebuild_ghost_cells <<< blocks, bs, 0, s >>>
+                ( rd_atoms, geo, d_cell_lim, d_cell_lim + total, n_new, m, 1,
+                  cell_of, run_mark, d_err );
+            cudaCheckError( );
+
+            bytes = 0;
+            cub::DeviceScan::InclusiveScan( NULL, bytes, run_mark, run_str, cub::Max( ), m, s );
+            sCudaCheckMalloc( &d_temp, &d_temp_size, bytes, __FILE__, __LINE__ );
+            cub::DeviceScan::InclusiveScan( d_temp, bytes, run_mark, run_str, cub::Max( ), m, s );
+            cudaCheckError( );
+
+            k_rebuild_ghost_bin <<< blocks, bs, 0, s >>>
+                ( rd_atoms, d_cell_lim, d_cell_lim + total, n_new, m, cell_of, run_mark,
+                  run_str, system->d_my_grid.str, system->d_my_grid.end, run_cnt, d_err );
+            cudaCheckError( );
+        }
+
+        sCudaMemcpyAsync( h_out, d_err, sizeof(int) * 2,
+                cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+        if ( renbr_dev_mode == 2 )
+        {
+            /* grid cell ranges for the comparison: the host path overwrites them */
+            srealloc_check( (void **) &rd_h_grid, &rd_h_grid_size, sizeof(int) * 2 * total,
+                    TRUE, SAFE_ZONE, __FILE__, __LINE__ );
+            sCudaMemcpyAsync( rd_h_grid, system->d_my_grid.str, sizeof(int) * total,
+                    cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+            sCudaMemcpyAsync( rd_h_grid + total, system->d_my_grid.end, sizeof(int) * total,
+                    cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+        }
+        cudaStreamSynchronize( s );
+    }
+
+    ok = (bad == FALSE && h_out[0] == 0) ? TRUE : FALSE;
+    if ( bad == FALSE && h_out[0] != 0 )
+    {
+        rd_reason = 10 + h_out[0];
+        rd_reason_val[0] = n_new;
+        rd_reason_val[1] = N;
+    }
+    ret = MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD );
+    Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+    res->n = n_new;
+    res->N = N;
+    res->max_cell = h_out[1];
+
+    return ok;
+}
+
+
+
+/* one line from each rank that could not build the step on the device (first cases only) */
+static void Renbr_Dev_Report_Reason( reax_system const * const system, int step )
+{
+    if ( rd_reason != 0 && rd_reason_printed < 5 )
+    {
+        fprintf( stderr, "[INFO] p%d: step %d: reneighboring step not built on the device, reason %d (atoms of the rank %d, with ghost atoms %d, capacity %d)\n",
+                system->my_rank, step, rd_reason, rd_reason_val[0], rd_reason_val[1],
+                rd_reason_val[2] );
+        ++rd_reason_printed;
+    }
+}
+
+/* The atoms built by Renbr_Dev_Build become the atoms of the rank */
+static void Renbr_Dev_Commit( reax_system * const system,
+        control_params const * const control, storage * const workspace,
+        mpi_datatypes * const mpi_data, renbr_dev_result const * const res )
+{
+    int p;
+    grid const * const g = &system->my_grid;
+    cudaStream_t const s = control->gpu_streams[0];
+
+    sCudaMemcpyAsync( system->d_my_atoms, rd_atoms, sizeof(reax_atom) * res->N,
+            cudaMemcpyDeviceToDevice, s, __FILE__, __LINE__ );
+
+    for ( p = 0; p < 6; ++p )
+    {
+        system->my_nbrs[p].atoms_str = res->rstr[p];
+        system->my_nbrs[p].atoms_cnt = res->rcnt[p];
+        mpi_data->out_buffers[p].cnt = res->scnt[p];
+        mpi_data->d_out_buffers[p].cnt = -1;
+
+        /* host copies of the index lists for the setup of the exchanges */
+        if ( res->scnt[p] > 0 )
+        {
+            srealloc_check( (void **) &mpi_data->out_buffers[p].index,
+                    &mpi_data->out_buffers[p].index_size, sizeof(int) * res->scnt[p],
+                    TRUE, SAFE_ZONE, __FILE__, __LINE__ );
+            sCudaMemcpyAsync( mpi_data->out_buffers[p].index,
+                    mpi_data->d_out_buffers[p].index, sizeof(int) * res->scnt[p],
+                    cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+        }
+    }
+
+    system->n = res->n;
+    system->N = res->N;
+    gpu_ghost_src_ok = FALSE;
+
+    /* Bin_My_Atoms: capacity of the host grid cells */
+    if ( res->max_cell >= (int) CEIL( g->max_atoms * DANGER_ZONE ) )
+    {
+        workspace->realloc[RE_GCELL_ATOMS] = MAX( (int) CEIL( res->max_cell * SAFE_ZONE ),
+                MIN_GCELL_POPL );
+    }
+    else
+    {
+        workspace->realloc[RE_GCELL_ATOMS] = -1;
+    }
+
+    cudaStreamSynchronize( s );
+    ++rd_n_dev;
+}
+
+
+/* PUREMD_RENBR_DEVICE=2: the atoms built on the device against those of Comm_Atoms
+ * (called after it, before anything of it is copied to the device) */
+static void Renbr_Dev_Compare( reax_system const * const system,
+        control_params const * const control, mpi_datatypes const * const mpi_data,
+        renbr_dev_result const * const res, int built )
+{
+    static long steps = 0, not_built = 0, diffs = 0;
+    static reax_atom *h_atoms = NULL;
+    static size_t h_atoms_size = 0;
+    static int *h_idx = NULL;
+    static size_t h_idx_size = 0;
+    int i, k, p, shown;
+    long nd;
+    reax_atom const *a, *b;
+    grid const * const g = &system->my_grid;
+    cudaStream_t const s = control->gpu_streams[0];
+
+    ++steps;
+    nd = 0;
+    shown = 0;
+
+#define RD_DIFF( cond, ... ) \
+    if ( cond ) { ++nd; if ( diffs == 0 && shown < 8 ) { ++shown; fprintf( stderr, __VA_ARGS__ ); } }
+
+    if ( built == FALSE )
+    {
+        ++not_built;
+    }
+    else
+    {
+        RD_DIFF( res->n != system->n || res->N != system->N,
+                "[INFO] p%d: device n %d N %d, host n %d N %d\n",
+                system->my_rank, res->n, res->N, system->n, system->N );
+
+        for ( p = 0; p < 6; ++p )
+        {
+            RD_DIFF( res->rstr[p] != system->my_nbrs[p].atoms_str
+                    || res->rcnt[p] != system->my_nbrs[p].atoms_cnt
+                    || res->scnt[p] != mpi_data->out_buffers[p].cnt,
+                    "[INFO] p%d: neighbor %d: device ghosts %d + %d, list %d; host %d + %d, list %d\n",
+                    system->my_rank, p, res->rstr[p], res->rcnt[p], res->scnt[p],
+                    system->my_nbrs[p].atoms_str, system->my_nbrs[p].atoms_cnt,
+                    mpi_data->out_buffers[p].cnt );
+
+            if ( res->scnt[p] > 0 && res->scnt[p] == mpi_data->out_buffers[p].cnt )
+            {
+                srealloc_check( (void **) &h_idx, &h_idx_size, sizeof(int) * res->scnt[p],
+                        TRUE, SAFE_ZONE, __FILE__, __LINE__ );
+                sCudaMemcpyAsync( h_idx, mpi_data->d_out_buffers[p].index,
+                        sizeof(int) * res->scnt[p], cudaMemcpyDeviceToHost, s,
+                        __FILE__, __LINE__ );
+                cudaStreamSynchronize( s );
+                for ( i = 0; i < res->scnt[p]; ++i )
+                {
+                    RD_DIFF( h_idx[i] != mpi_data->out_buffers[p].index[i],
+                            "[INFO] p%d: list %d entry %d: device %d, host %d\n",
+                            system->my_rank, p, i, h_idx[i],
+                            mpi_data->out_buffers[p].index[i] );
+                }
+            }
+        }
+
+        if ( res->n == system->n && res->N == system->N )
+        {
+            srealloc_check( (void **) &h_atoms, &h_atoms_size, sizeof(reax_atom) * res->N,
+                    TRUE, SAFE_ZONE, __FILE__, __LINE__ );
+            sCudaMemcpyAsync( h_atoms, rd_atoms, sizeof(reax_atom) * res->N,
+                    cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
+            cudaStreamSynchronize( s );
+
+            for ( i = 0; i < res->N; ++i )
+            {
+                a = &h_atoms[i];
+                b = &system->my_atoms[i];
+                k = (a->orig_id != b->orig_id || a->type != b->type
+                        || a->num_bonds != b->num_bonds || a->num_hbonds != b->num_hbonds
+                        || a->x[0] != b->x[0] || a->x[1] != b->x[1] || a->x[2] != b->x[2]
+                        || a->q != b->q || a->imprt_id != b->imprt_id) ? 1 : 0;
+                if ( i < res->n )
+                {
+                    for ( p = 0; p < 3; ++p )
+                    {
+                        if ( a->v[p] != b->v[p] || a->f_old[p] != b->f_old[p] )
+                        {
+                            k = 1;
+                        }
+                    }
+                    for ( p = 0; p < 4; ++p )
+                    {
+                        if ( a->s[p] != b->s[p] || a->t[p] != b->t[p] )
+                        {
+                            k = 1;
+                        }
+                    }
+                }
+                RD_DIFF( k != 0,
+                        "[INFO] p%d: atom %d (%s): device id %d type %d x %.15g %.15g %.15g q %.15g import %d; host id %d type %d x %.15g %.15g %.15g q %.15g import %d\n",
+                        system->my_rank, i, (i < res->n) ? "native" : "ghost",
+                        a->orig_id, a->type, a->x[0], a->x[1], a->x[2], a->q, a->imprt_id,
+                        b->orig_id, b->type, b->x[0], b->x[1], b->x[2], b->q, b->imprt_id );
+            }
+        }
+
+        for ( i = 0; i < g->total; ++i )
+        {
+            RD_DIFF( rd_h_grid[i] != g->str[i] || rd_h_grid[g->total + i] != g->end[i],
+                    "[INFO] p%d: grid cell %d: device %d to %d, host %d to %d\n",
+                    system->my_rank, i, rd_h_grid[i], rd_h_grid[g->total + i],
+                    g->str[i], g->end[i] );
+        }
+    }
+#undef RD_DIFF
+
+    diffs += nd;
+
+    if ( steps == 1 || steps % 20 == 0 )
+    {
+        fprintf( stderr, "[INFO] p%d: reneighboring on the device against the host exchange: %ld steps, %ld differing values, %ld steps not built on the device (n %d, N %d)\n",
+                system->my_rank, steps, diffs, not_built, system->n, system->N );
+    }
 }
 
 
@@ -1276,6 +2293,73 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
 
 
 
+/* mgpu step 151 (diagnostic, PUREMD_EVT_TIMING=1): wall time of the parts of a
+ * reneighboring step of the NVE integrator, the device idle at every mark (so the
+ * step itself is slower with the switch); one line per 20 such steps from the first
+ * and the last rank, with the force computation of the other steps for comparison */
+enum
+{
+    EVS_TO_HOST = 0, EVS_HOST = 1, EVS_LISTS = 2, EVS_REALLOC = 3, EVS_TO_DEV = 4,
+    EVS_RESET = 5, EVS_NBRS = 6, EVS_FORCES = 7, EVS_FORCES_ORD = 8, EVS_NUM = 9
+};
+static int evs_on = -1;
+static double evs_t[EVS_NUM], evs_last = 0.0;
+static long evs_n = 0, evs_n_ord = 0;
+
+static int Evs_On( void )
+{
+    if ( evs_on < 0 ) {
+        char const * const e = getenv( "PUREMD_EVT_TIMING" );
+        int i;
+
+        evs_on = (e != NULL && atoi( e ) == 1) ? TRUE : FALSE;
+        for ( i = 0; i < EVS_NUM; ++i ) {
+            evs_t[i] = 0.0;
+        }
+    }
+
+    return evs_on;
+}
+
+/* slot < 0: start of an interval */
+static void Evs_Mark( int slot )
+{
+    double now;
+
+    if ( Evs_On( ) == FALSE ) {
+        return;
+    }
+
+    cudaDeviceSynchronize( );
+    now = MPI_Wtime( );
+    if ( slot >= 0 ) {
+        evs_t[slot] += now - evs_last;
+    }
+    evs_last = now;
+}
+
+static void Evs_Print( reax_system const * const system, control_params const * const control )
+{
+    int i;
+
+    if ( evs_n % 20 == 0 && (system->my_rank == MASTER_NODE || system->my_rank == control->nprocs - 1) ) {
+        fprintf( stderr, "[INFO] p%d: reneighboring step, mean of %ld (n %d, N %d), ms: atoms to host %.3f | exchange on the %s %.3f | exchange lists %.3f | reallocation %.3f | atoms to device %.3f | grid, reset %.3f | neighbor list %.3f | forces %.3f (other steps %.3f)\n",
+                system->my_rank, evs_n, system->n, system->N,
+                1.0e3 * evs_t[EVS_TO_HOST] / evs_n,
+                (renbr_dev_mode == 1) ? "device" : "host", 1.0e3 * evs_t[EVS_HOST] / evs_n,
+                1.0e3 * evs_t[EVS_LISTS] / evs_n, 1.0e3 * evs_t[EVS_REALLOC] / evs_n,
+                1.0e3 * evs_t[EVS_TO_DEV] / evs_n, 1.0e3 * evs_t[EVS_RESET] / evs_n,
+                1.0e3 * evs_t[EVS_NBRS] / evs_n, 1.0e3 * evs_t[EVS_FORCES] / evs_n,
+                (evs_n_ord > 0) ? 1.0e3 * evs_t[EVS_FORCES_ORD] / evs_n_ord : 0.0 );
+        for ( i = 0; i < EVS_NUM; ++i ) {
+            evs_t[i] = 0.0;
+        }
+        evs_n = 0;
+        evs_n_ord = 0;
+    }
+}
+
+
 int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
         simulation_data *data, storage *workspace, reax_list **lists,
         output_controls *out_control, mpi_datatypes *mpi_data )
@@ -1283,9 +2367,13 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
     int steps, renbr, ret;
     static int verlet_part1_done = FALSE, gen_nbr_list = FALSE, gpu_copy = FALSE;
     static int host_comm = TRUE;
+    int rd_built, rd_done;
+    renbr_dev_result rd_res;
     real dt;
 
     ret = SUCCESS;
+    rd_built = FALSE;
+    rd_done = FALSE;
     dt = control->dt;
     steps = data->step - data->prev_steps;
     if ( control->reneighbor_disp == 0 ) {
@@ -1326,14 +2414,44 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
         } else if ( renbr == TRUE
                 && GPU_Comm_Atoms_Self( system, control, workspace, mpi_data ) == TRUE ) {
             host_comm = FALSE;
+        } else if ( renbr == TRUE && Renbr_Dev_Mode( system, control ) != 0 ) {
+            /* several ranks: the atoms of a reneighboring step on the device
+             * (PUREMD_RENBR_DEVICE) */
+            Evs_Mark( -1 );
+            rd_built = Renbr_Dev_Build( system, control, mpi_data, &rd_res );
+            if ( rd_built == TRUE && renbr_dev_mode == 1 ) {
+                Renbr_Dev_Commit( system, control, workspace, mpi_data, &rd_res );
+                host_comm = FALSE;
+                rd_done = TRUE;
+                Evs_Mark( EVS_HOST );
+            } else if ( renbr_dev_mode == 1 ) {
+                if ( rd_n_host < 3 && system->my_rank == MASTER_NODE ) {
+                    fprintf( stderr, "[INFO] step %d: reneighboring on the device not possible on at least one rank (after %ld steps on the device), exchange on the host\n",
+                            data->step, rd_n_dev );
+                }
+                ++rd_n_host;
+            }
+            if ( rd_built == FALSE && host_atoms_cap >= 0 ) {
+                Renbr_Dev_Report_Reason( system, data->step );
+            }
         }
 
         if ( host_comm == TRUE ) {
+            if ( renbr == TRUE ) {
+                Evs_Mark( -1 );
+            }
             GPU_Copy_Atoms_Device_to_Host( system, control );
+            if ( renbr == TRUE ) {
+                Evs_Mark( EVS_TO_HOST );
+            }
             Comm_Atoms( system, control, data, workspace, mpi_data, renbr );
 
             if ( renbr == TRUE ) {
                 host_atoms_cap = system->total_cap;
+                Evs_Mark( EVS_HOST );
+                if ( renbr_dev_mode == 2 ) {
+                    Renbr_Dev_Compare( system, control, mpi_data, &rd_res, rd_built );
+                }
             }
         }
 
@@ -1343,8 +2461,9 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
             GPU_Copy_MPI_Data_Host_to_Device( control, mpi_data );
         }
 #else
-        if ( renbr == TRUE && host_comm == TRUE ) {
+        if ( renbr == TRUE && (host_comm == TRUE || rd_done == TRUE) ) {
             GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
+            Evs_Mark( EVS_LISTS );
         }
 #endif
 
@@ -1353,11 +2472,20 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
         verlet_part1_done = TRUE;
     }
 
+    if ( renbr == TRUE ) {
+        Evs_Mark( -1 );
+    }
     GPU_Reallocate_Part2( system, control, data, workspace, lists, mpi_data );
+    if ( renbr == TRUE ) {
+        Evs_Mark( EVS_REALLOC );
+    }
 
     if ( gpu_copy == FALSE ) {
         if ( host_comm == TRUE ) {
             GPU_Copy_Atoms_Host_to_Device( system, control );
+        }
+        if ( renbr == TRUE ) {
+            Evs_Mark( EVS_TO_DEV );
         }
 
         if ( renbr == TRUE && control->reneighbor_disp != 0 ) {
@@ -1369,6 +2497,9 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
         }
 
         GPU_Reset( system, control, data, workspace, lists, renbr );
+        if ( renbr == TRUE ) {
+            Evs_Mark( EVS_RESET );
+        }
 
         gpu_copy = TRUE;
     }
@@ -1392,11 +2523,17 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
             }
         }
     }
+    if ( renbr == TRUE ) {
+        Evs_Mark( EVS_NBRS );
+    } else {
+        Evs_Mark( -1 );
+    }
 
     if ( ret == SUCCESS ) {
         ret = GPU_Compute_Forces( system, control, data, workspace,
                 lists, out_control, mpi_data );
     }
+    Evs_Mark( (renbr == TRUE) ? EVS_FORCES : EVS_FORCES_ORD );
 
     if ( ret == SUCCESS ) {
         Velocity_Verlet_Part2( system, control, dt );
@@ -1404,6 +2541,15 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
         verlet_part1_done = FALSE;
         gpu_copy = FALSE;
         gen_nbr_list = FALSE;
+
+        if ( Evs_On( ) == TRUE ) {
+            if ( renbr == TRUE ) {
+                ++evs_n;
+                Evs_Print( system, control );
+            } else {
+                ++evs_n_ord;
+            }
+        }
     }
 
     return ret;
