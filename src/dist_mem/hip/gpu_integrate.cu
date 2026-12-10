@@ -1178,6 +1178,24 @@ static void GPU_Save_Reference_Positions( reax_system const * const system,
 }
 
 
+/* mgpu step 151: PUREMD_BOND_CAND_SYNC=1, see GPU_Displacement_Exceeded */
+static int Bond_Cand_Sync( reax_system const * const system )
+{
+    static int mode = -1;
+
+    if ( mode < 0 ) {
+        char const * const e = getenv( "PUREMD_BOND_CAND_SYNC" );
+
+        mode = (e != NULL && atoi( e ) == 1) ? TRUE : FALSE;
+        if ( mode == TRUE && system->my_rank == MASTER_NODE ) {
+            fprintf( stderr, "[INFO] bond candidates collected again on all ranks in the same steps (PUREMD_BOND_CAND_SYNC=1)\n" );
+        }
+    }
+
+    return mode;
+}
+
+
 /* returns: TRUE if some native atom has moved more than half the Verlet
  * buffer since the last rebuild (or no reference positions exist yet) */
 static int GPU_Displacement_Exceeded( reax_system const * const system,
@@ -1191,7 +1209,17 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
      * local decision is reduced over all ranks */
     if ( xref_n != system->n ) {
         exceeded = TRUE;
-        if ( control->nprocs > 1 ) {
+        if ( control->nprocs > 1 && Bond_Cand_Sync( system ) == TRUE ) {
+            /* the same two flags as below (a new neighbor list collects the bond
+             * candidates anyway) */
+            int red[2];
+
+            red[0] = exceeded;
+            red[1] = -1;
+            ret = MPI_Allreduce( MPI_IN_PLACE, red, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+            exceeded = red[0];
+        } else if ( control->nprocs > 1 ) {
             ret = MPI_Allreduce( MPI_IN_PLACE, &exceeded, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD );
             Check_MPI_Error( ret, __FILE__, __LINE__ );
         }
@@ -1222,7 +1250,23 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
     gpu_bond_cand_host_flag = (bchk == TRUE) ? ((flag[1] != 0) ? 1 : 0) : -1;
 
     exceeded = (flag[0] != 0) ? TRUE : FALSE;
-    if ( control->nprocs > 1 ) {
+    if ( control->nprocs > 1 && Bond_Cand_Sync( system ) == TRUE ) {
+        /* mgpu step 151 (PUREMD_BOND_CAND_SYNC=1): the bond candidates are collected
+         * again on every rank in the step in which one rank needs it. Decided per rank,
+         * the ranks collect in different steps and every such step waits for the
+         * collecting rank. The reduction of the neighbor list decision carries the
+         * second flag. */
+        int red[2];
+
+        red[0] = exceeded;
+        red[1] = gpu_bond_cand_host_flag;
+        ret = MPI_Allreduce( MPI_IN_PLACE, red, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+        exceeded = red[0];
+        if ( bchk == TRUE ) {
+            gpu_bond_cand_host_flag = red[1];
+        }
+    } else if ( control->nprocs > 1 ) {
         ret = MPI_Allreduce( MPI_IN_PLACE, &exceeded, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
     }

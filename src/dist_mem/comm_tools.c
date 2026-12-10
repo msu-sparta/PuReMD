@@ -26,6 +26,45 @@
 #include "tool_box.h"
 #include "vector.h"
 
+#include <limits.h>
+#include <stdlib.h>
+
+
+/* mgpu step 151 (diagnostic, PUREMD_EVT_TIMING=1): host time of the parts of the atom
+ * exchange of a reneighboring step, printed as means over the exchanges so far by the
+ * first and the last rank after every 20 exchanges; nothing else changes */
+enum
+{
+    EVT_T_COUNT = 0, EVT_T_PACK = 1, EVT_T_MPI = 2, EVT_T_UNPACK = 3,
+    EVT_BIN = 4, EVT_REORDER = 5,
+    EVT_B_COUNT = 6, EVT_B_PACK = 7, EVT_B_MPI = 8, EVT_B_UNPACK = 9,
+    EVT_BIN_BNDRY = 10, EVT_NUM = 11,
+};
+static int evt_on = -1;
+static int evt_base = -1;
+static double evt_t[EVT_NUM];
+static long evt_n = 0;
+
+
+/* mgpu step 151 (PUREMD_COMM_BYTES=1): the atom messages of a reneighboring step travel
+ * as bytes of the records instead of through their MPI struct types, whose records
+ * have a gap and are packed and unpacked element by element by the MPI library. All
+ * ranks run the same binary on the same kind of host, so the bytes are the records. */
+static int comm_bytes = -1;
+
+
+static int Comm_Bytes( void )
+{
+    if ( comm_bytes < 0 )
+    {
+        char const * const e = getenv( "PUREMD_COMM_BYTES" );
+
+        comm_bytes = (e != NULL && atoi( e ) == 1) ? TRUE : FALSE;
+    }
+
+    return comm_bytes;
+}
+
 
 #if defined(NEUTRAL_TERRITORY)
 void Setup_NT_Comm( reax_system * const system, control_params * const control,
@@ -632,11 +671,25 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
     neighbor_proc *nbr1, *nbr2;
     MPI_Aint extent, lower_bound;
     size_t type_size;
+    double evt_w[8];
+    /* the messages as bytes (PUREMD_COMM_BYTES=1): bmul bytes per record */
+    MPI_Datatype mtype;
+    int bmul;
 
     ret = MPI_Type_get_extent( type, &lower_bound, &extent );
     Check_MPI_Error( ret, __FILE__, __LINE__ );
 //    type_size = MPI_Aint_add( lower_bound, extent );
     type_size = extent;
+
+    mtype = type;
+    bmul = 1;
+    if ( Comm_Bytes( ) == TRUE && lower_bound == 0 && type_size > 1
+            && type_size < (size_t) INT_MAX )
+    {
+        /* the same decision on every rank: it depends on the type only */
+        mtype = MPI_BYTE;
+        bmul = (int) type_size;
+    }
 
     if ( clr == TRUE )
     {
@@ -656,7 +709,17 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
             cnt[i] = 0;
         }
 
+        if ( evt_base >= 0 )
+        {
+            evt_w[0] = MPI_Wtime( );
+        }
+
         count_func( system, start, end, d, out_bufs, cnt );
+
+        if ( evt_base >= 0 )
+        {
+            evt_w[1] = MPI_Wtime( );
+        }
 
         for ( i = 2 * d; i < 6; ++i )
         {
@@ -672,65 +735,110 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
 
         sort_func( system, start, end, d, out_bufs, mpi_data );
 
+        if ( evt_base >= 0 )
+        {
+            evt_w[2] = MPI_Wtime( );
+        }
+
         start = end;
 
         /* send both messages in dimension d */
-        ret = MPI_Isend( out_bufs[2 * d].out_atoms, out_bufs[2 * d].cnt,
-                type, nbr1->rank, 2 * d, comm, &req1 );
+        if ( bmul > 1 && (out_bufs[2 * d].cnt > INT_MAX / bmul
+                    || out_bufs[2 * d + 1].cnt > INT_MAX / bmul) )
+        {
+            fprintf( stderr, "[ERROR] p%d: PUREMD_COMM_BYTES=1: a message of %d or %d records of %d bytes does not fit an MPI count\n",
+                    system->my_rank, out_bufs[2 * d].cnt, out_bufs[2 * d + 1].cnt, bmul );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+        }
+
+        ret = MPI_Isend( out_bufs[2 * d].out_atoms, out_bufs[2 * d].cnt * bmul,
+                mtype, nbr1->rank, 2 * d, comm, &req1 );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
 
-        ret = MPI_Isend( out_bufs[2 * d + 1].out_atoms, out_bufs[2 * d + 1].cnt,
-                type, nbr2->rank, 2 * d + 1, comm, &req2 );
+        ret = MPI_Isend( out_bufs[2 * d + 1].out_atoms, out_bufs[2 * d + 1].cnt * bmul,
+                mtype, nbr2->rank, 2 * d + 1, comm, &req2 );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
 
         /* recv and unpack atoms from nbr1 in dimension d */
         ret = MPI_Probe( nbr1->rank, 2 * d + 1, comm, &stat1 );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
-        ret = MPI_Get_count( &stat1, type, &cnt1 );
+        ret = MPI_Get_count( &stat1, mtype, &cnt1 );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
 
-        if ( cnt1 == MPI_UNDEFINED )
+        if ( cnt1 == MPI_UNDEFINED || cnt1 % bmul != 0 )
         {
-            fprintf( stderr, "[ERROR] MPI_Get_count returned MPI_UNDEFINED\n" );
+            fprintf( stderr, "[ERROR] MPI_Get_count returned MPI_UNDEFINED or a part of a record\n" );
             MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
+        cnt1 /= bmul;
 
         smalloc_check( &mpi_data->in1_buffer, &mpi_data->in1_buffer_size,
                 type_size * cnt1, TRUE, SAFE_ZONE, __FILE__, __LINE__ );
 
-        ret = MPI_Recv( mpi_data->in1_buffer, cnt1, type,
+        ret = MPI_Recv( mpi_data->in1_buffer, cnt1 * bmul, mtype,
                 nbr1->rank, 2 * d + 1, comm, MPI_STATUS_IGNORE );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+        if ( evt_base >= 0 )
+        {
+            evt_w[3] = MPI_Wtime( );
+        }
 
         unpack( system, end, mpi_data->in1_buffer, cnt1, nbr1, d );
         end += cnt1;
 
+        if ( evt_base >= 0 )
+        {
+            evt_w[4] = MPI_Wtime( );
+        }
+
         /* recv and unpack atoms from nbr2 in dimension d */
         ret = MPI_Probe( nbr2->rank, 2 * d, comm, &stat2 );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
-        ret = MPI_Get_count( &stat2, type, &cnt2 );
+        ret = MPI_Get_count( &stat2, mtype, &cnt2 );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
 
-        if ( cnt2 == MPI_UNDEFINED )
+        if ( cnt2 == MPI_UNDEFINED || cnt2 % bmul != 0 )
         {
-            fprintf( stderr, "[ERROR] MPI_Get_count returned MPI_UNDEFINED\n" );
+            fprintf( stderr, "[ERROR] MPI_Get_count returned MPI_UNDEFINED or a part of a record\n" );
             MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
+        cnt2 /= bmul;
 
         smalloc_check( &mpi_data->in2_buffer, &mpi_data->in2_buffer_size,
                 type_size * cnt2, TRUE, SAFE_ZONE, __FILE__, __LINE__ );
 
-        ret = MPI_Recv( mpi_data->in2_buffer, cnt2, type,
+        ret = MPI_Recv( mpi_data->in2_buffer, cnt2 * bmul, mtype,
                 nbr2->rank, 2 * d, comm, MPI_STATUS_IGNORE );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
 
+        if ( evt_base >= 0 )
+        {
+            evt_w[5] = MPI_Wtime( );
+        }
+
         unpack( system, end, mpi_data->in2_buffer, cnt2, nbr2, d );
         end += cnt2;
+
+        if ( evt_base >= 0 )
+        {
+            evt_w[6] = MPI_Wtime( );
+        }
 
         ret = MPI_Wait( &req1, MPI_STATUS_IGNORE );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
         ret = MPI_Wait( &req2, MPI_STATUS_IGNORE );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+        if ( evt_base >= 0 )
+        {
+            evt_w[7] = MPI_Wtime( );
+            evt_t[evt_base + EVT_T_COUNT] += evt_w[1] - evt_w[0];
+            evt_t[evt_base + EVT_T_PACK] += evt_w[2] - evt_w[1];
+            evt_t[evt_base + EVT_T_MPI] += (evt_w[3] - evt_w[2]) + (evt_w[5] - evt_w[4])
+                + (evt_w[7] - evt_w[6]);
+            evt_t[evt_base + EVT_T_UNPACK] += (evt_w[4] - evt_w[3]) + (evt_w[6] - evt_w[5]);
+        }
     }
 
     return end;
@@ -747,7 +855,64 @@ void Comm_Atoms( reax_system * const system, control_params * const control,
     time = Get_Time( );
 #endif
 
-    if ( renbr == TRUE )
+    if ( renbr == TRUE && evt_on < 0 )
+    {
+        char const * const e = getenv( "PUREMD_EVT_TIMING" );
+
+        evt_on = (e != NULL && atoi( e ) == 1) ? TRUE : FALSE;
+    }
+
+    if ( renbr == TRUE && evt_on == TRUE )
+    {
+        /* the same calls as below, with the time of each part */
+        int k;
+        double w[5];
+
+        evt_base = EVT_T_COUNT;
+        system->n = SendRecv( system, mpi_data, mpi_data->mpi_atom_type,
+                &Count_Transfer_Atoms, &Sort_Transfer_Atoms,
+                &Unpack_Transfer_Message, TRUE );
+        evt_base = -1;
+
+        w[0] = MPI_Wtime( );
+        Bin_My_Atoms( system, workspace );
+        w[1] = MPI_Wtime( );
+        Reorder_My_Atoms( system );
+        w[2] = MPI_Wtime( );
+
+        evt_base = EVT_B_COUNT;
+        system->N = SendRecv( system, mpi_data, mpi_data->boundary_atom_type,
+                &Count_Boundary_Atoms, &Sort_Boundary_Atoms,
+                &Unpack_Exchange_Message, TRUE );
+        evt_base = -1;
+
+        w[3] = MPI_Wtime( );
+        Bin_Boundary_Atoms( system );
+        w[4] = MPI_Wtime( );
+
+        evt_t[EVT_BIN] += w[1] - w[0];
+        evt_t[EVT_REORDER] += w[2] - w[1];
+        evt_t[EVT_BIN_BNDRY] += w[4] - w[3];
+        ++evt_n;
+
+        if ( evt_n % 20 == 0 && (system->my_rank == 0 || system->my_rank == control->nprocs - 1) )
+        {
+            w[0] = 0.0;
+            for ( k = 0; k < EVT_NUM; ++k )
+            {
+                w[0] += evt_t[k];
+            }
+            fprintf( stderr, "[INFO] p%d: atom exchange on the host, mean of %ld (n %d, N %d), ms: all %.3f | transfer: count %.3f pack %.3f MPI %.3f unpack %.3f | bin %.3f reorder %.3f | boundary: count %.3f pack %.3f MPI %.3f unpack %.3f | bin ghosts %.3f\n",
+                    system->my_rank, evt_n, system->n, system->N, 1.0e3 * w[0] / evt_n,
+                    1.0e3 * evt_t[EVT_T_COUNT] / evt_n, 1.0e3 * evt_t[EVT_T_PACK] / evt_n,
+                    1.0e3 * evt_t[EVT_T_MPI] / evt_n, 1.0e3 * evt_t[EVT_T_UNPACK] / evt_n,
+                    1.0e3 * evt_t[EVT_BIN] / evt_n, 1.0e3 * evt_t[EVT_REORDER] / evt_n,
+                    1.0e3 * evt_t[EVT_B_COUNT] / evt_n, 1.0e3 * evt_t[EVT_B_PACK] / evt_n,
+                    1.0e3 * evt_t[EVT_B_MPI] / evt_n, 1.0e3 * evt_t[EVT_B_UNPACK] / evt_n,
+                    1.0e3 * evt_t[EVT_BIN_BNDRY] / evt_n );
+        }
+    }
+    else if ( renbr == TRUE )
     {
         /* transfer ownership of any previous local atoms
          * which have moved outside of this processor's local sim. box */

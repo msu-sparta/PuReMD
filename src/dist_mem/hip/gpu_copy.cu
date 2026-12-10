@@ -1567,6 +1567,7 @@ static void Halo_Dist_Dim_Batched( MPI_Comm comm, int kind, void * const x, int 
  * buffers of their own (channel), because they run on different streams. A wait that sees no
  * flag for a very long time gives up and sets an error word that the host
  * checks at the next exchange (no silent hang on a logic error).
+ * PUREMD_HALO_SHM_WAIT=1: the host waits for the flags first (see hd_host_wait).
  * Reductions (GPU_Halo_Shm_Reduce, used by the queued solver of PUREMD_CG_SHM=1 when
  * all ranks of the job are on one node): a one-thread kernel writes the partial
  * sums of this rank into its part of the block, publishes the round, waits for
@@ -1808,6 +1809,47 @@ GPU_GLOBAL void k_hd_coll_rvec( rvec * const f, int const * const ca_atom,
         f[a][0] = v0;
         f[a][1] = v1;
         f[a][2] = v2;
+    }
+}
+
+
+/* mgpu step 151, PUREMD_HALO_SHM_WAIT=1: the host waits for the flags of the neighbors
+ * before it queues the waiting kernel (which then returns at once). A waiting kernel
+ * occupies the GPU while it spins: next to kernels of another stream of the same rank
+ * (bonded terms next to the charge solver) it takes its share of the device, measured
+ * on MI300A as 1 to 3 ms per step for 772,096 atoms on 4 GPUs. A wait on the host
+ * leaves the GPU to the other streams, but the kernels after the exchange are then
+ * launched only when the neighbors have published: small systems with the queued
+ * solver lose 1 to 5% by it, so the default (0) stays the waiting kernel alone.
+ * (Waiting on the host only while another stream has work, tried with a stream
+ * query, measured the same as waiting on the host always and was not kept.) */
+static int hd_host_wait_mode = 0;
+
+static void hd_host_wait( char const * const base, int const * const pnode, int np,
+        size_t rsize, int ch, int seq )
+{
+    double t0 = -1.0;
+    unsigned int spins = 0;
+    int p = 0;
+
+    while ( p < np )
+    {
+        if ( *((volatile int const *) (base + (size_t) pnode[p] * rsize + 64 * ch)) - seq >= 0 )
+        {
+            ++p;
+        }
+        else if ( (++spins & 0xFFFFu) == 0 )
+        {
+            /* a neighbor that never publishes is reported by the waiting kernel */
+            if ( t0 < 0.0 )
+            {
+                t0 = MPI_Wtime( );
+            }
+            else if ( MPI_Wtime( ) - t0 > 10.0 )
+            {
+                break;
+            }
+        }
     }
 }
 
@@ -2057,6 +2099,12 @@ static void Halo_Direct_Setup( reax_system const * const system,
         }
         e = getenv( "PUREMD_HALO_SHM" );
         halo_direct_shm = (halo_direct != 0 && e != NULL && atoi( e ) != 0) ? 1 : 0;
+        e = getenv( "PUREMD_HALO_SHM_WAIT" );
+        hd_host_wait_mode = (halo_direct_shm != 0 && e != NULL && atoi( e ) == 1) ? 1 : 0;
+        if ( hd_host_wait_mode == 1 && system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[INFO] exchange through shared memory: the host waits for the neighbors (PUREMD_HALO_SHM_WAIT=1)\n" );
+        }
         e = getenv( "PUREMD_HALO_DIRECT_COLL" );
         halo_direct_coll = (e == NULL || atoi( e ) != 0) ? 1 : 0;
     }
@@ -2577,6 +2625,10 @@ static void Halo_Direct_Dist( reax_system const * const system, MPI_Comm comm, i
         {
             fl.f[p] = (volatile int *) (hd_dbase + (size_t) hd_pnode[p] * hd_rsize + 64 * ch);
         }
+        if ( hd_host_wait_mode == 1 )
+        {
+            hd_host_wait( hd_base, hd_pnode, hd_nshm, hd_rsize, ch, seq );
+        }
         k_hd_wait <<< 1, 32, 0, s >>>
             ( fl, seq, (volatile int *) (hd_dbase + (size_t) hd_nme * hd_rsize + HD_ERR_OFF) );
         hipCheckError( );
@@ -2726,6 +2778,10 @@ static void Halo_Direct_Coll_Forces( reax_system const * const system, MPI_Comm 
         for ( p = 0; p < hd_nshm; ++p )
         {
             fl.f[p] = (volatile int *) (hd_dbase + (size_t) hd_pnode[p] * hd_rsize + 64 * ch);
+        }
+        if ( hd_host_wait_mode == 1 )
+        {
+            hd_host_wait( hd_base, hd_pnode, hd_nshm, hd_rsize, ch, seq );
         }
         k_hd_wait <<< 1, 32, 0, s >>>
             ( fl, seq, (volatile int *) (hd_dbase + (size_t) hd_nme * hd_rsize + HD_ERR_OFF) );
