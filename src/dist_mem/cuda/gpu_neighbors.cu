@@ -716,9 +716,9 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
         rvec const * const pos,
         simulation_box my_ext_box, grid g, reax_list far_nbr_list,
         int n, int N, int * const far_nbrs, int * const max_far_nbrs,
-        int * const realloc, real cutoff2, int write_dvec )
+        int * const realloc, real cutoff2, int write_dvec, real gg2, int * const gg_end )
 {
-    int l, m, num_far, my_num_far, lane_id, c0, base, flag, offset, done;
+    int l, m, num_far, my_num_far, lane_id, c0, base, flag, offset, done, scan;
     int cnt, cstart, valid, excl, total, t, t0, src, s_start, s_excl, gi;
     lane_mask_t mask;
     real d, cutoff;
@@ -761,6 +761,14 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
     cutoff = SQR( g.cutoff[gi] );
     base = index_grid_nbrs( c[0], c[1], c[2], 0, &g );
 
+    /* step 152 (PUREMD_GHOST_TRIM): gg2 > 0 limits the pairs of two ghost atoms to
+     * that squared distance (GPU_Ghost_Pair_Cutoff). Compare mode (gg_end given): all
+     * pairs are kept, a second scan appends the pairs beyond the limit to the row of a
+     * ghost atom and gg_end marks where they start, so that a reader can tell them */
+    const int nscan = (gg_end != NULL && l >= n) ? 2 : 1;
+
+    for ( scan = 0; scan < nscan; ++scan )
+    {
     done = FALSE;
     for ( c0 = 0; done == FALSE; c0 += WARP_SIZE )
     {
@@ -788,8 +796,12 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
                 dvec[2] = xm[2] - x[2];
                 d = SQR( norm3d( dvec[0], dvec[1], dvec[2] ) );
 
-                /* ghost-ghost pairs restricted to the bond cutoff, as before */
-                flag = (d <= cutoff && (l < N || m < N || d <= cutoff2)) ? TRUE : FALSE;
+                /* the old restriction of the ghost-ghost pairs to the bond cutoff never
+                 * applied (l and m are always below N), so every pair within the list
+                 * cutoff was kept; with gg2 > 0 the pairs of two ghost atoms end at gg2 */
+                const int in_gg = (l < n || m < n || gg2 < 0.0 || d <= gg2) ? 1 : 0;
+                flag = (d <= cutoff && (l < N || m < N || d <= cutoff2)
+                        && in_gg == 1 - scan) ? TRUE : FALSE;
             }
 
             mask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
@@ -811,6 +823,12 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
         }
     }
 
+    if ( scan == 0 && gg_end != NULL && lane_id == 0 )
+    {
+        gg_end[l] = num_far;
+    }
+    }
+
     if ( lane_id == 0 )
     {
         Set_End_Index( l, num_far, &far_nbr_list );
@@ -829,7 +847,7 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
 GPU_GLOBAL void k_estimate_neighbors_full_flat( reax_atom const * const my_atoms,
         rvec const * const pos,
         simulation_box my_ext_box, grid g, int n, int N, int total_cap,
-        int * const far_nbrs, int * const max_far_nbrs, real cutoff2 )
+        int * const far_nbrs, int * const max_far_nbrs, real cutoff2, real gg2 )
 {
     int l, m, num_far, lane_id, c0, base, flag, done;
     int cnt, cstart, valid, excl, total, t, t0, src, s_start, s_excl;
@@ -888,7 +906,10 @@ GPU_GLOBAL void k_estimate_neighbors_full_flat( reax_atom const * const my_atoms
                     dvec[2] = xm[2] - x[2];
                     d = SQR( norm3d( dvec[0], dvec[1], dvec[2] ) );
 
-                    flag = (d <= cutoff && (l < N || m < N || d <= cutoff2)) ? TRUE : FALSE;
+                    /* step 152: pairs of two ghost atoms up to gg2 only (gg2 > 0), as in
+                     * k_generate_neighbor_lists_full_flat */
+                    flag = (d <= cutoff && (l < N || m < N || d <= cutoff2)
+                            && (l < n || m < n || gg2 < 0.0 || d <= gg2)) ? TRUE : FALSE;
                 }
 
                 num_far += LANE_POPC( __ballot_sync( FULL_WARP_MASK, flag == TRUE ) );
@@ -961,6 +982,11 @@ static rvec const * Nbr_Pack_Positions( reax_system const * const system,
 
 
 extern "C" int GPU_Dist_OTF_Active( control_params const * const control );
+/* step 152, PUREMD_GHOST_TRIM (gpu_forces.cu) */
+int GPU_Ghost_Trim_Mode( control_params const * const control );
+real GPU_Ghost_Pair_Cutoff( control_params const * const control );
+extern int *gpu_far_gg_end;
+static size_t far_gg_end_size = 0;
 
 /* The far list dvec is read only by the bonded and nonbonded paths that are off
  * when distances are computed on the fly (dist_otf), where it would be stale
@@ -997,6 +1023,15 @@ extern "C" int GPU_Generate_Neighbor_Lists( reax_system * const system,
     {
         const int write_dvec = Nbr_Write_Dvec( control );
         rvec const * const pos = Nbr_Pack_Positions( system, control );
+        /* step 152 (PUREMD_GHOST_TRIM): range of the ghost-ghost pairs; compare mode
+         * keeps all pairs and marks the end of the pairs within the range */
+        const real gg = GPU_Ghost_Pair_Cutoff( control );
+        const int gg_cmp = (GPU_Ghost_Trim_Mode( control ) >= 2) ? TRUE : FALSE;
+
+        if ( gg_cmp == TRUE ) {
+            sCudaCheckMalloc( (void **) &gpu_far_gg_end, &far_gg_end_size,
+                    sizeof(int) * system->total_cap, __FILE__, __LINE__ );
+        }
 
         k_generate_neighbor_lists_full_flat <<< control->blocks_warp_N, control->gpu_block_size,
                                             0, control->gpu_streams[0] >>>
@@ -1004,7 +1039,7 @@ extern "C" int GPU_Generate_Neighbor_Lists( reax_system * const system,
               *(lists[FAR_NBRS]), system->n, system->N,
               system->d_far_nbrs, system->d_max_far_nbrs,
               &workspace->d_workspace->realloc[RE_FAR_NBRS], SQR( control->bond_cut ),
-              write_dvec );
+              write_dvec, (gg > 0.0) ? SQR( gg ) : -1.0, (gg_cmp == TRUE) ? gpu_far_gg_end : NULL );
     }
     cudaCheckError( );
 
@@ -1053,7 +1088,10 @@ void GPU_Estimate_Num_Neighbors( reax_system * const system,
                                        0, control->gpu_streams[0] >>>
             ( system->d_my_atoms, pos, system->my_ext_box, system->d_my_grid,
               system->n, system->N, system->total_cap,
-              system->d_far_nbrs, system->d_max_far_nbrs, SQR( control->bond_cut ) );
+              system->d_far_nbrs, system->d_max_far_nbrs, SQR( control->bond_cut ),
+              /* step 152: the trimmed list holds fewer ghost-ghost pairs; the compare
+               * mode keeps all of them */
+              (GPU_Ghost_Trim_Mode( control ) == 1) ? SQR( GPU_Ghost_Pair_Cutoff( control ) ) : -1.0 );
     }
     cudaCheckError( );
 

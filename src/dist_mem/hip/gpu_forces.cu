@@ -64,6 +64,80 @@ int gpu_fsai_n = 0;
 /* rows stored (and the stride of the column-major arrays): gpu_fsai_n, or with the rows of
  * ghost atoms (gpu_fsai_xr == 2, mgpu step 151) the number of native and ghost atoms */
 int gpu_fsai_rows = 0;
+
+/* step 152, PUREMD_GHOST_TRIM (see gpu_ghost_trim below), state shared with
+ * gpu_bond_orders.cu and gpu_neighbors.cu:
+ * gpu_ghost_trim_now  1 while a force computation works on the trimmed lists
+ * gpu_bond_hop_dev    hop marks of the ghost atoms from the last bond candidate build
+ * gpu_bond_stamp_dev  one int on the device: the stamp of that build (mark = stamp + hop)
+ * gpu_far_gg_end      compare mode: per atom, the end of the pairs of its far neighbor
+ *                     row that the trimmed list keeps (they come first in the row)
+ * gpu_trim_gg_viol    one int on the device: pairs beyond that end that a reader of
+ *                     ghost rows has used (must stay 0) */
+int gpu_ghost_trim_now = 0;
+int *gpu_bond_hop_dev = NULL;
+int *gpu_bond_stamp_dev = NULL;
+int *gpu_far_gg_end = NULL;
+int *gpu_trim_gg_viol = NULL;
+
+
+/* PUREMD_GHOST_TRIM, read once: 0 off, 1 on, 2 compare mode, 3 its baseline */
+int GPU_Ghost_Trim_Mode( control_params const * const control )
+{
+    static int mode = -1;
+
+    if ( mode == -1 ) {
+        char const * const e = getenv( "PUREMD_GHOST_TRIM" );
+
+        mode = (e != NULL) ? atoi( e ) : 0;
+        if ( mode < 0 || mode > 3 || control->bond_cand <= 0 ) {
+            mode = 0;
+        }
+    }
+
+    return mode;
+}
+
+
+/* Largest distance, at the time the far neighbor list is built, of a pair of ghost atoms
+ * that a reader of ghost rows can need before the next list (-1: no limit, switch off).
+ * Readers of the rows of ghost atoms: the bond candidates (pairs up to the bond cutoff
+ * plus the candidate skin when they are collected; k_init_bonds_opt without candidates:
+ * up to the bond cutoff), the FSAI rows of ghost atoms (pairs up to fsai_rcut when the
+ * factor is built), the hydrogen bond rows (pairs with an atom of this rank only).
+ * A pair can come closer by the Verlet buffer between two lists, as for the
+ * nonbonded pairs. Charge matrix, van der Waals and Coulomb read rows of the atoms of
+ * this rank only. */
+real GPU_Ghost_Pair_Cutoff( control_params const * const control )
+{
+    const real buf = control->vlist_cut - control->nonb_cut;
+    real skin, r;
+
+    if ( GPU_Ghost_Trim_Mode( control ) == 0 ) {
+        return -1.0;
+    }
+
+    skin = (control->bond_cand_skin > 0.0 && control->bond_cand_skin < buf)
+        ? control->bond_cand_skin : buf;
+    r = MIN( control->nonb_cut, control->bond_cut ) + skin;
+    if ( control->qeq_fsai > 0 ) {
+        r = MAX( r, control->fsai_rcut );
+    }
+
+    return MIN( r + buf, control->vlist_cut );
+}
+
+
+static void Ghost_Trim_Dev_Init( )
+{
+    if ( gpu_bond_stamp_dev == NULL ) {
+        sHipMalloc( (void **) &gpu_bond_stamp_dev, sizeof(int), __FILE__, __LINE__ );
+        sHipMalloc( (void **) &gpu_trim_gg_viol, sizeof(int), __FILE__, __LINE__ );
+        hipMemset( gpu_bond_stamp_dev, 0, sizeof(int) );
+        hipMemset( gpu_trim_gg_viol, 0, sizeof(int) );
+        hipCheckError( );
+    }
+}
 int *gpu_fsai_col = NULL;
 real *gpu_fsai_val = NULL;
 static size_t fsai_col_size = 0, fsai_val_size = 0;
@@ -991,7 +1065,7 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
         real const * const tap_coef, reax_list far_nbr_list, int num_atom_types,
         int const * const ghost_src, real rcut, real cutoff, int K, int * const col,
         real * const val, int n, int gid_order, int n_nat, simulation_box box, real band,
-        fsai_cells cells )
+        fsai_cells cells, int const * const gg_end, int * const gg_viol )
 {
     __shared__ double sL[FSAI_WPB][FSAI_LDIM];
     __shared__ double sd[FSAI_WPB][FSAI_KMAX];
@@ -1059,6 +1133,11 @@ GPU_GLOBAL void __launch_bounds__(WARP_SIZE * FSAI_WPB) k_fsai_build_warp( reax_
                 r = norm3d( my_atoms[j].x[0] - x_i[0], my_atoms[j].x[1] - x_i[1],
                         my_atoms[j].x[2] - x_i[2] );
                 ok = (r <= rcut) ? 1 : 0;
+                /* step 152, compare mode: a pair of ghost atoms that the trimmed far
+                 * neighbor list would not hold */
+                if ( ok != 0 && gg_end != NULL && ghost_row != 0 && j >= n_nat && pj >= gg_end[i] ) {
+                    atomicAdd( gg_viol, 1 );
+                }
             }
         }
         msk = __ballot_sync( FULL_LANE_MASK, ok );
@@ -1568,15 +1647,25 @@ GPU_GLOBAL void k_bond_cand_save( reax_atom const * const my_atoms,
  * atoms and marks their ghost candidates (hop 1), pass 2 handles the hop 1 ghost atoms
  * and marks their unmarked ghost candidates (hop 2), pass 3 does the same for hop 2
  * and marks hop 3, pass 4 handles the hop 3 ghost atoms. All other ghost atoms get no
- * candidates and therefore empty bond lists. */
+ * candidates and therefore empty bond lists.
+ *
+ * trim (PUREMD_GHOST_TRIM, step 152): a hop 3 ghost atom is not part of any bonded term
+ * and of no bond whose coefficients are nonzero (those bonds have an end at hop 0 or 1).
+ * It only receives the force that the total bond order of a hop 2 atom puts on it, and
+ * it gathers that force through its own entries toward hop 2 atoms. Its bonds to hop 3
+ * atoms and to atoms without a bond list multiply zeros only. trim = 1: pass 4 keeps
+ * the candidates toward atoms up to hop 2 only. trim = 2 (compare mode): these come
+ * first in the row and end at cand_end, the other candidates follow and end at
+ * cand_end_full, so that the same candidates serve both the trimmed and the full rows. */
 GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
         reax_list far_nbr_list, real cutoff,
         int * const cand, int * const cand_end, int N, int const * const rebuild,
         real const * const rmax_tab, real skin, int num_atom_types,
         int n, int * const hop, int stamp, int pass, int * const cand_j,
-        int shift, int * const over )
+        int shift, int * const over, int trim, int * const cand_end_full,
+        int * const stamp_built, int const * const gg_end, int * const gg_viol )
 {
-    int i, j, pj, lane_id, itr, start_i, end_i, top, flag, cs, ce;
+    int i, j, pj, lane_id, itr, start_i, end_i, top, flag, cs, ce, scan;
     real r_ij;
     rvec x_i;
 
@@ -1595,11 +1684,19 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
             : far_nbr_list.max_intrs) >> shift;
     top = cs;
 
+    /* the stamp of this build, for the kernels that read the hop marks later */
+    if ( pass == 1 && i == 0 && lane_id == 0 ) {
+        *stamp_built = stamp;
+    }
+
     if ( pass == 1 ) {
         if ( i >= n ) {
             /* ghost atom: no candidates unless pass 2 or 3 picks it up */
             if ( lane_id == 0 ) {
                 cand_end[i] = cs;
+                if ( trim == 2 ) {
+                    cand_end_full[i] = cs;
+                }
             }
             return;
         }
@@ -1610,7 +1707,11 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
     }
     rvec_Copy( x_i, my_atoms[i].x );
     const int type_i = my_atoms[i].type;
+    /* compare mode: a second scan of the row of a hop 3 atom for the candidates that the
+     * trimmed row leaves out */
+    const int nscan = (pass == 4 && trim == 2) ? 2 : 1;
 
+    for ( scan = 0; scan < nscan; ++scan ) {
     for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
         r_ij = cutoff + 1.0;
         if ( pj < end_i ) {
@@ -1620,6 +1721,17 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
         /* no bond forms beyond the largest bonding distance of the two atom types */
         flag = (pj < end_i && r_ij <= cutoff
                 && r_ij <= rmax_tab[index_tbp(type_i, my_atoms[j].type, num_atom_types)] + skin) ? 1 : 0;
+        /* compare mode: a pair of ghost atoms that the trimmed far neighbor list would
+         * not hold */
+        if ( flag == 1 && scan == 0 && gg_end != NULL && i >= n && j >= n && pj >= gg_end[i] ) {
+            atomicAdd( gg_viol, 1 );
+        }
+        if ( flag == 1 && pass == 4 && trim > 0 ) {
+            /* hop 3 atom: scan 0 takes the candidates up to hop 2 (the marks are final
+             * after pass 3), scan 1 the others */
+            const int nearj = (j < n || (hop[j] > stamp && hop[j] <= stamp + 2)) ? 1 : 0;
+            flag = (nearj == 1 - scan) ? 1 : 0;
+        }
         const lane_mask_t wmask = __ballot_sync( FULL_WARP_MASK, flag );
 
         if ( flag ) {
@@ -1640,8 +1752,13 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
         pj += warpSize;
     }
 
-    if ( lane_id == 0 ) {
+    if ( scan == 0 && lane_id == 0 ) {
         cand_end[i] = MIN( top, ce );
+    }
+    }
+
+    if ( trim == 2 && lane_id == 0 ) {
+        cand_end_full[i] = MIN( top, ce );
     }
 }
 
@@ -1921,7 +2038,8 @@ GPU_GLOBAL void k_init_hbonds( reax_atom * const my_atoms,
 GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
         single_body_parameters const * const sbp, real cutoff,
         reax_list far_nbr_list, reax_list hbond_list,
-        int n, int N, int num_atom_types, int * const max_hbonds, int * const realloc )
+        int n, int N, int num_atom_types, int * const max_hbonds, int * const realloc,
+        int trim )
 {
     extern __shared__ hipcub::WarpScan<int>::TempStorage temp3[];
     int i, j, pj, lane_id, itr;
@@ -1953,7 +2071,9 @@ GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
      * for the reallocation check below */
     const int hb_cap = ihb_top + max_hbonds[i];
 
-    if ( (i < n && ihb == H_ATOM) || ihb == H_BONDING_ATOM ) {
+    /* step 152, trim: the rows of the acceptors (toward the hydrogen atoms of this
+     * rank) have no reader, the force kernels read the rows of the hydrogen atoms */
+    if ( (i < n && ihb == H_ATOM) || (ihb == H_BONDING_ATOM && trim == 0) ) {
         for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
             if ( pj < end_i ) {
                 j = far_nbr_list.far_nbr_list.nbr[pj];
@@ -2043,7 +2163,7 @@ GPU_GLOBAL void k_init_hbonds_opt( reax_atom * const my_atoms,
 GPU_GLOBAL void k_build_hbond_cand( reax_atom const * const my_atoms,
         single_body_parameters const * const sbp, real cutoff,
         reax_list far_nbr_list, int n, int N, int * const cand, int * const cand_end,
-        int * const cand_j, int shift, int * const over )
+        int * const cand_j, int shift, int * const over, int trim )
 {
     int i, j, pj, lane_id, base, cnt, keep, start_i, end_i, ihb, jhb, cs, ce;
     lane_mask_t mask;
@@ -2066,7 +2186,9 @@ GPU_GLOBAL void k_build_hbond_cand( reax_atom const * const my_atoms,
             : far_nbr_list.max_intrs) >> shift;
     cnt = 0;
 
-    if ( (i < n && ihb == H_ATOM) || ihb == H_BONDING_ATOM ) {
+    /* step 152, trim: the rows of the acceptors (toward the hydrogen atoms of this
+     * rank) have no reader, the force kernels read the rows of the hydrogen atoms */
+    if ( (i < n && ihb == H_ATOM) || (ihb == H_BONDING_ATOM && trim == 0) ) {
         for ( base = start_i; base < end_i; base += warpSize ) {
             pj = base + lane_id;
             keep = 0;
@@ -2108,7 +2230,7 @@ GPU_GLOBAL void k_init_hbonds_cand_pack( reax_atom * const my_atoms,
         reax_list far_nbr_list, reax_list hbond_list,
         int n, int N, int num_atom_types, int * const max_hbonds, int * const realloc,
         int const * const cand, int const * const cand_end,
-        vdw_atom const * const pk, int const * const cand_j, int shift )
+        vdw_atom const * const pk, int const * const cand_j, int shift, int trim )
 {
     extern __shared__ hipcub::WarpScan<int>::TempStorage temp3[];
     int i, j, pj, c, lane_id, itr;
@@ -2142,7 +2264,9 @@ GPU_GLOBAL void k_init_hbonds_cand_pack( reax_atom * const my_atoms,
      * for the reallocation check below */
     const int hb_cap = ihb_top + max_hbonds[i];
 
-    if ( (i < n && ihb == H_ATOM) || ihb == H_BONDING_ATOM ) {
+    /* step 152, trim: the rows of the acceptors (toward the hydrogen atoms of this
+     * rank) have no reader, the force kernels read the rows of the hydrogen atoms */
+    if ( (i < n && ihb == H_ATOM) || (ihb == H_BONDING_ATOM && trim == 0) ) {
         for ( itr = 0, c = start_i + lane_id; itr < (end_i - start_i + warpSize - 1) / warpSize; ++itr ) {
             /* candidates hold far neighbor list positions, in far list order */
             pj = (c < end_i) ? cand[c] : 0;
@@ -2593,7 +2717,7 @@ GPU_GLOBAL void k_estimate_storage_hbonds( reax_atom const * const my_atoms,
 GPU_GLOBAL void k_estimate_storage_hbonds_opt( reax_atom const * const my_atoms, 
         single_body_parameters const * const sbp, real cutoff1, real cutoff2, real cutoff3,
         reax_list far_nbr_list, int num_atom_types, int n, int N,
-        int total_cap, int * const hbonds, int * const max_hbonds )
+        int total_cap, int * const hbonds, int * const max_hbonds, int trim )
 {
     extern __shared__ hipcub::WarpReduce<int>::TempStorage temp6[];
     int i, j, pj, lane_id;
@@ -2624,7 +2748,9 @@ GPU_GLOBAL void k_estimate_storage_hbonds_opt( reax_atom const * const my_atoms,
             cutoff = cutoff2;
         } 
 
-        if ( (i < n && ihb == H_ATOM) || ihb == H_BONDING_ATOM ) {
+        /* step 152, trim: the rows of the acceptors (toward the hydrogen atoms of this
+         * rank) have no reader, the force kernels read the rows of the hydrogen atoms */
+        if ( (i < n && ihb == H_ATOM) || (ihb == H_BONDING_ATOM && trim == 0) ) {
             for ( pj = start_i + lane_id; pj < end_i; pj += warpSize ) { 
                 j = far_nbr_list.far_nbr_list.nbr[pj];
                 type_j = my_atoms[j].type;
@@ -3083,7 +3209,8 @@ void GPU_Estimate_Storages( reax_system * const system, control_params const * c
               control->nonb_cut, control->bond_cut, control->hbond_cut,
               *(lists[FAR_NBRS]), system->reax_param.num_atom_types,
               system->n, system->N, system->total_cap,
-              system->d_hbonds, system->d_max_hbonds );
+              system->d_hbonds, system->d_max_hbonds,
+              (GPU_Ghost_Trim_Mode( control ) == 1) ? 1 : 0 );
         hipCheckError( );
 
         GPU_Reduction_Sum( system->d_max_hbonds, system->d_total_hbonds,
@@ -3149,6 +3276,26 @@ static size_t bond_cand_size = 0, bond_cand_end_size = 0;
 static int *d_bond_hop = NULL;
 static size_t bond_hop_size = 0;
 static int bond_hop_stamp = 0;
+/* step 152, PUREMD_GHOST_TRIM: -1 not read yet, 0 off (default), 1 trimmed bond rows for
+ * the hop 3 ghost atoms (see k_build_bond_cand), 2 compare mode: every step is computed
+ * with trimmed rows and then with full rows and the same charges, the forces before
+ * the collection and the energies of the two passes are compared, the full pass is used;
+ * 3 baseline of the compare mode: full rows in both passes, which shows how much two
+ * computations of the same step differ by the order of the atomic additions alone */
+static int gpu_ghost_trim = -1;
+/* compare mode: 0 = the pass with trimmed rows comes next, 1 = the pass with full rows */
+static int ghost_trim_pass = 0;
+/* compare mode: ends of the full candidate rows */
+static int *d_bond_cand_end_full = NULL;
+static size_t bond_cand_end_full_size = 0;
+/* compare mode: forces and energies of the trimmed pass, statistics */
+static rvec *d_trim_f = NULL;
+static size_t trim_f_size = 0;
+static real trim_en[E_N];
+static long trim_cmp_steps = 0, trim_cmp_ndiff[5] = { 0, 0, 0, 0, 0 }, trim_cmp_natom[5] = { 0, 0, 0, 0, 0 };
+static long trim_cmp_en_steps = 0, trim_cmp_nviol = 0;
+static double trim_cmp_max[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 }, trim_cmp_fmax[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+static double trim_cmp_en_max = 0.0;
 rvec *d_bond_xref = NULL;
 /* step 47: squared half skin of the bond candidates and the result of the host side
  * displacement check of this step (-1: not checked) */
@@ -3228,6 +3375,12 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
 #endif
 
     renbr = IS_RENBR_STEP( control, data );
+
+    /* step 152: trimmed ghost work in this force computation (compare mode: in the
+     * first of the two passes) */
+    Ghost_Trim_Dev_Init( );
+    gpu_ghost_trim_now = (GPU_Ghost_Trim_Mode( control ) == 1
+            || (GPU_Ghost_Trim_Mode( control ) == 2 && ghost_trim_pass == 0)) ? 1 : 0;
 
     /* reset reallocation flags on device */
     if ( cm_done == FALSE ) {
@@ -3410,6 +3563,10 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                         sizeof(int) * system->total_cap, __FILE__, __LINE__ );
                 sHipMemsetAsync( d_bond_hop, 0, sizeof(int) * system->total_cap,
                         control->gpu_streams[1], __FILE__, __LINE__ );
+                if ( gpu_ghost_trim >= 2 ) {
+                    sHipCheckMalloc( (void **) &d_bond_cand_end_full, &bond_cand_end_full_size,
+                            sizeof(int) * system->total_cap, __FILE__, __LINE__ );
+                }
 
                 /* new neighbor list: always collect the candidates again */
                 sHipMemsetAsync( d_bond_cand_flag, 1, sizeof(int),
@@ -3437,6 +3594,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 }
             }
 
+            gpu_bond_hop_dev = d_bond_hop;
+
             /* a new stamp per call, so that old hop marks never match */
             bond_hop_stamp = (bond_hop_stamp > 2000000000) ? 8 : bond_hop_stamp + 8;
 
@@ -3453,7 +3612,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                       d_bond_cand, d_bond_cand_end, system->N, d_bond_cand_flag,
                       d_bond_rmax, bond_cand_skin, system->reax_param.num_atom_types,
                       system->n, d_bond_hop, bond_hop_stamp, pass, d_bond_cand_j,
-                      bond_cand_shift, d_cand_over );
+                      bond_cand_shift, d_cand_over, MIN( MAX( gpu_ghost_trim, 0 ), 2 ), d_bond_cand_end_full,
+                      gpu_bond_stamp_dev, (gpu_ghost_trim >= 2) ? gpu_far_gg_end : NULL, gpu_trim_gg_viol );
                 hipCheckError( );
             }
 
@@ -3475,7 +3635,11 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                   control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
                   system->n, system->N, system->reax_param.num_atom_types,
                   system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS],
-                  d_bond_cand, d_bond_cand_end, d_vdw_pack, d_bond_cand_j,
+                  d_bond_cand,
+                  /* compare mode, pass with full rows: the full ends of the same candidates */
+                  (gpu_ghost_trim == 3 || (gpu_ghost_trim == 2 && ghost_trim_pass == 1))
+                  ? d_bond_cand_end_full : d_bond_cand_end,
+                  d_vdw_pack, d_bond_cand_j,
                   d_bond_ln, bond_cand_shift );
             hipCheckError( );
         } else {
@@ -3534,7 +3698,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                     ( system->d_my_atoms, system->reax_param.d_sbp,
                       MIN( control->nonb_cut, control->hbond_cut ) + (control->vlist_cut - control->nonb_cut),
                       *(lists[FAR_NBRS]), system->n, system->N, d_hbond_cand, d_hbond_cand_end,
-                      d_hbond_cand_j, hbond_cand_shift, d_cand_over + 1 );
+                      d_hbond_cand_j, hbond_cand_shift, d_cand_over + 1,
+                      (GPU_Ghost_Trim_Mode( control ) == 1) ? 1 : 0 );
                 hipCheckError( );
             }
 
@@ -3547,7 +3712,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                   MIN( control->nonb_cut, control->hbond_cut ), *(lists[FAR_NBRS]), *(lists[HBONDS]),
                   system->n, system->N, system->reax_param.num_atom_types,
                   system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS],
-                  d_hbond_cand, d_hbond_cand_end, d_vdw_pack, d_hbond_cand_j, hbond_cand_shift );
+                  d_hbond_cand, d_hbond_cand_end, d_vdw_pack, d_hbond_cand_j, hbond_cand_shift,
+                  gpu_ghost_trim_now );
             hipCheckError( );
         } else {
             k_init_hbonds_opt <<< control->blocks_warp_N, control->gpu_block_size,
@@ -3556,7 +3722,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 ( system->d_my_atoms, system->reax_param.d_sbp,
                   MIN( control->nonb_cut, control->hbond_cut ), *(lists[FAR_NBRS]), *(lists[HBONDS]),
                   system->n, system->N, system->reax_param.num_atom_types,
-                  system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS] );
+                  system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS],
+                  gpu_ghost_trim_now );
             hipCheckError( );
         }
 
@@ -3750,7 +3917,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                       (fsai_id_order >= 2 && (control->nprocs == 1 || gpu_fsai_xr != FALSE)) ? 2
                       : ((gpu_fsai_xr != FALSE || fsai_id_order == 1) ? 1 : 0),
                       (gpu_fsai_xr == 2) ? system->n : 0, system->my_box,
-                      control->fsai_rcut + (control->vlist_cut - control->nonb_cut), fc );
+                      control->fsai_rcut + (control->vlist_cut - control->nonb_cut), fc,
+                      (GPU_Ghost_Trim_Mode( control ) >= 2) ? gpu_far_gg_end : NULL, gpu_trim_gg_viol );
                 hipCheckError( );
 
                 /* transposed copy for the product with G^T (gpu_spar_lin_alg.cu): a row
@@ -3961,6 +4129,11 @@ int GPU_Init_Forces_No_Charges( reax_system * const system, control_params * con
 
     renbr = IS_RENBR_STEP( control, data );
 
+    /* step 152: this path takes the bonds from the far neighbor list without the
+     * candidates, so the hop marks are not kept current: no trimmed bond work here */
+    Ghost_Trim_Dev_Init( );
+    gpu_ghost_trim_now = 0;
+
     /* reset reallocation flags on device */
     if ( bonds_done == FALSE ) {
         sHipMemsetAsync( &workspace->d_workspace->realloc[RE_BONDS], FALSE, sizeof(int), 
@@ -4057,7 +4230,8 @@ int GPU_Init_Forces_No_Charges( reax_system * const system, control_params * con
             ( system->d_my_atoms, system->reax_param.d_sbp,
               MIN( control->nonb_cut, control->hbond_cut ), *(lists[FAR_NBRS]), *(lists[HBONDS]),
               system->n, system->N, system->reax_param.num_atom_types,
-              system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS] );
+              system->d_max_hbonds, &workspace->d_workspace->realloc[RE_HBONDS],
+              (GPU_Ghost_Trim_Mode( control ) == 1) ? 1 : 0 );
         hipCheckError( );
 
 #if defined(LOG_PERFORMANCE)
@@ -4273,11 +4447,193 @@ static int GPU_Coll_Forces_Self( reax_system const * const system,
 }
 
 
+/* compare mode: largest difference of two passes, as a fraction of the largest force
+ * component, that still counts as rounding */
+#define GHOST_TRIM_CMP_TOL (1.0e-10)
+
+
+/* step 152: PUREMD_GHOST_TRIM, with a note at the first force computation */
+static void Ghost_Trim_Init( reax_system const * const system, control_params const * const control )
+{
+    if ( gpu_ghost_trim == -1 ) {
+        gpu_ghost_trim = GPU_Ghost_Trim_Mode( control );
+        if ( gpu_ghost_trim > 0 && system->my_rank == MASTER_NODE ) {
+            fprintf( stderr, "[INFO] PUREMD_GHOST_TRIM=%d: %s (ghost-ghost pairs of the neighbor list up to %.2f A, bond rows of the ghost atoms three bonds away only toward atoms two bonds away, bond orders corrected only for bonds within one bond of this rank, no hydrogen bond rows for acceptors)\n",
+                    gpu_ghost_trim,
+                    (gpu_ghost_trim == 1) ? "ghost work trimmed"
+                    : ((gpu_ghost_trim == 2) ? "compare mode, every step is computed with the trimmed ghost work and then with the full work, the full result is used"
+                    : "baseline of the compare mode, every step is computed twice with the full ghost work"),
+                    GPU_Ghost_Pair_Cutoff( control ) );
+        }
+    }
+}
+
+
+/* all work queued on the device is done */
+static void Ghost_Trim_Sync( control_params const * const control )
+{
+    for ( int i = 0; i < MAX_GPU_STREAMS; ++i ) {
+        hipStreamSynchronize( control->gpu_streams[i] );
+    }
+}
+
+
+/* compare mode, pass with trimmed rows: keep the forces before the collection and
+ * the energies */
+static void Ghost_Trim_Capture( reax_system const * const system, control_params const * const control,
+        simulation_data const * const data, storage const * const workspace )
+{
+    Ghost_Trim_Sync( control );
+    sHipCheckMalloc( (void **) &d_trim_f, &trim_f_size,
+            sizeof(rvec) * system->total_cap, __FILE__, __LINE__ );
+    hipMemcpy( d_trim_f, workspace->d_workspace->f, sizeof(rvec) * system->N,
+            hipMemcpyDeviceToDevice );
+    hipMemcpy( trim_en, data->d_my_en, sizeof(real) * E_N, hipMemcpyDeviceToHost );
+    hipCheckError( );
+}
+
+
+/* compare mode, pass with full rows: compare the forces before the collection, atom by
+ * atom, and the energies with those of the trimmed pass. Classes: 0 atoms of this rank,
+ * 1 to 3 ghost atoms by hop mark, 4 ghost atoms without a bond row. Expected:
+ * differences in the last digits only, in every class, as in the baseline (mode 3). */
+static void Ghost_Trim_Compare( reax_system const * const system, control_params const * const control,
+        simulation_data const * const data, storage const * const workspace )
+{
+    static rvec *h_a = NULL, *h_b = NULL;
+    static int *h_hop = NULL;
+    static size_t h_cap = 0;
+    real en[E_N];
+    int i, k, c, bad, base, ggv;
+    static int ggv_seen = 0;
+    long nd[5] = { 0, 0, 0, 0, 0 }, nv;
+    double d, tol, mx[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
+
+    Ghost_Trim_Sync( control );
+    if ( (size_t) system->N > h_cap ) {
+        free( h_a );
+        free( h_b );
+        free( h_hop );
+        h_cap = (size_t) system->total_cap;
+        h_a = (rvec *) malloc( sizeof(rvec) * h_cap );
+        h_b = (rvec *) malloc( sizeof(rvec) * h_cap );
+        h_hop = (int *) malloc( sizeof(int) * h_cap );
+    }
+    hipMemcpy( h_a, d_trim_f, sizeof(rvec) * system->N, hipMemcpyDeviceToHost );
+    hipMemcpy( h_b, workspace->d_workspace->f, sizeof(rvec) * system->N, hipMemcpyDeviceToHost );
+    hipMemcpy( h_hop, d_bond_hop, sizeof(int) * system->N, hipMemcpyDeviceToHost );
+    hipMemcpy( en, data->d_my_en, sizeof(real) * E_N, hipMemcpyDeviceToHost );
+    hipMemcpy( &ggv, gpu_trim_gg_viol, sizeof(int), hipMemcpyDeviceToHost );
+    hipCheckError( );
+    if ( ggv != ggv_seen ) {
+        fprintf( stderr, "[WARNING] p%d: PUREMD_GHOST_TRIM=%d step %d: %d pairs of ghost atoms beyond the trimmed range of the neighbor list were used (bond candidates or FSAI rows)\n",
+                system->my_rank, gpu_ghost_trim, data->step, ggv );
+        ggv_seen = ggv;
+    }
+
+    /* the hop marks of the last candidate build share the largest stamp (a multiple
+     * of 8); older marks belong to atoms that the last build did not reach */
+    base = 0;
+    for ( i = system->n; i < system->N; ++i ) {
+        base = MAX( base, h_hop[i] & ~7 );
+    }
+    /* the two passes add the same terms with atomic additions in an order that is not
+     * fixed, so they differ in the last digits; a difference above this fraction of
+     * the largest force component is reported as a violation */
+    tol = 0.0;
+    for ( i = 0; i < system->n; ++i ) {
+        for ( k = 0; k < 3; ++k ) {
+            tol = MAX( tol, FABS( h_b[i][k] ) );
+        }
+    }
+    tol *= GHOST_TRIM_CMP_TOL;
+    nv = 0;
+
+    for ( i = 0; i < system->N; ++i ) {
+        if ( i < system->n ) {
+            c = 0;
+        } else {
+            c = h_hop[i] - base;
+            if ( base == 0 || c < 1 || c > 3 ) {
+                c = 4;
+            }
+        }
+        d = 0.0;
+        for ( k = 0; k < 3; ++k ) {
+            d = MAX( d, FABS( h_a[i][k] - h_b[i][k] ) );
+            trim_cmp_fmax[c] = MAX( trim_cmp_fmax[c], FABS( h_b[i][k] ) );
+        }
+        ++trim_cmp_natom[c];
+        if ( d > 0.0 || d != d ) {
+            ++nd[c];
+            mx[c] = (d != d) ? 1.0e300 : MAX( mx[c], d );
+        }
+        if ( d > tol || d != d ) {
+            ++nv;
+        }
+    }
+
+    bad = (nv > 0) ? TRUE : FALSE;
+    for ( c = 0; c < 5; ++c ) {
+        trim_cmp_ndiff[c] += nd[c];
+        trim_cmp_max[c] = MAX( trim_cmp_max[c], mx[c] );
+    }
+    trim_cmp_nviol += nv;
+    d = 0.0;
+    for ( k = 0; k < E_N; ++k ) {
+        /* not a number in both passes counts as equal (entries that no kernel sets) */
+        if ( en[k] != trim_en[k] && !(en[k] != en[k] && trim_en[k] != trim_en[k]) ) {
+            d = MAX( d, FABS( en[k] - trim_en[k] ) );
+            if ( !(FABS( en[k] - trim_en[k] ) <= GHOST_TRIM_CMP_TOL * MAX( FABS( en[k] ), 1.0 )) ) {
+                bad = TRUE;
+            }
+        }
+    }
+    if ( d > 0.0 ) {
+        ++trim_cmp_en_steps;
+        trim_cmp_en_max = MAX( trim_cmp_en_max, d );
+    }
+    ++trim_cmp_steps;
+
+    if ( bad == TRUE ) {
+        static int shown = 0;
+
+        if ( shown < 20 ) {
+            ++shown;
+            fprintf( stderr, "[WARNING] p%d: PUREMD_GHOST_TRIM=%d step %d: %ld atoms differ by more than %.3e; atoms that differ (largest difference): owned %ld (%.3e), hop 1 %ld (%.3e), hop 2 %ld (%.3e), hop 3 %ld (%.3e), no bond row %ld (%.3e); largest energy difference %.3e\n",
+                    system->my_rank, gpu_ghost_trim, data->step, nv, tol, nd[0], mx[0], nd[1], mx[1], nd[2], mx[2],
+                    nd[3], mx[3], nd[4], mx[4], d );
+        }
+    }
+    if ( trim_cmp_steps == 1 || trim_cmp_steps == 10 || trim_cmp_steps == 100
+            || trim_cmp_steps % 500 == 0 ) {
+        fprintf( stderr, "[INFO] p%d: PUREMD_GHOST_TRIM=%d after %ld force computations: %ld atom-steps above the tolerance (%.1e of the largest force); atom-steps that differ / compared (largest difference, largest force component): owned %ld / %ld (%.3e, %.3e); hop 1 %ld / %ld (%.3e, %.3e); hop 2 %ld / %ld (%.3e, %.3e); hop 3 %ld / %ld (%.3e, %.3e); no bond row %ld / %ld (%.3e, %.3e); steps with an energy difference %ld (largest %.3e); ghost pairs used beyond the trimmed neighbor range %d\n",
+                system->my_rank, gpu_ghost_trim, trim_cmp_steps, trim_cmp_nviol, GHOST_TRIM_CMP_TOL,
+                trim_cmp_ndiff[0], trim_cmp_natom[0], trim_cmp_max[0], trim_cmp_fmax[0],
+                trim_cmp_ndiff[1], trim_cmp_natom[1], trim_cmp_max[1], trim_cmp_fmax[1],
+                trim_cmp_ndiff[2], trim_cmp_natom[2], trim_cmp_max[2], trim_cmp_fmax[2],
+                trim_cmp_ndiff[3], trim_cmp_natom[3], trim_cmp_max[3], trim_cmp_fmax[3],
+                trim_cmp_ndiff[4], trim_cmp_natom[4], trim_cmp_max[4], trim_cmp_fmax[4],
+                trim_cmp_en_steps, trim_cmp_en_max, ggv );
+    }
+}
+
+
 static void GPU_Compute_Total_Force( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace,
         reax_list ** const lists, mpi_datatypes * const mpi_data )
 {
     GPU_Total_Forces_Part1( system, control, data, workspace, lists );
+
+    /* step 152, compare mode: the forces before the collection */
+    if ( gpu_ghost_trim >= 2 ) {
+        if ( ghost_trim_pass == 0 ) {
+            /* trimmed pass: kept for the comparison, not collected, not used */
+            Ghost_Trim_Capture( system, control, data, workspace );
+            return;
+        }
+        Ghost_Trim_Compare( system, control, data, workspace );
+    }
 
     /* single rank, periodic: fold the ghost forces back on the device */
     if ( GPU_Coll_Forces_Self( system, control, workspace, mpi_data ) == TRUE )
@@ -4380,6 +4736,8 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
 #endif
 
     ret = SUCCESS;
+
+    Ghost_Trim_Init( system, control );
 
     if ( control->charge_freq > 0
             && (data->step - data->prev_steps) % control->charge_freq == 0 ) {
@@ -4493,7 +4851,10 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
         time = Get_Time( );
 #endif
 
-        if ( charge_flag == TRUE ) {
+        /* step 152, compare mode: the pass with full rows keeps the charges of the pass
+         * with trimmed rows (same positions, same charge matrix), so that the two passes
+         * differ in the bond rows only */
+        if ( charge_flag == TRUE && !(gpu_ghost_trim >= 2 && ghost_trim_pass == 1) ) {
             GPU_Compute_Charges( system, control, data,
                     workspace, out_control, mpi_data, control->gpu_streams[5] );
         }
@@ -4530,6 +4891,21 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
             nonbonded_forces_part1_done = FALSE;
 
             return FAILURE;
+        }
+
+        /* step 152, compare mode: the pass with trimmed rows is complete and its forces
+         * are kept; compute the step again with full rows */
+        if ( gpu_ghost_trim >= 2 ) {
+            if ( ghost_trim_pass == 0 ) {
+                hipStreamSynchronize( control->gpu_streams[0] );
+                ghost_trim_pass = 1;
+                init_forces_done = FALSE;
+                nonbonded_forces_part1_done = FALSE;
+
+                return GPU_Compute_Forces( system, control, data, workspace, lists,
+                        out_control, mpi_data );
+            }
+            ghost_trim_pass = 0;
         }
 
 #if defined(LOG_PERFORMANCE)

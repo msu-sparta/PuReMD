@@ -31,6 +31,10 @@ extern int gpu_vdw_pack_gen;
 /* layout of f_vdw_clmb in the current step, see gpu_nonbonded.cu */
 extern int gpu_f_vdw_clmb_soa;
 extern hipEvent_t pack_ev;
+/* step 152, PUREMD_GHOST_TRIM (gpu_forces.cu) */
+extern int gpu_ghost_trim_now;
+extern int *gpu_bond_hop_dev;
+extern int *gpu_bond_stamp_dev;
 typedef struct
 {
     double ovc;
@@ -713,7 +717,8 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
         single_body_parameters const * const sbp, two_body_parameters const * const tbp, 
         real * const total_bond_order, real const * const Deltap, real const * const Deltap_boc,
         reax_list bond_list, int num_atom_types, int N, real const * const ex,
-        vdw_atom const * const ap, bo_pp const * const bpp )
+        vdw_atom const * const ap, bo_pp const * const bpp,
+        int n, int trim, int const * const hop, int const * const stamp_built )
 {
     extern __shared__ hipcub::WarpReduce<double>::TempStorage temp2[];
     int i, j, pj, type_i, type_j, thread_id, warp_id, lane_id, itr;
@@ -748,6 +753,12 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
     start_i = Start_Index( i, &bond_list );
     end_i = End_Index( i, &bond_list );
     total_bond_order_i = 0.0;
+    /* step 152, trim: a corrected bond order and its coefficients are used only for a
+     * bond with an end that is an atom of this rank or a ghost atom one bond away (hop
+     * mark 1): every bonded term has its central atoms on this rank. Other bonds keep
+     * the uncorrected values, which only meet zero coefficients in the force sums. */
+    const int sb = (trim != 0) ? *stamp_built : 0;
+    const int far_i = (trim != 0 && i >= n && hop[i] != sb + 1) ? 1 : 0;
 
     for ( itr = 0, pj = start_i + lane_id; itr < (end_i - start_i + LW_BO2 - 1) / LW_BO2; ++itr ) {
         if ( pj < end_i ) {
@@ -759,7 +770,8 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
                 tbp_ij = index_tbp(type_i, type_j, num_atom_types);
                 const bo_pp P = bpp[tbp_ij];
 
-                if ( P.ovc < 0.001 && P.v13cor < 0.001 ) {
+                if ( (far_i != 0 && j >= n && hop[j] != sb + 1)
+                        || (P.ovc < 0.001 && P.v13cor < 0.001) ) {
                     /* There is no correction to bond orders nor to derivatives of
                      * bond order prime! So we leave bond orders unchanged and
                      * set derivative of bond order coefficients s.t.
@@ -1445,7 +1457,9 @@ void GPU_Compute_Bond_Orders( reax_system const * const system,
               system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
               workspace->d_workspace->Deltap, workspace->d_workspace->Deltap_boc,
               *(lists[BONDS]), system->reax_param.num_atom_types, system->N, d_bo_ex,
-              d_vdw_pack, d_bo_pp );
+              d_vdw_pack, d_bo_pp, system->n,
+              (gpu_ghost_trim_now != 0 && gpu_bond_hop_dev != NULL) ? 1 : 0,
+              gpu_bond_hop_dev, gpu_bond_stamp_dev );
         hipCheckError( );
     } else {
         /* records not packed again since the last call: the same terms from the atom array */
