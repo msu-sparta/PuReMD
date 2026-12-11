@@ -4902,8 +4902,21 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
                 init_forces_done = FALSE;
                 nonbonded_forces_part1_done = FALSE;
 
-                return GPU_Compute_Forces( system, control, data, workspace, lists,
-                        out_control, mpi_data );
+                /* the pass with full work can ask for storage that the pass with trimmed
+                 * work did not need (bond rows, hydrogen bond rows, then the angle list):
+                 * it is grown here, as the step routine does between two tries, so that
+                 * these tries do not add to the tries of the step, which are limited
+                 * (MAX_RETRIES) and which a reneighboring step may have used already */
+                for ( int t = 0; ; ++t ) {
+                    ret = GPU_Compute_Forces( system, control, data, workspace, lists,
+                            out_control, mpi_data );
+                    if ( ret == SUCCESS || t >= MAX_RETRIES ) {
+                        break;
+                    }
+                    GPU_Reallocate_Part2( system, control, data, workspace, lists, mpi_data );
+                }
+
+                return ret;
             }
             ghost_trim_pass = 0;
         }
