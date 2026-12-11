@@ -81,7 +81,8 @@ int *gpu_far_gg_end = NULL;
 int *gpu_trim_gg_viol = NULL;
 
 
-/* PUREMD_GHOST_TRIM, read once: 0 off, 1 on, 2 compare mode, 3 its baseline */
+/* PUREMD_GHOST_TRIM, read once: 1 on (default), 0 off, 2 compare mode, 3 its baseline;
+ * any other value turns it off */
 int GPU_Ghost_Trim_Mode( control_params const * const control )
 {
     static int mode = -1;
@@ -89,7 +90,7 @@ int GPU_Ghost_Trim_Mode( control_params const * const control )
     if ( mode == -1 ) {
         char const * const e = getenv( "PUREMD_GHOST_TRIM" );
 
-        mode = (e != NULL) ? atoi( e ) : 0;
+        mode = (e != NULL) ? atoi( e ) : 1;
         if ( mode < 0 || mode > 3 || control->bond_cand <= 0 ) {
             mode = 0;
         }
@@ -3276,7 +3277,7 @@ static size_t bond_cand_size = 0, bond_cand_end_size = 0;
 static int *d_bond_hop = NULL;
 static size_t bond_hop_size = 0;
 static int bond_hop_stamp = 0;
-/* step 152, PUREMD_GHOST_TRIM: -1 not read yet, 0 off (default), 1 trimmed bond rows for
+/* step 152, PUREMD_GHOST_TRIM: -1 not read yet, 0 off, 1 (default) trimmed bond rows for
  * the hop 3 ghost atoms (see k_build_bond_cand), 2 compare mode: every step is computed
  * with trimmed rows and then with full rows and the same charges, the forces before
  * the collection and the energies of the two passes are compared, the full pass is used;
@@ -4452,12 +4453,14 @@ static int GPU_Coll_Forces_Self( reax_system const * const system,
 #define GHOST_TRIM_CMP_TOL (1.0e-10)
 
 
-/* step 152: PUREMD_GHOST_TRIM, with a note at the first force computation */
+/* step 152: PUREMD_GHOST_TRIM, with a note at the first force computation when the
+ * variable is set (the default prints nothing) */
 static void Ghost_Trim_Init( reax_system const * const system, control_params const * const control )
 {
     if ( gpu_ghost_trim == -1 ) {
         gpu_ghost_trim = GPU_Ghost_Trim_Mode( control );
-        if ( gpu_ghost_trim > 0 && system->my_rank == MASTER_NODE ) {
+        if ( gpu_ghost_trim > 0 && system->my_rank == MASTER_NODE
+                && getenv( "PUREMD_GHOST_TRIM" ) != NULL ) {
             fprintf( stderr, "[INFO] PUREMD_GHOST_TRIM=%d: %s (ghost-ghost pairs of the neighbor list up to %.2f A, bond rows of the ghost atoms three bonds away only toward atoms two bonds away, bond orders corrected only for bonds within one bond of this rank, no hydrogen bond rows for acceptors)\n",
                     gpu_ghost_trim,
                     (gpu_ghost_trim == 1) ? "ghost work trimmed"
