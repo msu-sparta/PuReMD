@@ -47,27 +47,6 @@ static double evt_t[EVT_NUM];
 static long evt_n = 0;
 
 
-/* mgpu step 151: the atom messages of a reneighboring step travel as bytes of the
- * records instead of through their MPI struct types, whose records have a gap and are
- * packed and unpacked element by element by the MPI library. All ranks run the same
- * binary on the same kind of host, so the bytes are the records. On by default;
- * PUREMD_COMM_BYTES=0 sends through the struct types. */
-static int comm_bytes = -1;
-
-
-static int Comm_Bytes( void )
-{
-    if ( comm_bytes < 0 )
-    {
-        char const * const e = getenv( "PUREMD_COMM_BYTES" );
-
-        comm_bytes = (e == NULL || atoi( e ) == 1) ? TRUE : FALSE;
-    }
-
-    return comm_bytes;
-}
-
-
 #if defined(NEUTRAL_TERRITORY)
 void Setup_NT_Comm( reax_system * const system, control_params * const control,
                  mpi_datatypes * const mpi_data )
@@ -674,7 +653,7 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
     MPI_Aint extent, lower_bound;
     size_t type_size;
     double evt_w[8];
-    /* the messages as bytes (PUREMD_COMM_BYTES=1): bmul bytes per record */
+    /* the messages as bytes: bmul bytes per record */
     MPI_Datatype mtype;
     int bmul;
 
@@ -683,9 +662,13 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
 //    type_size = MPI_Aint_add( lower_bound, extent );
     type_size = extent;
 
+    /* mgpu step 151: the records travel as bytes instead of through their MPI struct
+     * type, whose records have a gap and are packed and unpacked element by element by
+     * the MPI library. All ranks run the same binary on the same kind of host, so the
+     * bytes are the records. */
     mtype = type;
     bmul = 1;
-    if ( Comm_Bytes( ) == TRUE && lower_bound == 0 && type_size > 1
+    if ( lower_bound == 0 && type_size > 1
             && type_size < (size_t) INT_MAX )
     {
         /* the same decision on every rank: it depends on the type only */
@@ -748,7 +731,7 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
         if ( bmul > 1 && (out_bufs[2 * d].cnt > INT_MAX / bmul
                     || out_bufs[2 * d + 1].cnt > INT_MAX / bmul) )
         {
-            fprintf( stderr, "[ERROR] p%d: PUREMD_COMM_BYTES=1: a message of %d or %d records of %d bytes does not fit an MPI count\n",
+            fprintf( stderr, "[ERROR] p%d: a message of %d or %d records of %d bytes does not fit an MPI count\n",
                     system->my_rank, out_bufs[2 * d].cnt, out_bufs[2 * d + 1].cnt, bmul );
             MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }

@@ -760,28 +760,13 @@ static void Calculate_Charges_QEq( reax_system const * const system,
     }
 #endif
 
-    /* mgpu step 151: the charges of the ghost atoms through the device halo exchange
-     * (on by default; PUREMD_HALO_CHARGES=0 turns it off). Without it (and without
-     * CUDA-aware MPI at compile time) the charges of all native atoms are copied to the
-     * host, exchanged there in stages and the ghost charges copied back, with two waits
-     * for the stream. Same values either way. */
+    /* mgpu step 151: the charges of the ghost atoms through the device halo exchange.
+     * Without the device exchange (and without CUDA-aware MPI at compile time) the
+     * charges of all native atoms are copied to the host, exchanged there in stages and
+     * the ghost charges copied back, with two waits for the stream. Same values either
+     * way. */
     {
-        static int halo_charges = -1;
-
-        if ( halo_charges < 0 )
-        {
-            char const * const e = getenv( "PUREMD_HALO_CHARGES" );
-
-            halo_charges = (e == NULL || atoi( e ) != 0) ? 1 : 0;
-            if ( system->my_rank == MASTER_NODE && control->nprocs > 1 )
-            {
-                fprintf( stderr, "[INFO] charges of the ghost atoms after the solve: %s\n",
-                        (halo_charges == 1) ? "device halo exchange"
-                        : "host exchange (PUREMD_HALO_CHARGES=0)" );
-            }
-        }
-        if ( halo_charges == 1 && control->nprocs > 1 && gpu_ghost_src_ok == FALSE
-                && gpu_halo_ok == TRUE )
+        if ( control->nprocs > 1 && gpu_ghost_src_ok == FALSE && gpu_halo_ok == TRUE )
         {
             real *dq;
 

@@ -1131,7 +1131,7 @@ static int GPU_Comm_Atoms_Self( reax_system * const system,
 }
 
 
-/* ---- reneighboring steps on the device with several ranks (PUREMD_RENBR_DEVICE) ----
+/* ---- reneighboring steps on the device with several ranks ----
  *
  * The same result as Comm_Atoms followed by the copy of all atoms to the device:
  *  - the atoms outside of the box of the rank are the only ones that go through the
@@ -1160,7 +1160,7 @@ typedef struct
 } renbr_dev_result;
 
 static int renbr_dev_mode = -1;
-/* TRUE if PUREMD_RENBR_DEVICE is set: the note about the first reneighboring step, which
+/* TRUE with PUREMD_RENBR_DEVICE=2: the note about the first reneighboring step, which
  * always goes through the host, is then printed */
 static int renbr_dev_show = FALSE;
 static reax_atom *rd_atoms = NULL;
@@ -1185,21 +1185,15 @@ static int Renbr_Dev_Mode( reax_system const * const system,
     {
         char const * const e = getenv( "PUREMD_RENBR_DEVICE" );
 
-        /* on by default with several ranks; PUREMD_RENBR_DEVICE=0: exchange on the host */
-        renbr_dev_mode = (control->nprocs > 1) ? ((e != NULL) ? atoi( e ) : 1) : 0;
-        renbr_dev_show = (e != NULL) ? TRUE : FALSE;
-        if ( renbr_dev_mode != 1 && renbr_dev_mode != 2 )
-        {
-            renbr_dev_mode = 0;
-        }
+        /* always with several ranks; PUREMD_RENBR_DEVICE=2 is the test mode */
+        renbr_dev_mode = (control->nprocs > 1) ? ((e != NULL && atoi( e ) == 2) ? 2 : 1) : 0;
 #if defined(GPU_DEVICE_PACK)
         renbr_dev_mode = 0;
 #endif
-        if ( renbr_dev_mode != 0 && e != NULL && system->my_rank == MASTER_NODE )
+        renbr_dev_show = (renbr_dev_mode == 2) ? TRUE : FALSE;
+        if ( renbr_dev_mode == 2 && system->my_rank == MASTER_NODE )
         {
-            fprintf( stderr, "[INFO] reneighboring steps: atoms sorted and ghost atoms exchanged on the device (PUREMD_RENBR_DEVICE=%d)%s\n",
-                    renbr_dev_mode, (renbr_dev_mode == 2)
-                    ? ": built, compared with the host exchange, host result used" : "" );
+            fprintf( stderr, "[INFO] reneighboring steps: atoms sorted and ghost atoms exchanged on the device (PUREMD_RENBR_DEVICE=2): built, compared with the host exchange, host result used\n" );
         }
     }
 
@@ -2200,25 +2194,6 @@ static void GPU_Save_Reference_Positions( reax_system const * const system,
 }
 
 
-/* mgpu step 151: on by default, PUREMD_BOND_CAND_SYNC=0 turns it off; see
- * GPU_Displacement_Exceeded */
-static int Bond_Cand_Sync( reax_system const * const system )
-{
-    static int mode = -1;
-
-    if ( mode < 0 ) {
-        char const * const e = getenv( "PUREMD_BOND_CAND_SYNC" );
-
-        mode = (e == NULL || atoi( e ) == 1) ? TRUE : FALSE;
-        if ( mode == TRUE && e != NULL && system->my_rank == MASTER_NODE ) {
-            fprintf( stderr, "[INFO] bond candidates collected again on all ranks in the same steps (PUREMD_BOND_CAND_SYNC=1)\n" );
-        }
-    }
-
-    return mode;
-}
-
-
 /* returns: TRUE if some native atom has moved more than half the Verlet
  * buffer since the last rebuild (or no reference positions exist yet) */
 static int GPU_Displacement_Exceeded( reax_system const * const system,
@@ -2232,7 +2207,7 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
      * local decision is reduced over all ranks */
     if ( xref_n != system->n ) {
         exceeded = TRUE;
-        if ( control->nprocs > 1 && Bond_Cand_Sync( system ) == TRUE ) {
+        if ( control->nprocs > 1 ) {
             /* the same two flags as below (a new neighbor list collects the bond
              * candidates anyway) */
             int red[2];
@@ -2242,9 +2217,6 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
             ret = MPI_Allreduce( MPI_IN_PLACE, red, 2, MPI_INT, MPI_MAX, MPI_COMM_WORLD );
             Check_MPI_Error( ret, __FILE__, __LINE__ );
             exceeded = red[0];
-        } else if ( control->nprocs > 1 ) {
-            ret = MPI_Allreduce( MPI_IN_PLACE, &exceeded, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD );
-            Check_MPI_Error( ret, __FILE__, __LINE__ );
         }
         return exceeded;
     }
@@ -2273,8 +2245,8 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
     gpu_bond_cand_host_flag = (bchk == TRUE) ? ((flag[1] != 0) ? 1 : 0) : -1;
 
     exceeded = (flag[0] != 0) ? TRUE : FALSE;
-    if ( control->nprocs > 1 && Bond_Cand_Sync( system ) == TRUE ) {
-        /* mgpu step 151 (PUREMD_BOND_CAND_SYNC=1): the bond candidates are collected
+    if ( control->nprocs > 1 ) {
+        /* mgpu step 151: the bond candidates are collected
          * again on every rank in the step in which one rank needs it. Decided per rank,
          * the ranks collect in different steps and every such step waits for the
          * collecting rank. The reduction of the neighbor list decision carries the
@@ -2289,9 +2261,6 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
         if ( bchk == TRUE ) {
             gpu_bond_cand_host_flag = red[1];
         }
-    } else if ( control->nprocs > 1 ) {
-        ret = MPI_Allreduce( MPI_IN_PLACE, &exceeded, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD );
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
     }
 
     return exceeded;

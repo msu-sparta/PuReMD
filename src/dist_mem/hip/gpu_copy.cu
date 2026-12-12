@@ -448,9 +448,6 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
  *   PUREMD_HALO_CUDA_AWARE=1   device buffers to MPI for neighbors on this node,
  *                              pinned host staging for neighbors on other nodes
  *   PUREMD_HALO_CUDA_AWARE=2   device buffers to MPI for all neighbors
- *   PUREMD_HALO_CUDA_AWARE=3   per dimension, the faster of the two (tuned in the first
- *                              ~210 steps)
- *   PUREMD_HALO_BATCH=0        no batching (one pack kernel and message per list)
  *   PUREMD_MGPU_AUTO=1         exchange settings chosen by timing in the first steps
  *                              (see the step 153 notes below)
  *****************************************************************************/
@@ -489,214 +486,10 @@ static size_t halo_hsbuf_size[6] = { 0, 0, 0, 0, 0, 0 };
 static size_t halo_hrbuf_size[6] = { 0, 0, 0, 0, 0, 0 };
 static hipEvent_t halo_pos_ev;
 static int halo_pos_ev_ok = FALSE;
-/* mgpu step 3d: batched halo (CUDA-aware MPI only; PUREMD_HALO_BATCH=0 turns it off) */
-static int halo_batch = -1;
+/* mgpu step 3d: batched halo for the dimensions with device buffers */
 static int halo_merge[3] = { FALSE, FALSE, FALSE };
 /* mgpu step 3e: 1 if dimension d passes device buffers to MPI */
 static int halo_ca_dim[3] = { 0, 0, 0 };
-/* mgpu step 3g: transport autotuning (PUREMD_HALO_CUDA_AWARE=3) */
-#define HALO_TUNE_SKIP (30)
-#define HALO_TUNE_STEPS (40)
-#define HALO_TRIAL_STEPS (10)
-#define HALO_TRIAL_ROUNDS (3)
-/* 0 =1 rule, 1 per-dimension timing, 2 trials, 3 done */
-static int halo_tune_phase = 0;
-static int halo_tune_pos = 0;
-static int halo_tune_kc[3] = { 0, 0, 0 };
-static int halo_tune_hyb[3] = { 0, 0, 0 };
-static int halo_tune_choice[3] = { 0, 0, 0 };
-/* [2 * d + mode]: summed seconds and sample counts, mode 0 host, 1 device */
-static double halo_tune_t[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
-static double halo_tune_n[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
-static int halo_trial_ncfg = 0;
-static int halo_trial_cfg[4][3];
-static int halo_trial_win = 0;
-static int halo_trial_wsteps = 0;
-/* mgpu step 3h: candidate kind of each trial, best window median, per-step samples */
-static int halo_trial_id[4] = { 0, 0, 0, 0 };
-static double halo_trial_best[4] = { -1.0, -1.0, -1.0, -1.0 };
-static double halo_trial_smp[HALO_TRIAL_STEPS];
-static double halo_trial_tlast = 0.0;
-
-
-static void Halo_Tune_Apply( void )
-{
-    int d;
-
-    if ( halo_tune_phase == 2 )
-    {
-        for ( d = 0; d < 3; ++d )
-        {
-            halo_ca_dim[d] = halo_trial_cfg[halo_trial_win % halo_trial_ncfg][d];
-        }
-    }
-    else if ( halo_tune_phase == 3 )
-    {
-        for ( d = 0; d < 3; ++d )
-        {
-            halo_ca_dim[d] = halo_tune_choice[d];
-        }
-    }
-}
-
-
-static void Halo_Tune_Print_Cfg( char * const b, int const * const c )
-{
-    sprintf( b, "x %s, y %s, z %s", halo_self[0] ? "self" : (c[0] ? "device" : "host"),
-            halo_self[2] ? "self" : (c[1] ? "device" : "host"),
-            halo_self[4] ? "self" : (c[2] ? "device" : "host") );
-}
-
-
-/* called at every position halo (once per MD step, on all ranks) */
-static void Halo_Tune_Step( MPI_Comm comm, int rank )
-{
-    int d, c, c2, k, k2, best, cand[4][3], same[16], keep[4];
-    double tb[12], mh, md, now, med, t;
-    char b[64];
-    static char const * const cand_name[4] = { "per-dimension timing", "all host",
-        "=1 rule", "all device" };
-
-    ++halo_tune_pos;
-    now = MPI_Wtime( );
-
-    if ( halo_tune_phase == 0 && halo_tune_pos > HALO_TUNE_SKIP )
-    {
-        halo_tune_phase = 1;
-    }
-    else if ( halo_tune_phase == 1 && halo_tune_pos > HALO_TUNE_SKIP + HALO_TUNE_STEPS )
-    {
-        for ( d = 0; d < 6; ++d )
-        {
-            tb[d] = halo_tune_t[d];
-            tb[6 + d] = halo_tune_n[d];
-        }
-        MPI_Allreduce( MPI_IN_PLACE, tb, 12, MPI_DOUBLE, MPI_SUM, comm );
-        for ( d = 0; d < 3; ++d )
-        {
-            mh = (tb[6 + 2 * d] > 0.0) ? tb[2 * d] / tb[6 + 2 * d] : 0.0;
-            md = (tb[7 + 2 * d] > 0.0) ? tb[2 * d + 1] / tb[7 + 2 * d] : 0.0;
-            halo_tune_choice[d] = (halo_self[2 * d] == FALSE && tb[6 + 2 * d] > 0.0
-                    && tb[7 + 2 * d] > 0.0 && md < mh) ? 1 : 0;
-            if ( rank == MASTER_NODE && halo_self[2 * d] == FALSE )
-            {
-                fprintf( stderr, "[INFO] halo transport timing, dimension %c: host %.1f us,"
-                        " device %.1f us per exchange\n", 'x' + d, 1.0e6 * mh, 1.0e6 * md );
-            }
-        }
-
-        /* candidates: per-dimension result, all host, =1 rule (per rank), all device */
-        for ( d = 0; d < 3; ++d )
-        {
-            cand[0][d] = halo_tune_choice[d];
-            cand[1][d] = 0;
-            cand[2][d] = halo_self[2 * d] ? 0 : halo_tune_hyb[d];
-            cand[3][d] = halo_self[2 * d] ? 0 : 1;
-        }
-        /* a candidate is tried once if it equals an earlier one on every rank (collective,
-         * so all ranks hold the same trial list) */
-        for ( c = 0; c < 4; ++c )
-        {
-            for ( c2 = 0; c2 < 4; ++c2 )
-            {
-                same[4 * c + c2] = (cand[c][0] == cand[c2][0] && cand[c][1] == cand[c2][1]
-                        && cand[c][2] == cand[c2][2]) ? 1 : 0;
-            }
-        }
-        MPI_Allreduce( MPI_IN_PLACE, same, 16, MPI_INT, MPI_MIN, comm );
-        halo_trial_ncfg = 0;
-        for ( c = 0; c < 4; ++c )
-        {
-            keep[c] = TRUE;
-            for ( c2 = 0; c2 < c; ++c2 )
-            {
-                if ( keep[c2] == TRUE && same[4 * c + c2] == 1 )
-                {
-                    keep[c] = FALSE;
-                }
-            }
-            if ( keep[c] == TRUE )
-            {
-                for ( d = 0; d < 3; ++d )
-                {
-                    halo_trial_cfg[halo_trial_ncfg][d] = cand[c][d];
-                }
-                halo_trial_id[halo_trial_ncfg] = c;
-                halo_trial_best[halo_trial_ncfg] = -1.0;
-                ++halo_trial_ncfg;
-            }
-        }
-        halo_trial_win = 0;
-        halo_trial_wsteps = 0;
-        halo_trial_tlast = now;
-        halo_tune_phase = (halo_trial_ncfg > 1) ? 2 : 3;
-        Halo_Tune_Apply( );
-    }
-    else if ( halo_tune_phase == 2 )
-    {
-        /* wall time of the step that just ended; the first step after a switch is not used */
-        if ( halo_trial_wsteps > 0 )
-        {
-            halo_trial_smp[halo_trial_wsteps - 1] = now - halo_trial_tlast;
-        }
-        halo_trial_tlast = now;
-        ++halo_trial_wsteps;
-        if ( halo_trial_wsteps > HALO_TRIAL_STEPS )
-        {
-            /* median step of the window (drops reneighbor steps), max over ranks */
-            for ( k = 1; k < HALO_TRIAL_STEPS; ++k )
-            {
-                t = halo_trial_smp[k];
-                for ( k2 = k - 1; k2 >= 0 && halo_trial_smp[k2] > t; --k2 )
-                {
-                    halo_trial_smp[k2 + 1] = halo_trial_smp[k2];
-                }
-                halo_trial_smp[k2 + 1] = t;
-            }
-            med = 0.5 * (halo_trial_smp[(HALO_TRIAL_STEPS - 1) / 2]
-                    + halo_trial_smp[HALO_TRIAL_STEPS / 2]);
-            MPI_Allreduce( MPI_IN_PLACE, &med, 1, MPI_DOUBLE, MPI_MAX, comm );
-            c = halo_trial_win % halo_trial_ncfg;
-            /* best window over the rounds (drops slow phases of the machine) */
-            if ( halo_trial_best[c] < 0.0 || med < halo_trial_best[c] )
-            {
-                halo_trial_best[c] = med;
-            }
-            ++halo_trial_win;
-            if ( halo_trial_win >= HALO_TRIAL_ROUNDS * halo_trial_ncfg )
-            {
-                best = 0;
-                for ( c = 0; c < halo_trial_ncfg; ++c )
-                {
-                    if ( halo_trial_best[c] < halo_trial_best[best] )
-                    {
-                        best = c;
-                    }
-                    if ( rank == MASTER_NODE )
-                    {
-                        Halo_Tune_Print_Cfg( b, halo_trial_cfg[c] );
-                        fprintf( stderr, "[INFO] halo transport trial %s (rank 0: %s): %.3f ms per step\n",
-                                cand_name[halo_trial_id[c]], b, 1.0e3 * halo_trial_best[c] );
-                    }
-                }
-                for ( d = 0; d < 3; ++d )
-                {
-                    halo_tune_choice[d] = halo_trial_cfg[best][d];
-                }
-                halo_tune_phase = 3;
-                if ( rank == MASTER_NODE )
-                {
-                    Halo_Tune_Print_Cfg( b, halo_tune_choice );
-                    fprintf( stderr, "[INFO] halo transport chosen at step %d: %s (rank 0: %s)\n",
-                            halo_tune_pos, cand_name[halo_trial_id[best]], b );
-                }
-            }
-            halo_trial_wsteps = 0;
-            Halo_Tune_Apply( );
-        }
-    }
-}
-
 #define HALO_TAG (7000)
 #define HALO_KIND_REAL (0)
 #define HALO_KIND_RVEC2 (1)
@@ -1118,7 +911,7 @@ static void Halo_Auto_Name( char * const b, int const * const c )
     char const *bm;
 
     bm = (c[HA_CA] == 0) ? "host buffers" : ((c[HA_CA] == 2) ? "device buffers"
-            : ((c[HA_CA] == 3) ? "buffers per dimension (=3)" : "device buffers on the node"));
+            : "device buffers on the node");
     if ( c[HA_DIR] != 0 && c[HA_SHM] != 0 )
     {
         sprintf( b, "direct, shared memory on the node%s%s%s%s",
@@ -1519,7 +1312,7 @@ static void Halo_Auto_Setup( reax_system const * const system,
         {
             ha_fix[HA_CA] = -1;
         }
-        else if ( ha_fix[HA_CA] < 0 || ha_fix[HA_CA] > 3 )
+        else if ( ha_fix[HA_CA] < 0 || ha_fix[HA_CA] > 2 )
         {
             ha_fix[HA_CA] = 1;
         }
@@ -2085,7 +1878,7 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
         halo_enabled = (e == NULL || atoi( e ) != 0) ? 1 : 0;
         e = getenv( "PUREMD_HALO_CUDA_AWARE" );
         halo_cuda_aware = (e != NULL) ? atoi( e ) : 0;
-        if ( halo_cuda_aware < 0 || halo_cuda_aware > 3 )
+        if ( halo_cuda_aware < 0 || halo_cuda_aware > 2 )
         {
             halo_cuda_aware = 1;
         }
@@ -2129,17 +1922,6 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
         }
     }
 
-    if ( halo_batch < 0 )
-    {
-        e = getenv( "PUREMD_HALO_BATCH" );
-        halo_batch = (e == NULL || atoi( e ) != 0) ? 1 : 0;
-        if ( system->my_rank == MASTER_NODE )
-        {
-            fprintf( stderr, "[INFO] device halo batching: %s\n",
-                    (halo_batch == 1 && halo_cuda_aware >= 1) ? "on (dimensions with device buffers)"
-                    : ((halo_batch == 1) ? "off (needs PUREMD_HALO_CUDA_AWARE=1)" : "off") );
-        }
-    }
     {
         int mg[3];
 
@@ -2185,21 +1967,13 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
             ca = (halo_cuda_aware >= 1) ? 1 : 0;
             for ( k2 = 0; k2 < 2; ++k2 )
             {
-                if ( (halo_cuda_aware == 1 || halo_cuda_aware == 3) && halo_self[2 * d2 + k2] == FALSE
+                if ( halo_cuda_aware == 1 && halo_self[2 * d2 + k2] == FALSE
                         && node_of[halo_rank[2 * d2 + k2]] != node_of[me] )
                 {
                     ca = 0;
                 }
             }
             halo_ca_dim[d2] = ca;
-        }
-        if ( halo_cuda_aware == 3 )
-        {
-            for ( d2 = 0; d2 < 3; ++d2 )
-            {
-                halo_tune_hyb[d2] = halo_ca_dim[d2];
-            }
-            Halo_Tune_Apply( );
         }
         if ( printed == FALSE && system->my_rank == MASTER_NODE )
         {
@@ -3210,8 +2984,8 @@ static void Halo_Direct_Setup( reax_system const * const system,
             hd_rank[p] = allp[p];
             hd_soff[p] = so[p];
             hd_roff[p] = ro[p];
-            /* transport as for the staged exchange: 0 host buffers, 1 and 3 device buffers
-             * on the node, 2 device buffers everywhere */
+            /* transport as for the staged exchange: 0 host buffers, 1 device buffers on
+             * the node, 2 device buffers everywhere */
             hd_tr[p] = (p < hd_nshm) ? HD_TR_SHM
                 : ((halo_cuda_aware == 2 || (halo_cuda_aware >= 1 && halo_node_of != NULL
                                 && halo_node_of[allp[p]] == halo_node_of[me])) ? HD_TR_DEV : HD_TR_HOST);
@@ -3821,39 +3595,13 @@ static void Halo_Dist_Staged( reax_system const * const system, mpi_datatypes * 
     char *xb;
     MPI_Request req[4];
     MPI_Comm const comm = mpi_data->comm_mesh3D;
-    int tune;
-    double tt0;
 
     es = (kind == HALO_KIND_REAL) ? sizeof(real)
         : ((kind == HALO_KIND_RVEC2) ? sizeof(rvec2) : sizeof(rvec));
     xb = (char *) x;
 
-    /* mgpu step 3g: transport autotuning */
-    tune = -1;
-    tt0 = 0.0;
-    if ( halo_cuda_aware == 3 && halo_tune_phase < 3 )
-    {
-        if ( kind == HALO_KIND_POS )
-        {
-            Halo_Tune_Step( comm, system->my_rank );
-        }
-        if ( halo_tune_phase == 1 )
-        {
-            tune = (halo_tune_kc[kind]++) & 1;
-            for ( d = 0; d < 3; ++d )
-            {
-                halo_ca_dim[d] = tune;
-            }
-            hipStreamSynchronize( s );
-        }
-    }
-
     for ( d = 0; d < 3; ++d )
     {
-        if ( tune >= 0 )
-        {
-            tt0 = MPI_Wtime( );
-        }
         for ( k = 0; k < 2; ++k )
         {
             dx[k] = system->my_nbrs[2 * d + k].prdc[d] * system->big_box.box_norms[d];
@@ -3868,15 +3616,9 @@ static void Halo_Dist_Staged( reax_system const * const system, mpi_datatypes * 
             continue;
         }
 
-        if ( halo_batch == 1 && halo_ca_dim[d] == 1 )
+        if ( halo_ca_dim[d] == 1 )
         {
             Halo_Dist_Dim_Batched( comm, kind, x, d, dx, s, block_size, es );
-            if ( tune >= 0 )
-            {
-                hipStreamSynchronize( s );
-                halo_tune_t[2 * d + tune] += MPI_Wtime( ) - tt0;
-                halo_tune_n[2 * d + tune] += 1.0;
-            }
             continue;
         }
 
@@ -3966,12 +3708,6 @@ static void Halo_Dist_Staged( reax_system const * const system, mpi_datatypes * 
             }
         }
         hipCheckError( );
-        if ( tune >= 0 )
-        {
-            hipStreamSynchronize( s );
-            halo_tune_t[2 * d + tune] += MPI_Wtime( ) - tt0;
-            halo_tune_n[2 * d + tune] += 1.0;
-        }
     }
 }
 
@@ -4130,7 +3866,7 @@ static int Halo_Coll_Forces_Staged( reax_system const * const system,
             continue;
         }
 
-        if ( halo_batch == 1 && halo_ca_dim[d] == 1 && halo_merge[d] == TRUE )
+        if ( halo_ca_dim[d] == 1 && halo_merge[d] == TRUE )
         {
             int n0 = halo_scnt[2 * d], n1 = halo_scnt[2 * d + 1];
 
@@ -4400,44 +4136,23 @@ extern "C" void GPU_Fsai_Src_Setup( reax_system const * const system,
 /*****************************************************************************
  * mgpu step 3a: halo Coll of an rvec2 vector (FSAI across ranks) and the switch.
  *****************************************************************************/
-/* mgpu step 151: PUREMD_FSAI_XRANK=2 keeps the same preconditioner with one halo exchange
- * per application instead of two. The rows of G of the ghost atoms next to the native
+/* mgpu step 151: the FSAI preconditioner across ranks with one halo exchange per
+ * application instead of two. The rows of G of the ghost atoms next to the native
  * atoms are built on this rank too (from the positions, like the native rows), so after
  * the Dist of r the products t = G r of those rows are computed here and p = G^T t of the
  * native atoms needs no Coll. A ghost row that reaches a native atom needs atoms up to
  * 2 fsai_rcut outside the domain, which the halo (at least nonb_cut deep) must cover:
- * otherwise the switch falls back to 1.
- * Value of gpu_fsai_xr: FALSE (factor of the native block only), TRUE (Dist of r and
- * Coll of p), 2 (ghost rows, the default with several ranks). */
+ * otherwise Dist of r and Coll of p (mode TRUE).
+ * Value of gpu_fsai_xr: FALSE (one rank, or the host exchange: factor of the native
+ * block only), TRUE (Dist of r and Coll of p), 2 (ghost rows). */
 int gpu_fsai_xr = FALSE;
 
 
 extern "C" int GPU_Fsai_Cross_Rank( control_params const * const control )
 {
-    static int enabled = -1;
-    char const *e;
+    const int mode = (2.0 * control->fsai_rcut > control->nonb_cut) ? TRUE : 2;
 
-    if ( enabled < 0 )
-    {
-        e = getenv( "PUREMD_FSAI_XRANK" );
-        /* 2 by default where the halo covers it; PUREMD_FSAI_XRANK=1: Dist of r and
-         * Coll of p (the default before Dec 10, 2026) */
-        enabled = (e == NULL) ? 2 : atoi( e );
-        if ( enabled != 0 && enabled != 2 )
-        {
-            enabled = 1;
-        }
-        if ( enabled == 2 && 2.0 * control->fsai_rcut > control->nonb_cut )
-        {
-            if ( e != NULL )
-            {
-                fprintf( stderr, "[WARNING] PUREMD_FSAI_XRANK=2 needs 2 fsai_rcut <= nonb_cut: using 1\n" );
-            }
-            enabled = 1;
-        }
-    }
-
-    return (enabled != 0 && control->nprocs > 1 && gpu_halo_ok == TRUE) ? enabled : FALSE;
+    return (control->nprocs > 1 && gpu_halo_ok == TRUE) ? mode : FALSE;
 }
 
 
@@ -4503,7 +4218,7 @@ extern "C" int GPU_Halo_Coll_Rvec2( reax_system const * const system,
             continue;
         }
 
-        if ( halo_batch == 1 && halo_ca_dim[d] == 1 && halo_merge[d] == TRUE )
+        if ( halo_ca_dim[d] == 1 && halo_merge[d] == TRUE )
         {
             int n0 = halo_scnt[2 * d], n1 = halo_scnt[2 * d + 1];
 

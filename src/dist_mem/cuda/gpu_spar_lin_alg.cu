@@ -2046,7 +2046,7 @@ GPU_GLOBAL void k_dual_fsai_update( rvec2 * const x, rvec2 * const r,
 }
 
 
-/* mgpu step 151 (PUREMD_QEQ_GHOST_X, PUREMD_CG_LAZY): the vector updates of
+/* mgpu step 151 (ghost solution and lazy test): the vector updates of
  * k_dual_fsai_update (same expressions for the native atoms) with
  *  - the sums of the updated x of the native atoms in sums[4..5] (u = sum s / sum t
  *    then needs no reduction of its own after the solve), and
@@ -2476,7 +2476,7 @@ static void Dual_FSAI_GT( rvec2 const * const t, rvec2 * const p, int n, int blo
          * (none without native atoms) */
         if ( n > 0 )
         {
-            fprintf( stderr, "[ERROR] PUREMD_FSAI_XRANK=2 needs the transposed copy of the FSAI factor (GPU_FSAI_TRANSPOSE)\n" );
+            fprintf( stderr, "[ERROR] the FSAI rows of the ghost atoms need the transposed copy of the FSAI factor (GPU_FSAI_TRANSPOSE)\n" );
             MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
@@ -2971,8 +2971,8 @@ static void Dual_FSAI_GT_Dir( rvec2 const * const t, rvec2 * const p, rvec2 * co
 }
 
 
-/* mgpu step 151, default off:
- * PUREMD_QEQ_GHOST_X=1  s and t of the ghost atoms are kept current on every rank: the
+/* mgpu step 151, always with several ranks:
+ * ghost solution  s and t of the ghost atoms are kept current on every rank: the
  *   solver moves the ghost entries of x with the same updates as the native ones (their
  *   search direction arrives with every product anyway), the history of the last
  *   solutions is kept for ghost atoms too, and the initial guess of the ghost atoms is
@@ -2982,9 +2982,9 @@ static void Dual_FSAI_GT_Dir( rvec2 const * const t, rvec2 * const p, rvec2 * co
  *   exchanged as before), and every GX_WIN solves the initial guess is exchanged for
  *   GX_NEED solves in a row, which removes any rounding difference between a ghost atom
  *   and its owner.
- *   2 = test mode: every skipped exchange is done as well, the ghost values are compared
- *   and the local ones kept; the largest difference is printed.
- * PUREMD_CG_LAZY=1  the stopping test is made before the preconditioner is applied to the
+ *   PUREMD_QEQ_GHOST_X=2 = test mode: every skipped exchange is done as well, the ghost
+ *   values are compared and the local ones kept; the largest difference is printed.
+ * lazy test  the stopping test is made before the preconditioner is applied to the
  *   new residual (the test does not use it), so the solve that stops saves that
  *   application with its exchange of r; an iteration that goes on pays one more
  *   reduction. Same iterates. */
@@ -3006,16 +3006,12 @@ int GPU_QEq_Ghost_X( reax_system const * const system,
     {
         char const * const e = getenv( "PUREMD_QEQ_GHOST_X" );
 
-        /* on by default; PUREMD_QEQ_GHOST_X=0 turns it off */
-        gpu_qeq_gx = (e != NULL) ? atoi( e ) : 1;
-        if ( gpu_qeq_gx < 0 || gpu_qeq_gx > 2 || control->nprocs == 1 )
+        /* always with several ranks; PUREMD_QEQ_GHOST_X=2 is the test mode */
+        gpu_qeq_gx = (control->nprocs == 1) ? 0
+            : ((e != NULL && atoi( e ) == 2) ? 2 : 1);
+        if ( gpu_qeq_gx == 2 && system->my_rank == MASTER_NODE )
         {
-            gpu_qeq_gx = 0;
-        }
-        if ( gpu_qeq_gx != 0 && e != NULL && system->my_rank == MASTER_NODE )
-        {
-            fprintf( stderr, "[INFO] charge solver: s and t of the ghost atoms kept current on every rank, no exchange of the initial guess or of the ghost charges (PUREMD_QEQ_GHOST_X=%d%s)\n",
-                    gpu_qeq_gx, (gpu_qeq_gx == 2) ? ", test mode" : "" );
+            fprintf( stderr, "[INFO] charge solver: s and t of the ghost atoms kept current on every rank, no exchange of the initial guess or of the ghost charges (PUREMD_QEQ_GHOST_X=2, test mode)\n" );
         }
     }
 
@@ -3028,14 +3024,8 @@ static int Dual_CG_Lazy( reax_system const * const system,
 {
     if ( cg_lazy < 0 )
     {
-        char const * const e = getenv( "PUREMD_CG_LAZY" );
-
-        /* on by default; PUREMD_CG_LAZY=0 turns it off */
-        cg_lazy = ((e == NULL || atoi( e ) != 0) && control->nprocs > 1) ? 1 : 0;
-        if ( cg_lazy == 1 && e != NULL && system->my_rank == MASTER_NODE )
-        {
-            fprintf( stderr, "[INFO] charge solver: stopping test before the preconditioner is applied (PUREMD_CG_LAZY=1)\n" );
-        }
+        /* always with several ranks */
+        cg_lazy = (control->nprocs > 1) ? 1 : 0;
     }
 
     return cg_lazy;
@@ -3226,7 +3216,7 @@ static int Dual_CG_Chained( reax_system const * const system,
 
 /*****************************************************************************
  * mgpu step 151: the chained solver with several ranks on one node
- * (PUREMD_CG_SHM=1, default off; needs PUREMD_FSAI_XRANK=2, PUREMD_HALO_DIRECT=1
+ * (PUREMD_CG_SHM=1, default off; needs 2 fsai_rcut <= nonb_cut, PUREMD_HALO_DIRECT=1
  * and PUREMD_HALO_SHM=1, and all ranks of the job on one node).
  * Same iteration as Dual_CG_Chained. What other ranks contribute goes from GPU
  * to GPU through the shared memory of the node, queued on the stream like the
@@ -3292,7 +3282,7 @@ static int Dual_CG_Shm_Use( reax_system const * const system,
         if ( printed == FALSE && system->my_rank == MASTER_NODE && GPU_Halo_Auto( ) == FALSE )
         {
             fprintf( stderr, "[INFO] charge solver queued on the device across ranks (PUREMD_CG_SHM=%d): %s\n",
-                    cg_shm_mode, (use == TRUE) ? "on" : "NOT possible (needs PUREMD_FSAI_XRANK=2, PUREMD_HALO_DIRECT=1, PUREMD_HALO_SHM=1, all ranks on one node), host-driven solver used" );
+                    cg_shm_mode, (use == TRUE) ? "on" : "NOT possible (needs 2 fsai_rcut <= nonb_cut, PUREMD_HALO_DIRECT=1, PUREMD_HALO_SHM=1, all ranks on one node), host-driven solver used" );
             printed = TRUE;
         }
     }
@@ -3319,7 +3309,7 @@ static int Dual_CG_Chained_Shm( reax_system const * const system,
     const int n = system->n;
     /* mgpu step 151: ghost entries of x kept current (PUREMD_QEQ_GHOST_X) */
     const int gx = GPU_QEq_Ghost_X( system, control );
-    /* mgpu step 151 (PUREMD_CG_LAZY): the preconditioner is applied to the residual of an
+    /* mgpu step 151 (lazy test): the preconditioner is applied to the residual of an
      * iteration only when the next iteration is queued */
     const int lazy = Dual_CG_Lazy( system, control );
     real *slot;
@@ -3510,415 +3500,6 @@ static int Dual_CG_Chained_Shm( reax_system const * const system,
 
 /* Dual iteration for the Preconditioned Conjugate Gradient Method
  * for QEq (2 simultaneous solves) */
-/*****************************************************************************
- * mgpu step 3b: single-reduction and pipelined FSAI dual CG (several ranks)
- *****************************************************************************/
-static int cg_sr_mode = -1;
-static rvec2 *sr_buf = NULL;
-static size_t sr_cap = 0;
-static real *sr_sums = NULL;
-static real sr_red[8];
-
-
-static int Dual_CG_SR_Mode( void )
-{
-    char const *e;
-
-    if ( cg_sr_mode < 0 )
-    {
-        e = getenv( "PUREMD_CG_SR" );
-        cg_sr_mode = (e == NULL) ? 0 : atoi( e );
-        if ( cg_sr_mode < 0 || cg_sr_mode > 2 )
-        {
-            cg_sr_mode = 0;
-        }
-    }
-
-    return cg_sr_mode;
-}
-
-
-/* sums[0..1] += r.u, sums[2..3] += w.u, sums[4..5] += |D^{-1} r|^2 */
-GPU_GLOBAL void k_sr_dots( rvec2 const * const r, rvec2 const * const u,
-        rvec2 const * const w, real const * const Hdia_inv, real * const sums, int n )
-{
-    extern __shared__ real sdata[];
-    int i, j, k;
-    real a[6];
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i < n )
-    {
-        a[0] = r[i][0] * u[i][0];
-        a[1] = r[i][1] * u[i][1];
-        a[2] = w[i][0] * u[i][0];
-        a[3] = w[i][1] * u[i][1];
-        a[4] = r[i][0] * Hdia_inv[i];
-        a[5] = r[i][1] * Hdia_inv[i];
-        a[4] *= a[4];
-        a[5] *= a[5];
-    }
-    else
-    {
-        for ( k = 0; k < 6; ++k )
-        {
-            a[k] = 0.0;
-        }
-    }
-    for ( k = 0; k < 6; ++k )
-    {
-        sdata[6 * threadIdx.x + k] = a[k];
-    }
-
-    __syncthreads( );
-
-    if ( threadIdx.x == 0 )
-    {
-        for ( j = 1; j < blockDim.x; ++j )
-        {
-            for ( k = 0; k < 6; ++k )
-            {
-                a[k] += sdata[6 * j + k];
-            }
-        }
-        for ( k = 0; k < 6; ++k )
-        {
-            atomicAdd( &sums[k], a[k] );
-        }
-    }
-}
-
-
-/* single reduction: p = u + beta p, s = w + beta s (first: p = u, s = w),
- * then x += alpha p, r -= alpha s */
-GPU_GLOBAL void k_sr_update( rvec2 * const x, rvec2 * const r, rvec2 * const p,
-        rvec2 * const sv, rvec2 const * const u, rvec2 const * const w,
-        real a0, real a1, real b0, real b1, int first, int n )
-{
-    int i;
-    real p0, p1, s0, s1;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= n )
-    {
-        return;
-    }
-
-    if ( first == TRUE )
-    {
-        p0 = u[i][0];
-        p1 = u[i][1];
-        s0 = w[i][0];
-        s1 = w[i][1];
-    }
-    else
-    {
-        p0 = u[i][0] + b0 * p[i][0];
-        p1 = u[i][1] + b1 * p[i][1];
-        s0 = w[i][0] + b0 * sv[i][0];
-        s1 = w[i][1] + b1 * sv[i][1];
-    }
-    p[i][0] = p0;
-    p[i][1] = p1;
-    sv[i][0] = s0;
-    sv[i][1] = s1;
-    x[i][0] += a0 * p0;
-    x[i][1] += a1 * p1;
-    r[i][0] -= a0 * s0;
-    r[i][1] -= a1 * s1;
-}
-
-
-/* pipelined: z = nv + beta z, q = m + beta q, s = w + beta s, p = u + beta p,
- * x += alpha p, r -= alpha s, u -= alpha q, w -= alpha z, then the sums of k_sr_dots */
-GPU_GLOBAL void k_pipe_update( rvec2 * const x, rvec2 * const r, rvec2 * const u,
-        rvec2 * const w, rvec2 * const z, rvec2 * const q, rvec2 * const sv,
-        rvec2 * const p, rvec2 const * const m, rvec2 const * const nv,
-        real const * const Hdia_inv, real a0, real a1, real b0, real b1, int first,
-        real * const sums, int n )
-{
-    extern __shared__ real sdata[];
-    int i, j, k, c;
-    real a[6], al, be, zz, qq, ss, pp, rr, uu, ww;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    for ( k = 0; k < 6; ++k )
-    {
-        a[k] = 0.0;
-    }
-
-    if ( i < n )
-    {
-        for ( c = 0; c < 2; ++c )
-        {
-            al = (c == 0) ? a0 : a1;
-            be = (first == TRUE) ? 0.0 : ((c == 0) ? b0 : b1);
-            zz = nv[i][c] + ((first == TRUE) ? 0.0 : be * z[i][c]);
-            qq = m[i][c] + ((first == TRUE) ? 0.0 : be * q[i][c]);
-            ss = w[i][c] + ((first == TRUE) ? 0.0 : be * sv[i][c]);
-            pp = u[i][c] + ((first == TRUE) ? 0.0 : be * p[i][c]);
-            z[i][c] = zz;
-            q[i][c] = qq;
-            sv[i][c] = ss;
-            p[i][c] = pp;
-            x[i][c] += al * pp;
-            rr = r[i][c] - al * ss;
-            uu = u[i][c] - al * qq;
-            ww = w[i][c] - al * zz;
-            r[i][c] = rr;
-            u[i][c] = uu;
-            w[i][c] = ww;
-            a[c] = rr * uu;
-            a[2 + c] = ww * uu;
-            rr *= Hdia_inv[i];
-            a[4 + c] = rr * rr;
-        }
-    }
-    for ( k = 0; k < 6; ++k )
-    {
-        sdata[6 * threadIdx.x + k] = a[k];
-    }
-
-    __syncthreads( );
-
-    if ( threadIdx.x == 0 )
-    {
-        for ( j = 1; j < blockDim.x; ++j )
-        {
-            for ( k = 0; k < 6; ++k )
-            {
-                a[k] += sdata[6 * j + k];
-            }
-        }
-        for ( k = 0; k < 6; ++k )
-        {
-            atomicAdd( &sums[k], a[k] );
-        }
-    }
-}
-
-
-/* out = G^T G in (columns of other ranks through the device halo); t: scratch (n) */
-static void SR_Fsai_Apply( reax_system const * const system, mpi_datatypes * const mpi_data,
-        rvec2 * const in, rvec2 * const out, rvec2 * const t, real * const dummy,
-        int block_size, cudaStream_t s )
-{
-    int const n = system->n;
-    int const blocks = (n + block_size - 1) / block_size;
-    int const xr = (gpu_fsai_xr == TRUE && system->N > n) ? TRUE : FALSE;
-
-    if ( xr == TRUE || (gpu_fsai_xr == 2 && system->N > n) )
-    {
-        GPU_Halo_Dist( system, mpi_data, (void *) in, RVEC2_PTR_TYPE, block_size, s );
-    }
-    sCudaMemsetAsync( out, 0, sizeof(rvec2) * ((xr == TRUE) ? system->N : n), s,
-            __FILE__, __LINE__ );
-    if ( gpu_fsai_xr == 2 )
-    {
-        /* rows of ghost atoms (mgpu step 151): no Coll */
-        k_dual_fsai_gather_gr <<< (gpu_fsai_rows + block_size - 1) / block_size, block_size,
-                              sizeof(real) * 2 * block_size, s >>>
-            ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, in, t, dummy, gpu_fsai_rows, n );
-    }
-    else
-    {
-        k_dual_fsai_gather <<< blocks, block_size, sizeof(real) * 2 * block_size, s >>>
-            ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, in, t, dummy, n );
-    }
-    Dual_FSAI_GT( t, out, n, block_size, s );
-    cudaCheckError( );
-    if ( xr == TRUE )
-    {
-        GPU_Halo_Coll_Rvec2( system, mpi_data, out, block_size, s );
-    }
-}
-
-
-static int Dual_CG_SR( reax_system const * const system,
-        control_params const * const control, simulation_data * const data,
-        storage * const workspace, sparse_matrix const * const H,
-        rvec2 const * const b, real tol, rvec2 * const x,
-        mpi_datatypes * const mpi_data, int mode, cudaStream_t s )
-{
-    unsigned int i;
-    int ret, k;
-    int const n = system->n;
-    int const bs = control->gpu_block_size;
-    int const blocks = (n + bs - 1) / bs;
-    size_t const N = (size_t) system->N;
-    rvec2 alpha, beta, gamma_old, r_norm, b_norm;
-    real gam[2], del[2];
-    rvec2 *u, *w, *t, *m, *nv, *z, *q, *sv, *p, *r;
-    MPI_Request req;
-#if defined(LOG_PERFORMANCE)
-    real time;
-#endif
-
-    /* 10 vectors of N entries (ghosts: inputs of the halo Dist, outputs of Coll) */
-    if ( sr_cap < N )
-    {
-        if ( sr_buf != NULL )
-        {
-            sCudaFree( sr_buf, __FILE__, __LINE__ );
-        }
-        sr_cap = (size_t) (1.2 * N) + 64;
-        sCudaMalloc( (void **) &sr_buf, sizeof(rvec2) * 10 * sr_cap, __FILE__, __LINE__ );
-    }
-    if ( sr_sums == NULL )
-    {
-        sCudaMalloc( (void **) &sr_sums, sizeof(real) * 16, __FILE__, __LINE__ );
-    }
-    u = sr_buf;
-    w = sr_buf + sr_cap;
-    t = sr_buf + 2 * sr_cap;
-    m = sr_buf + 3 * sr_cap;
-    nv = sr_buf + 4 * sr_cap;
-    z = sr_buf + 5 * sr_cap;
-    q = sr_buf + 6 * sr_cap;
-    sv = sr_buf + 7 * sr_cap;
-    p = sr_buf + 8 * sr_cap;
-    r = workspace->d_workspace->r2;
-
-    /* r = b - A x, u = M r, w = A u */
-    Dual_Sparse_MatVec( system, control, data, workspace, mpi_data, H, x, system->N, t, s );
-    Vector_Sum_rvec2( r, 1.0, 1.0, b, -1.0, -1.0, t, n, GPU_ARG );
-    SR_Fsai_Apply( system, mpi_data, r, u, t, sr_sums + 8, bs, s );
-    Dual_Sparse_MatVec( system, control, data, workspace, mpi_data, H, u, system->N, w, s );
-
-    sCudaMemsetAsync( sr_sums, 0, sizeof(real) * 8, s, __FILE__, __LINE__ );
-    k_sr_dots <<< blocks, bs, sizeof(real) * 6 * bs, s >>>
-        ( r, u, w, workspace->d_workspace->Hdia_inv, sr_sums, n );
-    k_dual_dot_dev <<< blocks, bs, sizeof(real) * 2 * bs, s >>>
-        ( b, b, sr_sums + 6, n );
-    cudaCheckError( );
-    sCudaMemcpyAsync( sr_red, sr_sums, sizeof(real) * 8, cudaMemcpyDeviceToHost,
-            s, __FILE__, __LINE__ );
-    cudaStreamSynchronize( s );
-
-#if defined(LOG_PERFORMANCE)
-    time = Get_Time( );
-#endif
-    if ( mode == 2 )
-    {
-        ret = MPI_Iallreduce( MPI_IN_PLACE, sr_red, 8, MPI_DOUBLE, MPI_SUM,
-                MPI_COMM_WORLD, &req );
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
-        SR_Fsai_Apply( system, mpi_data, w, m, t, sr_sums + 8, bs, s );
-        Dual_Sparse_MatVec( system, control, data, workspace, mpi_data, H, m, system->N, nv, s );
-#if defined(LOG_PERFORMANCE)
-        time = Get_Time( );
-#endif
-        ret = MPI_Wait( &req, MPI_STATUS_IGNORE );
-    }
-    else
-    {
-        ret = MPI_Allreduce( MPI_IN_PLACE, sr_red, 8, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
-    }
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
-#if defined(LOG_PERFORMANCE)
-    Update_Timing_Info( &time, &data->timing.cm_solver_allreduce );
-#endif
-
-    b_norm[0] = SQRT( sr_red[6] );
-    b_norm[1] = SQRT( sr_red[7] );
-
-    for ( i = 0; i < control->cm_solver_max_iters; ++i )
-    {
-        gam[0] = sr_red[0];
-        gam[1] = sr_red[1];
-        del[0] = sr_red[2];
-        del[1] = sr_red[3];
-        r_norm[0] = SQRT( sr_red[4] );
-        r_norm[1] = SQRT( sr_red[5] );
-
-        if ( r_norm[0] / b_norm[0] <= tol && r_norm[1] / b_norm[1] <= tol )
-        {
-            break;
-        }
-
-        for ( k = 0; k < 2; ++k )
-        {
-            if ( i > 0 )
-            {
-                beta[k] = gam[k] / gamma_old[k];
-                alpha[k] = gam[k] / (del[k] - beta[k] / alpha[k] * gam[k]);
-            }
-            else
-            {
-                beta[k] = 0.0;
-                alpha[k] = gam[k] / del[k];
-            }
-            gamma_old[k] = gam[k];
-        }
-
-        sCudaMemsetAsync( sr_sums, 0, sizeof(real) * 6, s, __FILE__, __LINE__ );
-        if ( mode == 2 )
-        {
-            k_pipe_update <<< blocks, bs, sizeof(real) * 6 * bs, s >>>
-                ( x, r, u, w, z, q, sv, p, m, nv, workspace->d_workspace->Hdia_inv,
-                  alpha[0], alpha[1], beta[0], beta[1], (i == 0) ? TRUE : FALSE,
-                  sr_sums, n );
-            cudaCheckError( );
-        }
-        else
-        {
-            k_sr_update <<< blocks, bs, 0, s >>>
-                ( x, r, p, sv, u, w, alpha[0], alpha[1], beta[0], beta[1],
-                  (i == 0) ? TRUE : FALSE, n );
-            cudaCheckError( );
-            SR_Fsai_Apply( system, mpi_data, r, u, t, sr_sums + 8, bs, s );
-            Dual_Sparse_MatVec( system, control, data, workspace, mpi_data, H, u,
-                    system->N, w, s );
-            k_sr_dots <<< blocks, bs, sizeof(real) * 6 * bs, s >>>
-                ( r, u, w, workspace->d_workspace->Hdia_inv, sr_sums, n );
-            cudaCheckError( );
-        }
-        sCudaMemcpyAsync( sr_red, sr_sums, sizeof(real) * 6, cudaMemcpyDeviceToHost,
-                s, __FILE__, __LINE__ );
-        cudaStreamSynchronize( s );
-
-#if defined(LOG_PERFORMANCE)
-        time = Get_Time( );
-#endif
-        if ( mode == 2 )
-        {
-            ret = MPI_Iallreduce( MPI_IN_PLACE, sr_red, 6, MPI_DOUBLE, MPI_SUM,
-                    MPI_COMM_WORLD, &req );
-            Check_MPI_Error( ret, __FILE__, __LINE__ );
-            SR_Fsai_Apply( system, mpi_data, w, m, t, sr_sums + 8, bs, s );
-            Dual_Sparse_MatVec( system, control, data, workspace, mpi_data, H, m,
-                    system->N, nv, s );
-#if defined(LOG_PERFORMANCE)
-            time = Get_Time( );
-#endif
-            ret = MPI_Wait( &req, MPI_STATUS_IGNORE );
-        }
-        else
-        {
-            ret = MPI_Allreduce( MPI_IN_PLACE, sr_red, 6, MPI_DOUBLE, MPI_SUM,
-                    MPI_COMM_WORLD );
-        }
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
-#if defined(LOG_PERFORMANCE)
-        Update_Timing_Info( &time, &data->timing.cm_solver_allreduce );
-#endif
-    }
-
-    if ( i >= control->cm_solver_max_iters )
-    {
-        fprintf( stderr, "[WARNING] p%d: dual CG (mode %d) convergence failed (%d iters)\n",
-                system->my_rank, mode, i );
-        fprintf( stderr, "    [INFO] Rel. residual error for s solve: %e\n", r_norm[0] / b_norm[0] );
-        fprintf( stderr, "    [INFO] Rel. residual error for t solve: %e\n", r_norm[1] / b_norm[1] );
-    }
-
-    return i;
-}
-
-
 /* Diagnostic (PUREMD_QCHECK): continues the solve of the last GPU_dual_CG call from x
  * down to the tolerance tol and copies the solution of the native atoms to xt
  * (host, system->n entries). x, the queue depth of the chained solvers and the
@@ -4090,16 +3671,9 @@ int GPU_dual_CG( reax_system const * const system,
                 H, b, tol, x, s );
     }
 
-    /* mgpu step 3b: one allreduce per iteration (PUREMD_CG_SR=1) or pipelined (=2) */
-    if ( fsai == TRUE && control->nprocs > 1 && Dual_CG_SR_Mode( ) > 0 )
-    {
-        return Dual_CG_SR( system, control, data, workspace, H, b, tol, x, mpi_data,
-                Dual_CG_SR_Mode( ), s );
-    }
-
     /* mgpu step 151 (default off, FSAI with the rows of ghost atoms and a full matrix):
      * gx: the ghost entries of x are moved with every update (PUREMD_QEQ_GHOST_X);
-     * lazy: stopping test before the preconditioner is applied (PUREMD_CG_LAZY) */
+     * lazy: stopping test before the preconditioner is applied */
     const int gx_ok = (fsai == TRUE && control->nprocs > 1 && gpu_fsai_xr == 2
             && (H->format == SYM_FULL_MATRIX || H->format == FULL_MATRIX)) ? TRUE : FALSE;
     const int gx = (gx_ok == TRUE && GPU_QEq_Ghost_X( system, control ) != 0) ? TRUE : FALSE;

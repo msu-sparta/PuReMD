@@ -80,8 +80,8 @@ int *gpu_far_gg_end = NULL;
 int *gpu_trim_gg_viol = NULL;
 
 
-/* PUREMD_GHOST_TRIM, read once: 1 on (default), 0 off, 2 compare mode, 3 its baseline;
- * any other value turns it off */
+/* Ghost trim, read once: 1 (always with the bond candidate list), 0 without it;
+ * PUREMD_GHOST_TRIM=2 compare mode, =3 its baseline (test modes) */
 int GPU_Ghost_Trim_Mode( control_params const * const control )
 {
     static int mode = -1;
@@ -89,8 +89,8 @@ int GPU_Ghost_Trim_Mode( control_params const * const control )
     if ( mode == -1 ) {
         char const * const e = getenv( "PUREMD_GHOST_TRIM" );
 
-        mode = (e != NULL) ? atoi( e ) : 1;
-        if ( mode < 0 || mode > 3 || control->bond_cand <= 0 ) {
+        mode = (e != NULL && (atoi( e ) == 2 || atoi( e ) == 3)) ? atoi( e ) : 1;
+        if ( control->bond_cand <= 0 ) {
             mode = 0;
         }
     }
@@ -970,26 +970,22 @@ GPU_DEVICE real fsai_cm_entry( real r, real gam, real const * const tc )
   #define FSAI_WPB (1)
 #endif
 #define FSAI_LDIM ((FSAI_KMAX * (FSAI_KMAX + 1)) / 2)
-/* PUREMD_FSAI_ORDER=2, 3, 4 (experiment): cells of the whole simulation box that order
- * the pattern. An atom and its periodic images fall into the same cell.
- * mode 2: cells in the order x, y, z; 3: along the Morton curve; 4: along the Hilbert
- * curve (both on the cube of 2^bits cells per dimension that holds the grid). */
+/* PUREMD_FSAI_ORDER=2 (experiment): cells of the whole simulation box, in the order
+ * x, y, z, that order the pattern. An atom and its periodic images fall into the same
+ * cell. */
 typedef struct
 {
     real min[3];
     real inv[3];
     int n[3];
-    int mode;
-    int bits;
 } fsai_cells;
 
 
 GPU_DEVICE unsigned long long fsai_key_of( real const * const x, fsai_cells const * const g )
 {
-    unsigned int c[3], M, P, Q, t;
-    unsigned long long key;
+    unsigned long long c[3];
     long long v;
-    int d, b;
+    int d;
 
     for ( d = 0; d < 3; ++d )
     {
@@ -998,64 +994,10 @@ GPU_DEVICE unsigned long long fsai_key_of( real const * const x, fsai_cells cons
         {
             v += g->n[d];
         }
-        c[d] = (unsigned int) v;
+        c[d] = (unsigned long long) v;
     }
 
-    if ( g->mode == 2 )
-    {
-        return ((unsigned long long) c[0] * g->n[1] + c[1]) * g->n[2] + c[2];
-    }
-
-    if ( g->mode == 4 )
-    {
-        /* J. Skilling, AIP Conf. Proc. 707, 381 (2004): axes to transposed Hilbert index */
-        M = 1U << (g->bits - 1);
-        for ( Q = M; Q > 1; Q >>= 1 )
-        {
-            P = Q - 1;
-            for ( d = 0; d < 3; ++d )
-            {
-                if ( c[d] & Q )
-                {
-                    c[0] ^= P;
-                }
-                else
-                {
-                    t = (c[0] ^ c[d]) & P;
-                    c[0] ^= t;
-                    c[d] ^= t;
-                }
-            }
-        }
-        for ( d = 1; d < 3; ++d )
-        {
-            c[d] ^= c[d - 1];
-        }
-        t = 0;
-        for ( Q = M; Q > 1; Q >>= 1 )
-        {
-            if ( c[2] & Q )
-            {
-                t ^= Q - 1;
-            }
-        }
-        for ( d = 0; d < 3; ++d )
-        {
-            c[d] ^= t;
-        }
-    }
-
-    /* bits of the three numbers in turn, highest first */
-    key = 0;
-    for ( b = g->bits - 1; b >= 0; --b )
-    {
-        for ( d = 0; d < 3; ++d )
-        {
-            key = (key << 1) | ((c[d] >> b) & 1U);
-        }
-    }
-
-    return key;
+    return (c[0] * g->n[1] + c[1]) * g->n[2] + c[2];
 }
 
 
@@ -3856,34 +3798,27 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                  * on one rank and a run on several ranks have the same preconditioner.
                  * PUREMD_FSAI_ORDER=2 (experiment, any number of ranks): by the cell of the
                  * atom in a grid over the whole box (cells of about vlist_cut / 2, as the
-                 * local order of a single rank; other length in Angstrom with
-                 * PUREMD_FSAI_ORDER_CELL), then by id. Positions of periodic images
-                 * are folded back, which is exact except within rounding of a cell face.
-                 * 3 and 4: the cells along the Morton and along the Hilbert curve. */
+                 * local order of a single rank, in the order x, y, z), then by id.
+                 * Positions of periodic images are folded back, which is exact except
+                 * within rounding of a cell face. */
                 static real fsai_order_cell = -1.0;
                 static int fsai_id_order = -1;
                 fsai_cells fc;
                 if ( fsai_id_order < 0 ) {
                     char const * const eo = getenv( "PUREMD_FSAI_ORDER" );
                     fsai_id_order = (eo != NULL) ? atoi( eo ) : 0;
-                    char const * const ec = getenv( "PUREMD_FSAI_ORDER_CELL" );
-                    if ( fsai_id_order < 0 || fsai_id_order > 4
+                    if ( fsai_id_order < 0 || fsai_id_order > 2
                             || (fsai_id_order == 1 && control->nprocs > 1) ) {
                         fsai_id_order = 0;
                     }
-                    fsai_order_cell = (ec != NULL && atof( ec ) > 0.0) ? atof( ec )
-                        : control->vlist_cut / 2.0;
+                    fsai_order_cell = control->vlist_cut / 2.0;
                     if ( fsai_id_order == 1 && system->my_rank == MASTER_NODE ) {
                         fprintf( stderr, "[INFO] FSAI pattern ordered by the original atom ids (PUREMD_FSAI_ORDER=1)\n" );
-                    } else if ( fsai_id_order >= 2 && system->my_rank == MASTER_NODE ) {
-                        fprintf( stderr, "[INFO] FSAI pattern ordered by cells of the whole box (%.3f A, %s), then atom ids (PUREMD_FSAI_ORDER=%d)\n",
-                                fsai_order_cell, (fsai_id_order == 2) ? "in the order x, y, z"
-                                : ((fsai_id_order == 3) ? "Morton curve" : "Hilbert curve"),
-                                fsai_id_order );
+                    } else if ( fsai_id_order == 2 && system->my_rank == MASTER_NODE ) {
+                        fprintf( stderr, "[INFO] FSAI pattern ordered by cells of the whole box (%.3f A, in the order x, y, z), then atom ids (PUREMD_FSAI_ORDER=2)\n",
+                                fsai_order_cell );
                     }
                 }
-                fc.mode = fsai_id_order;
-                fc.bits = 1;
                 for ( int d = 0; d < 3; ++d ) {
                     fc.n[d] = (int) (system->big_box.box_norms[d] / fsai_order_cell);
                     if ( fc.n[d] < 1 ) {
@@ -3891,9 +3826,6 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                     }
                     if ( fc.n[d] > (1 << 20) ) {
                         fc.n[d] = 1 << 20;
-                    }
-                    while ( (1 << fc.bits) < fc.n[d] ) {
-                        ++fc.bits;
                     }
                     fc.min[d] = system->big_box.min[d];
                     fc.inv[d] = fc.n[d] / system->big_box.box_norms[d];
@@ -4705,23 +4637,18 @@ static cudaEvent_t GPU_Join_Streams( control_params const * const control )
 }
 
 
-/* mgpu step 151, PUREMD_EST_FIRST=1 (default off): storage estimates before the first pass
- * of the force setup in a reneighboring step.
+/* mgpu step 151: storage estimates before the first pass of the force setup in a
+ * reneighboring step.
  *
  * The rows of the bond list, the hydrogen bond list and the charge matrix are sized per
  * atom index. A reneighboring step reorders the atoms, so some rows no longer fit: the
  * first pass of GPU_Init_Forces fails for that list, the storage is estimated from the new
  * neighbor list, and the setup of the list is computed again (for the charge matrix with
- * the preconditioner). With the switch, a list whose first pass has failed in an earlier
- * reneighboring step is estimated before the first pass of the later ones: the same
- * kernels on the same neighbor list give the same row sizes, and the setup runs once.
- * PUREMD_EST_FIRST=0 only counts (one line from rank 0 after 20 reneighboring steps and
- * then every 100). */
-static int est_first = -2;
-static int est_first_show = FALSE;
+ * the preconditioner). A list whose first pass has failed in an earlier reneighboring
+ * step is estimated before the first pass of the later ones: the same kernels on the
+ * same neighbor list give the same row sizes, and the setup runs once. */
 static int est_first_need[3] = { FALSE, FALSE, FALSE };
 static int est_first_step = -1;
-static long est_first_cnt[3] = { 0, 0, 0 };
 
 
 extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * const control,
@@ -4749,18 +4676,6 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
     }
 
     if ( init_forces_done == FALSE ) {
-        if ( est_first == -2 ) {
-            char const * const e = getenv( "PUREMD_EST_FIRST" );
-
-            /* on by default; PUREMD_EST_FIRST=0: off, the passes are only counted.
-             * The counts are printed when the switch is set. */
-            est_first = (e == NULL || atoi( e ) == 1) ? 1 : 0;
-            est_first_show = (e != NULL) ? TRUE : FALSE;
-            if ( est_first == 0 && system->my_rank == MASTER_NODE ) {
-                fprintf( stderr, "[INFO] reneighboring steps: storage not estimated before the first pass of the force setup (PUREMD_EST_FIRST=0)\n" );
-            }
-        }
-
         /* first pass of this step, and of a reneighboring step? */
         first_pass = FALSE;
         est_done = FALSE;
@@ -4771,7 +4686,7 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
             }
         }
 
-        if ( est_first == 1 && first_pass == TRUE ) {
+        if ( first_pass == TRUE ) {
             const int ec = (charge_flag == TRUE) ? est_first_need[0] : FALSE;
             const int eb = est_first_need[1];
             const int eh = est_first_need[2];
@@ -4806,10 +4721,8 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
             init_forces_done = TRUE;
         }
 
-        if ( first_pass == TRUE && est_first >= 0 ) {
-            ++est_first_cnt[0];
+        if ( first_pass == TRUE ) {
             if ( ret != SUCCESS ) {
-                ++est_first_cnt[1];
                 /* the lists that did not fit are estimated first from the next
                  * reneighboring step on */
                 if ( workspace->realloc[RE_CM] == TRUE ) {
@@ -4821,15 +4734,6 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
                 if ( workspace->realloc[RE_HBONDS] == TRUE ) {
                     est_first_need[2] = TRUE;
                 }
-            }
-            if ( est_done == TRUE ) {
-                ++est_first_cnt[2];
-            }
-            if ( est_first_show == TRUE && system->my_rank == MASTER_NODE && (est_first_cnt[0] == 20
-                        || (est_first_cnt[0] > 20 && est_first_cnt[0] % 100 == 0)) ) {
-                fprintf( stderr, "[INFO] p%d: %ld reneighboring steps: first pass of the force setup failed in %ld, storage estimated first in %ld (charge matrix %d, bonds %d, hydrogen bonds %d)\n",
-                        system->my_rank, est_first_cnt[0], est_first_cnt[1], est_first_cnt[2],
-                        est_first_need[0], est_first_need[1], est_first_need[2] );
             }
         }
     }
