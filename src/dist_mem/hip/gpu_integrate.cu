@@ -2405,7 +2405,8 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
          * trip through the host */
         /* PUREMD_MGPU_AUTO=1: a candidate of the exchange path has had its steps: the
          * ghost region is set up again from the same lists, with the next candidate */
-        if ( GPU_Halo_Auto_Step( ) == TRUE && renbr == FALSE ) {
+        if ( GPU_Halo_Auto_Step( (out_control->energy_update_freq > 0
+                    && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE ) == TRUE && renbr == FALSE ) {
             GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
         }
 
@@ -2595,7 +2596,8 @@ int GPU_Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system* system,
         }
 
         /* PUREMD_MGPU_AUTO=1: next candidate of the exchange path (see Velocity_Verlet_NVE) */
-        if ( GPU_Halo_Auto_Step( ) == TRUE && renbr == FALSE ) {
+        if ( GPU_Halo_Auto_Step( (out_control->energy_update_freq > 0
+                    && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE ) == TRUE && renbr == FALSE ) {
             GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
         }
 
@@ -2720,7 +2722,8 @@ int GPU_Velocity_Verlet_Berendsen_NVT( reax_system* system, control_params* cont
         }
 
         /* PUREMD_MGPU_AUTO=1: next candidate of the exchange path (see Velocity_Verlet_NVE) */
-        if ( GPU_Halo_Auto_Step( ) == TRUE && renbr == FALSE ) {
+        if ( GPU_Halo_Auto_Step( (out_control->energy_update_freq > 0
+                    && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE ) == TRUE && renbr == FALSE ) {
             GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
         }
 
@@ -2833,7 +2836,8 @@ int GPU_Velocity_Verlet_Berendsen_NPT( reax_system* system, control_params* cont
         }
 
         /* PUREMD_MGPU_AUTO=1: next candidate of the exchange path (see Velocity_Verlet_NVE) */
-        if ( GPU_Halo_Auto_Step( ) == TRUE && renbr == FALSE ) {
+        if ( GPU_Halo_Auto_Step( (out_control->energy_update_freq > 0
+                    && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE ) == TRUE && renbr == FALSE ) {
             GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
         }
 

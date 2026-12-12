@@ -3263,11 +3263,11 @@ static int Dual_CG_Shm_Use( reax_system const * const system,
             cg_shm_mode = 0;
         }
     }
-    /* PUREMD_MGPU_AUTO=1: queued or not is set for the steps between two setups of the
-     * ghost region */
+    /* PUREMD_MGPU_AUTO: queued or not is set for the steps between two setups of the
+     * ghost region (the value of PUREMD_CG_SHM if it is set) */
     if ( GPU_Halo_Auto( ) == TRUE )
     {
-        cg_shm_mode = (GPU_Halo_Auto_Queue( ) != 0) ? 1 : 0;
+        cg_shm_mode = GPU_Halo_Auto_Queue( );
     }
     if ( cg_shm_mode == 0 || control->nprocs == 1 )
     {

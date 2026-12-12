@@ -63,7 +63,9 @@ int GPU_Halo_Setup_Epoch( void );
 
 int GPU_Halo_Auto( void );
 
-int GPU_Halo_Auto_Step( void );
+int GPU_Halo_Auto_Step( int );
+
+void GPU_Halo_Auto_Iters( int );
 
 int GPU_Halo_Auto_Queue( void );
 

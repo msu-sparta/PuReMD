@@ -1123,6 +1123,8 @@ void QEq( reax_system const * const system, control_params const * const control
     }
 
     Calculate_Charges_QEq( system, control, workspace, mpi_data, s );
+    /* mgpu step 153: the chooser of the exchange settings counts the iterations */
+    GPU_Halo_Auto_Iters( iters );
 
 #if defined(LOG_PERFORMANCE)
     data->timing.cm_solver_iters += iters;
