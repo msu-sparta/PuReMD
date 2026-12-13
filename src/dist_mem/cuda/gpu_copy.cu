@@ -445,11 +445,23 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
  * The index lists are refreshed after every rebuild of the ghost region
  * (GPU_Copy_Self_Ghost_Index_Host_to_Device). Environment variables:
  *   PUREMD_GPU_HALO=0          use the host path instead
+ *   PUREMD_HALO_CUDA_AWARE=0   pinned host buffers for all neighbors
  *   PUREMD_HALO_CUDA_AWARE=1   device buffers to MPI for neighbors on this node,
  *                              pinned host staging for neighbors on other nodes
  *   PUREMD_HALO_CUDA_AWARE=2   device buffers to MPI for all neighbors
  *   PUREMD_MGPU_AUTO=1         exchange settings chosen by timing in the first steps
  *                              (see the step 153 notes below)
+ * Defaults (step 156), each replaced by its variable when that is set, decided at the
+ * first setup of the ghost region from what MPI and the device report:
+ *   buffers      device buffers only where MPI says it takes them and a test message of
+ *                device memory arrives intact; then to all neighbors if the GPU shares
+ *                its memory with the host (integrated, e.g. MI300A), else only to the
+ *                neighbors on this node (a discrete GPU: an MPI library without
+ *                GPU-direct transport between nodes copies device buffers through the
+ *                host itself, which made a step up to 2.3 times slower on A100)
+ *   PUREMD_HALO_DIRECT=1       on
+ *   PUREMD_HALO_SHM=1          on if the GPU shares its memory with the host
+ *   PUREMD_HALO_SHM_WAIT=1, PUREMD_CG_SHM=1   as well, when all ranks share one node
  *****************************************************************************/
 
 int gpu_halo_ok = FALSE;
@@ -971,6 +983,13 @@ extern "C" void GPU_Halo_Auto_Queue_Used( int used )
 }
 
 
+/* TRUE once the exchange settings are set here (the defaults or PUREMD_MGPU_AUTO) */
+extern "C" int GPU_Halo_Settings_Set( void )
+{
+    return (ha_phase != 0) ? TRUE : FALSE;
+}
+
+
 static void Halo_Auto_Name( char * const b, int const * const c )
 {
     char const *bm;
@@ -1430,6 +1449,8 @@ static void Halo_Auto_Setup( reax_system const * const system,
         int set;
         static int start[HA_NF];
 
+        /* reads PUREMD_MGPU_AUTO and its settings (ha_on) */
+        GPU_Halo_Auto( );
         ha_comm = comm;
         ha_rank = me;
         ha_fix[HA_CA] = Halo_Env_Int( "PUREMD_HALO_CUDA_AWARE", 0, &set );
@@ -1499,31 +1520,74 @@ static void Halo_Auto_Setup( reax_system const * const system,
             }
         }
 
-        /* the first guess, for the warm-up */
-        start[HA_CA] = (ha_fix[HA_CA] >= 0) ? ha_fix[HA_CA] : ((ha_dev_on == TRUE) ? ((ha_dev_off == TRUE) ? 2 : 1) : 0);
+        /* step 156: the GPU shares its memory with the host (on every rank), and all ranks
+         * are on one node */
+        {
+            int dev = 0, nr = 1;
+
+            fl[2] = 0;
+            if ( cudaGetDevice( &dev ) != cudaSuccess
+                    || cudaDeviceGetAttribute( &fl[2], cudaDevAttrIntegrated, dev ) != cudaSuccess )
+            {
+                cudaGetLastError( );
+                fl[2] = 0;
+            }
+            fl[2] = (fl[2] != 0) ? 1 : 0;
+            MPI_Comm_size( comm, &nr );
+            fl[3] = 1;
+            for ( k = 0; k < nr; ++k )
+            {
+                if ( node_of[k] != node_of[0] )
+                {
+                    fl[3] = 0;
+                }
+            }
+            MPI_Allreduce( MPI_IN_PLACE, fl + 2, 1, MPI_INT, MPI_MIN, comm );
+        }
+
+        /* the defaults (step 156), also the first guess of the warm-up of PUREMD_MGPU_AUTO */
+        start[HA_CA] = (ha_fix[HA_CA] >= 0) ? ha_fix[HA_CA]
+            : ((ha_dev_on == TRUE) ? ((ha_dev_off == TRUE && fl[2] == 1) ? 2 : 1) : 0);
         start[HA_DIR] = (ha_fix[HA_DIR] >= 0) ? ha_fix[HA_DIR] : 1;
-        start[HA_SHM] = (ha_fix[HA_SHM] >= 0) ? ha_fix[HA_SHM] : 0;
-        start[HA_WAIT] = (ha_fix[HA_WAIT] >= 0) ? ha_fix[HA_WAIT] : 0;
-        start[HA_Q] = (ha_fix[HA_Q] >= 0) ? ha_fix[HA_Q] : 0;
+        start[HA_SHM] = (ha_fix[HA_SHM] >= 0) ? ha_fix[HA_SHM] : fl[2];
+        start[HA_WAIT] = (ha_fix[HA_WAIT] >= 0) ? ha_fix[HA_WAIT] : (fl[2] & fl[3]);
+        start[HA_Q] = (ha_fix[HA_Q] >= 0) ? ha_fix[HA_Q] : (fl[2] & fl[3]);
         if ( start[HA_DIR] == 0 )
         {
             start[HA_SHM] = 0;
         }
+        if ( start[HA_SHM] == 0 )
+        {
+            start[HA_WAIT] = 0;
+            start[HA_Q] = 0;
+        }
         Halo_Auto_Apply( start );
         ha_phase = 1;
         ha_steps = 0;
-        if ( ha_fix[HA_CA] >= 0 && ha_fix[HA_DIR] >= 0
+        if ( ha_on != 1 || (ha_fix[HA_CA] >= 0 && ha_fix[HA_DIR] >= 0
                 && (ha_fix[HA_DIR] == 0 || (ha_fix[HA_SHM] >= 0
-                        && (ha_fix[HA_SHM] == 0 || (ha_fix[HA_WAIT] >= 0 && ha_fix[HA_Q] >= 0)))) )
+                        && (ha_fix[HA_SHM] == 0 || (ha_fix[HA_WAIT] >= 0 && ha_fix[HA_Q] >= 0))))) )
         {
-            /* everything given */
+            /* the defaults, or everything given */
             ha_phase = 3;
         }
         if ( me == MASTER_NODE )
         {
             Halo_Auto_Name( b, start );
-            fprintf( stderr, "[INFO] exchange settings (PUREMD_MGPU_AUTO): %s%s\n",
-                    (ha_phase == 3) ? "all given by variables: " : "chosen by timing after the first steps; first guess: ", b );
+            if ( ha_on != 1 )
+            {
+                fprintf( stderr, "[INFO] exchange settings: %s (%s; the GPU %s its memory with the host%s)\n",
+                        b, (getenv( "PUREMD_HALO_CUDA_AWARE" ) != NULL || getenv( "PUREMD_HALO_DIRECT" ) != NULL
+                            || getenv( "PUREMD_HALO_SHM" ) != NULL || getenv( "PUREMD_HALO_SHM_WAIT" ) != NULL
+                            || getenv( "PUREMD_CG_SHM" ) != NULL) ? "defaults and variables" : "defaults",
+                        (fl[2] == 1) ? "shares" : "does not share",
+                        (fl[3] == 1) ? ", all ranks on one node" : "" );
+            }
+            else
+            {
+                fprintf( stderr, "[INFO] exchange settings (PUREMD_MGPU_AUTO): %s%s\n",
+                        (ha_phase == 3) ? "all given by variables: " : "chosen by timing after the first steps; first guess: ", b );
+            }
         }
         return;
     }
@@ -2101,11 +2165,9 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
             MPI_Allgather( &leader, 1, MPI_INT, node_of, 1, MPI_INT, mpi_data->comm_mesh3D );
             halo_node_of = node_of;
         }
-        /* mgpu step 153: the exchange settings up to the next setup (PUREMD_MGPU_AUTO) */
-        if ( GPU_Halo_Auto( ) == TRUE )
-        {
-            Halo_Auto_Setup( system, control, mpi_data->comm_mesh3D, direct_was_ok, node_of );
-        }
+        /* mgpu step 153: the exchange settings up to the next setup (PUREMD_MGPU_AUTO);
+         * step 156: the defaults at the first setup */
+        Halo_Auto_Setup( system, control, mpi_data->comm_mesh3D, direct_was_ok, node_of );
         for ( d2 = 0; d2 < 3; ++d2 )
         {
             ca = (halo_cuda_aware >= 1) ? 1 : 0;

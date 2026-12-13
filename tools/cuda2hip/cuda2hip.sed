@@ -14,6 +14,7 @@ s/\bsCudaHostAlloc/sHipHostMalloc/g
 s/\bsCudaFreeHost/sHipHostFree/g
 s/\bcudaErrorDeviceAlreadyInUse\b/hipErrorContextAlreadyInUse/g
 s/\bcudaDevAttrStreamPrioritiesSupported\b/hipDeviceAttributeStreamPrioritiesSupported/g
+s/\bcudaDevAttrIntegrated\b/hipDeviceAttributeIntegrated/g
 s/\b__CUDA_ARCH__\b/__HIP_ARCH__/g
 s/MPIX_CUDA_AWARE_SUPPORT/OMPI_HAVE_MPI_EXT_ROCM/g
 s/\bcuda\([A-Z]\)/hip\1/g

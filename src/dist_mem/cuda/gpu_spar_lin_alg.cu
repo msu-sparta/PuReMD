@@ -3252,9 +3252,10 @@ static int Dual_CG_Shm_Use( reax_system const * const system,
             cg_shm_mode = 0;
         }
     }
-    /* PUREMD_MGPU_AUTO: queued or not is set for the steps between two setups of the
-     * ghost region (the value of PUREMD_CG_SHM if it is set) */
-    if ( GPU_Halo_Auto( ) == TRUE )
+    /* queued or not is set with the exchange settings (gpu_copy.cu, step 156: the
+     * default, or PUREMD_MGPU_AUTO for the steps between two setups of the ghost region;
+     * the value of PUREMD_CG_SHM if it is set) */
+    if ( GPU_Halo_Settings_Set( ) == TRUE )
     {
         cg_shm_mode = GPU_Halo_Auto_Queue( );
     }
@@ -3279,7 +3280,8 @@ static int Dual_CG_Shm_Use( reax_system const * const system,
         {
             GPU_Halo_Auto_Queue_Used( use );
         }
-        if ( printed == FALSE && system->my_rank == MASTER_NODE && GPU_Halo_Auto( ) == FALSE )
+        if ( printed == FALSE && system->my_rank == MASTER_NODE && GPU_Halo_Auto( ) == FALSE
+                && getenv( "PUREMD_CG_SHM" ) != NULL )
         {
             fprintf( stderr, "[INFO] charge solver queued on the device across ranks (PUREMD_CG_SHM=%d): %s\n",
                     cg_shm_mode, (use == TRUE) ? "on" : "NOT possible (needs 2 fsai_rcut <= nonb_cut, PUREMD_HALO_DIRECT=1, PUREMD_HALO_SHM=1, all ranks on one node), host-driven solver used" );
