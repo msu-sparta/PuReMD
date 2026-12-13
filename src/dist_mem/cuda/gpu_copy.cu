@@ -529,10 +529,23 @@ static int halo_ca_dim[3] = { 0, 0, 0 };
  *                slow and speed up over the first few hundred steps (seen on A100 with
  *                Open MPI and UCX), so the later round is the better guide.
  *   confirmation PUREMD_MGPU_AUTO_CONFIRM steps after the choice (default 500; 0: none),
- *                the candidates within 4% of the chosen one are timed again twice each
- *                (order A B C C B A), and the fastest mean is kept (some effects show only
- *                after a few hundred steps, e.g. the waiting kernel of the shared-memory
- *                exchange next to the other stream of a rank for large systems on MI300A)
+ *                the chosen candidate and up to two others within 4% of it are timed
+ *                again in short windows that alternate (A B C C B A A B C C B A), and the
+ *                lowest mean is kept (some effects show only after a few hundred steps,
+ *                e.g. the waiting kernel of the shared-memory exchange next to the other
+ *                stream of a rank for large systems on MI300A)
+ *   re-check     every PUREMD_MGPU_AUTO_RECHECK steps (default 20000; 0: never) the
+ *                chosen candidate and the next best one, if within 15%, are timed again
+ *                (A B B A) and the lower is kept: the rate of reneighboring and the cost
+ *                of a step change as a run goes on (a run from 0 K heats up)
+ * Reneighboring: a step that sets up the ghost region again also builds the lists of the
+ * exchange, and the direct exchange costs more there (its lists of the atoms of each
+ * neighbor, about 1 ms on A100 and 1 to 2.5 ms on MI300A against about 0.1 ms for the
+ * staged exchange). Every window starts with such a setup, so the setup time of each
+ * candidate is known (the least over its windows, the largest over the ranks); the value
+ * of a candidate is its time per step plus its setup time times the number of
+ * reneighborings per step seen so far in the run (since the last re-check once it has
+ * run 1000 steps).
  * A window is PUREMD_MGPU_AUTO_WIN timed steps (default 16) of one candidate between two
  * setups of the ghost region: when no reneighboring ends it earlier, the integrators set
  * up the ghost region again from the same lists (GPU_Halo_Auto_Step). Not timed: the
@@ -568,6 +581,9 @@ static int ha_verbose = 0;
 static int ha_warm = 100;
 static int ha_winlen = 16;
 static int ha_conf = 500;
+static int ha_recheck = 20000;
+/* steps to wait in phase 4 (ha_conf for the confirmation, ha_recheck for a re-check) */
+static int ha_wait_len = 500;
 /* 0 before the first setup, 1 warm-up, 2 trials, 4 chosen and waiting for the
  * confirmation, 5 confirmation, 3 done */
 static int ha_phase = 0;
@@ -583,6 +599,14 @@ static double ha_v1[HA_MAXC], ha_v2[HA_MAXC], ha_vc[HA_MAXC];
 /* confirmation: sum and number of the windows of a candidate */
 static double ha_vcs[HA_MAXC];
 static int ha_vcn[HA_MAXC];
+/* setup time of the ghost region with each candidate (s, least over its windows, largest
+ * over the ranks); <0 not known */
+static double ha_ts[HA_MAXC];
+/* reneighborings (setups the integrators did not do for the trials) and steps, in all and
+ * at the start of the last re-check; TRUE: the next setup was asked for by the trials */
+static long ha_nreb = 0, ha_nreb0 = 0;
+static int ha_steps0 = 0;
+static int ha_forced = FALSE;
 /* wall time of the last setup of the ghost region and of its direct lists (ms) */
 static double ha_tset_last = 0.0, ha_tdir_last = 0.0;
 /* candidates to run in turn */
@@ -646,6 +670,11 @@ extern "C" int GPU_Halo_Auto( void )
         ha_warm = Halo_Env_Int( "PUREMD_MGPU_AUTO_WARM", 100, NULL );
         ha_winlen = Halo_Env_Int( "PUREMD_MGPU_AUTO_WIN", 16, NULL );
         ha_conf = Halo_Env_Int( "PUREMD_MGPU_AUTO_CONFIRM", 500, NULL );
+        ha_recheck = Halo_Env_Int( "PUREMD_MGPU_AUTO_RECHECK", 20000, NULL );
+        if ( ha_recheck < 0 )
+        {
+            ha_recheck = 0;
+        }
         if ( ha_warm < 0 )
         {
             ha_warm = 0;
@@ -780,6 +809,31 @@ static void Halo_Auto_Warm_Take( void )
 }
 
 
+/* reneighborings per step: since the last re-check once 1000 steps have run since, else
+ * since the warm-up began */
+static double Halo_Auto_Rate( void )
+{
+    if ( ha_steps - ha_steps0 >= 1000 )
+    {
+        return (double) (ha_nreb - ha_nreb0) / (ha_steps - ha_steps0);
+    }
+
+    return (ha_steps > 0) ? (double) ha_nreb / ha_steps : 0.0;
+}
+
+
+/* time per step t of candidate c with its share of the setups of reneighboring steps */
+static double Halo_Auto_Cost( int c, double t )
+{
+    if ( t < 0.0 || t >= HA_NA || ha_ts[c] < 0.0 )
+    {
+        return t;
+    }
+
+    return t + Halo_Auto_Rate( ) * ha_ts[c];
+}
+
+
 /* best value timed so far in the current stage (HA_NA if none) */
 static double Halo_Auto_Ref( void )
 {
@@ -818,7 +872,7 @@ extern "C" void GPU_Halo_Auto_Iters( int n )
  * before the confirmation); the caller then sets up the ghost region again from the same
  * lists (GPU_Copy_Self_Ghost_Index_Host_to_Device), which moves on to the next candidate.
  * The answer is the same on all ranks. */
-extern "C" int GPU_Halo_Auto_Step( int skip )
+static int Halo_Auto_Step_In( int skip )
 {
     double now, med, kbar;
     int prev_skip;
@@ -834,7 +888,7 @@ extern "C" int GPU_Halo_Auto_Step( int skip )
     if ( ha_phase == 4 )
     {
         ++ha_wait_steps;
-        return (ha_wait_steps >= ha_conf) ? TRUE : FALSE;
+        return (ha_wait_steps >= ha_wait_len) ? TRUE : FALSE;
     }
 
     now = MPI_Wtime( );
@@ -889,6 +943,17 @@ extern "C" int GPU_Halo_Auto_Step( int skip )
     }
 
     return (ha_ns >= ha_winlen) ? TRUE : FALSE;
+}
+
+
+extern "C" int GPU_Halo_Auto_Step( int skip )
+{
+    const int r = Halo_Auto_Step_In( skip );
+
+    /* the setup that follows is one of the trials, not a reneighboring */
+    ha_forced = r;
+
+    return r;
 }
 
 
@@ -979,6 +1044,7 @@ static int Halo_Auto_Add( int ca, int dir, int shm, int wait, int q )
     ha_vc[ha_nc] = -1.0;
     ha_vcs[ha_nc] = 0.0;
     ha_vcn[ha_nc] = 0;
+    ha_ts[ha_nc] = -1.0;
 
     return ha_nc++;
 }
@@ -1015,7 +1081,7 @@ static double Halo_Auto_Best( int c )
         return HA_NA;
     }
 
-    return (ha_v2[c] >= 0.0) ? ha_v2[c] : ha_v1[c];
+    return Halo_Auto_Cost( c, (ha_v2[c] >= 0.0) ? ha_v2[c] : ha_v1[c] );
 }
 
 
@@ -1267,6 +1333,60 @@ static int Halo_Mpi_Device_Query( char const ** const how )
 }
 
 
+/* after a choice: the next re-check (A B B A of the choice and the next best candidate,
+ * if within HA_KEEP_F of it) in ha_recheck steps, or none (phase 3) */
+static void Halo_Auto_Recheck_Plan( int best, int me )
+{
+    int c, r;
+    double t, tb;
+
+    r = -1;
+    tb = (ha_vc[best] >= 0.0) ? Halo_Auto_Cost( best, ha_vc[best] ) : Halo_Auto_Best( best );
+    for ( c = 0; c < ha_nc && ha_recheck > 0 && tb < HA_NA; ++c )
+    {
+        /* the latest value of each candidate */
+        t = (ha_vc[c] >= 0.0) ? Halo_Auto_Cost( c, ha_vc[c] ) : Halo_Auto_Best( c );
+        if ( c != best && t < HA_NA && t <= HA_KEEP_F * tb
+                && (r < 0 || t < ((ha_vc[r] >= 0.0) ? Halo_Auto_Cost( r, ha_vc[r] ) : Halo_Auto_Best( r ))) )
+        {
+            r = c;
+        }
+    }
+    if ( r < 0 )
+    {
+        ha_phase = 3;
+        return;
+    }
+    if ( ha_verbose != 0 && me == MASTER_NODE )
+    {
+        char b[256];
+
+        Halo_Auto_Name( b, ha_cfg[r] );
+        fprintf( stderr, "[AUTO] re-check in %d steps against: %s\n", ha_recheck, b );
+    }
+    /* the next values are those of the re-check only */
+    for ( c = 0; c < ha_nc; ++c )
+    {
+        ha_vc[c] = -1.0;
+        ha_vcs[c] = 0.0;
+        ha_vcn[c] = 0;
+    }
+    ha_nsched = 0;
+    ha_pos = 0;
+    ha_sched[ha_nsched++] = best;
+    ha_sched[ha_nsched++] = r;
+    ha_sched[ha_nsched++] = r;
+    ha_sched[ha_nsched++] = best;
+    ha_stage = 2;
+    ha_wait_steps = 0;
+    ha_wait_len = ha_recheck;
+    ha_phase = 4;
+    /* the rate of reneighboring at the re-check: that of the interval up to it */
+    ha_steps0 = ha_steps;
+    ha_nreb0 = ha_nreb;
+}
+
+
 /* called by every rank at each setup of the ghost region, after the lists of the new
  * region are read and before the buffers of a dimension and the direct lists are set up;
  * direct_ok: the direct exchange was in use in the interval that ends here (the same
@@ -1275,12 +1395,17 @@ static void Halo_Auto_Setup( reax_system const * const system,
         control_params const * const control, MPI_Comm comm, int direct_ok,
         int const * const node_of )
 {
-    int c, k, i, best, nm, m[3], fl[4], q, me;
-    double v[2], med, mean, kbar;
+    int c, k, i, best, prev, nm, m[3], fl[4], q, me;
+    double v[3], med, mean, kbar;
     char b[256];
     char const *how;
 
     ++ha_setups;
+    if ( ha_forced == FALSE && ha_phase != 0 )
+    {
+        ++ha_nreb;
+    }
+    ha_forced = FALSE;
     me = system->my_rank;
 
     if ( ha_phase == 3 )
@@ -1290,7 +1415,7 @@ static void Halo_Auto_Setup( reax_system const * const system,
     if ( ha_phase == 4 )
     {
         /* the confirmation starts at the setup that ends the wait */
-        if ( ha_wait_steps >= ha_conf )
+        if ( ha_wait_steps >= ha_wait_len )
         {
             ha_phase = 5;
             ha_pos = 0;
@@ -1508,8 +1633,14 @@ static void Halo_Auto_Setup( reax_system const * const system,
     }
     v[0] = med;
     v[1] = mean;
-    MPI_Allreduce( MPI_IN_PLACE, v, 2, MPI_DOUBLE, MPI_MAX, comm );
+    /* the setup that began the window (with this candidate) */
+    v[2] = 1.0e-3 * ha_tset_last;
+    MPI_Allreduce( MPI_IN_PLACE, v, 3, MPI_DOUBLE, MPI_MAX, comm );
     med = v[0];
+    if ( v[2] > 0.0 && (ha_ts[ha_cur] < 0.0 || v[2] < ha_ts[ha_cur]) )
+    {
+        ha_ts[ha_cur] = v[2];
+    }
     if ( ha_stage == 2 )
     {
         if ( med >= HA_NA || ha_vc[ha_cur] >= HA_NA )
@@ -1591,7 +1722,8 @@ static void Halo_Auto_Setup( reax_system const * const system,
     {
         if ( ha_stage == 2 )
         {
-            if ( ha_vc[c] >= 0.0 && (best < 0 || ha_vc[c] < ha_vc[best]) )
+            if ( ha_vc[c] >= 0.0 && (best < 0
+                        || Halo_Auto_Cost( c, ha_vc[c] ) < Halo_Auto_Cost( best, ha_vc[best] )) )
             {
                 best = c;
             }
@@ -1611,6 +1743,7 @@ static void Halo_Auto_Setup( reax_system const * const system,
             best = 0;
         }
     }
+    prev = ha_choice;
     ha_choice = best;
     Halo_Auto_Apply( ha_cfg[best] );
 
@@ -1620,44 +1753,51 @@ static void Halo_Auto_Setup( reax_system const * const system,
         if ( me == MASTER_NODE )
         {
             Halo_Auto_Name( b, ha_cfg[best] );
-            fprintf( stderr, "[INFO] exchange settings chosen at step %d (setup %d of the ghost region; %d setups since the warm-up, %.1f ms on rank 0): %s\n",
-                    ha_steps, ha_setups, ha_tsetups, 1.0e3 * ha_tsetup, b );
+            fprintf( stderr, "[INFO] exchange settings chosen at step %d (setup %d of the ghost region; %d setups since the warm-up, %.1f ms on rank 0; %ld reneighborings, %.4f per step): %s\n",
+                    ha_steps, ha_setups, ha_tsetups, 1.0e3 * ha_tsetup, ha_nreb, Halo_Auto_Rate( ), b );
         }
-        /* the confirmation: the candidates within HA_CONF_F of the choice */
+        /* the confirmation: the choice and up to two others within HA_CONF_F of it */
         ha_nsched = 0;
         ha_pos = 0;
-        k = 0;
-        for ( c = 0; c < ha_nc && ha_conf > 0; ++c )
+        ha_sched[ha_nsched++] = best;
+        for ( k = 0; k < 2 && ha_conf > 0; ++k )
         {
-            if ( c != best && Halo_Auto_Best( c ) <= HA_CONF_F * Halo_Auto_Best( best ) )
-            {
-                ++k;
-            }
-        }
-        if ( k > 0 )
-        {
-            /* A B C C B A */
-            ha_stage = 2;
-            ha_sched[ha_nsched++] = best;
+            i = -1;
             for ( c = 0; c < ha_nc; ++c )
             {
-                if ( c != best && Halo_Auto_Best( c ) <= HA_CONF_F * Halo_Auto_Best( best )
-                        && ha_nsched < HA_MAXC )
+                if ( c != best && (ha_nsched < 2 || c != ha_sched[1])
+                        && Halo_Auto_Best( c ) <= HA_CONF_F * Halo_Auto_Best( best )
+                        && (i < 0 || Halo_Auto_Best( c ) < Halo_Auto_Best( i )) )
                 {
-                    ha_sched[ha_nsched++] = c;
+                    i = c;
                 }
             }
+            if ( i >= 0 )
+            {
+                ha_sched[ha_nsched++] = i;
+            }
+        }
+        if ( ha_nsched > 1 )
+        {
+            /* A B C C B A A B C C B A */
             for ( i = ha_nsched - 1; i >= 0; --i )
             {
                 ha_sched[ha_nsched + (ha_nsched - 1 - i)] = ha_sched[i];
             }
             ha_nsched *= 2;
+            for ( i = 0; i < ha_nsched; ++i )
+            {
+                ha_sched[ha_nsched + i] = ha_sched[i];
+            }
+            ha_nsched *= 2;
+            ha_stage = 2;
             ha_wait_steps = 0;
+            ha_wait_len = ha_conf;
             ha_phase = 4;
         }
         else
         {
-            ha_phase = 3;
+            Halo_Auto_Recheck_Plan( best, me );
         }
     }
     else
@@ -1669,14 +1809,18 @@ static void Halo_Auto_Setup( reax_system const * const system,
                 if ( ha_vc[c] >= 0.0 )
                 {
                     Halo_Auto_Name( b, ha_cfg[c] );
-                    fprintf( stderr, "[INFO] exchange settings, confirmation: %s: %.3f ms per step\n",
-                            b, (ha_vc[c] < HA_NA) ? 1.0e3 * ha_vc[c] : -1.0 );
+                    fprintf( stderr, "[INFO] exchange settings, %s: %s: %.3f ms per step, %.3f with the setups of reneighboring (setup %.2f ms)\n",
+                            (ha_steps0 > 0) ? "re-check" : "confirmation", b,
+                            (ha_vc[c] < HA_NA) ? 1.0e3 * ha_vc[c] : -1.0,
+                            (ha_vc[c] < HA_NA) ? 1.0e3 * Halo_Auto_Cost( c, ha_vc[c] ) : -1.0,
+                            1.0e3 * ha_ts[c] );
                 }
             }
             Halo_Auto_Name( b, ha_cfg[best] );
-            fprintf( stderr, "[INFO] exchange settings kept at step %d: %s\n", ha_steps, b );
+            fprintf( stderr, "[INFO] exchange settings %s at step %d (%ld reneighborings so far, %.4f per step): %s\n",
+                    (best == prev) ? "kept" : "changed", ha_steps, ha_nreb, Halo_Auto_Rate( ), b );
         }
-        ha_phase = 3;
+        Halo_Auto_Recheck_Plan( best, me );
     }
 }
 
