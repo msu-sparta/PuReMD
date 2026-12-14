@@ -524,7 +524,7 @@ GPU_GLOBAL void k_torsion_angles_part1_opt( reax_atom const * const my_atoms,
         int const * const thb_total )
 {
     /* three-body list too small (deferred size check): do nothing,
-     * the host stops the run after this step */
+     * all ranks compute the step again with a larger list (Repeat_Step) */
     if ( *thb_total > thb_list.max_intrs )
     {
         return;
@@ -993,7 +993,7 @@ GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
 #define BL (bond_list.bond_list_gpu)
 #define TBL (thb_list.three_body_list_gpu)
     /* three-body list too small (deferred size check): do nothing,
-     * the host stops the run after this step */
+     * all ranks compute the step again with a larger list (Repeat_Step) */
     if ( *thb_total > thb_list.max_intrs )
     {
         return;

@@ -466,7 +466,7 @@ GPU_GLOBAL void k_valence_angles_part1_opt( reax_atom const * const my_atoms,
         int const * const thb_total )
 {
     /* three-body list too small (deferred size check): do nothing,
-     * the host stops the run after this step */
+     * all ranks compute the step again with a larger list (Repeat_Step) */
     if ( *thb_total > thb_list.max_intrs )
     {
         return;
@@ -1047,7 +1047,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_LIST) k_valence_angles_
         vdw_atom const * const ap )
 {
     /* three-body list too small (deferred size check): do nothing,
-     * the host stops the run after this step */
+     * all ranks compute the step again with a larger list (Repeat_Step) */
     if ( *thb_total > thb_list.max_intrs )
     {
         return;
@@ -2675,9 +2675,22 @@ static int *thb_total_pinned = NULL;
 
 
 /* Deferred three-body list size check (see GPU_Estimate_Storage_Three_Body);
- * call after all streams have been synchronized */
-void GPU_Valence_Deferred_Check( reax_system * const system )
+ * call after all streams have been synchronized.
+ *
+ * test: TRUE to handle the step as if the list had been too small (diagnostic,
+ *   see Repeat_Step in gpu_forces.cu)
+ *
+ * returns: TRUE if the list was large enough. FALSE if not: the valence angle and
+ *   torsion kernels of this step have done nothing (they test the count against
+ *   the size of the list), a larger list is requested from GPU_Reallocate_Part2,
+ *   and the step has to be computed again */
+int GPU_Valence_Deferred_Check( reax_system * const system, storage * const workspace,
+        reax_list ** const lists, int step, int test )
 {
+    int too_small;
+
+    too_small = FALSE;
+
     if ( thb_defer_pending == TRUE )
     {
         thb_defer_pending = FALSE;
@@ -2685,11 +2698,25 @@ void GPU_Valence_Deferred_Check( reax_system * const system )
 
         if ( *thb_total_pinned > thb_defer_max )
         {
-            fprintf( stderr, "[ERROR] three-body list overflow found by the deferred size check (%d entries, capacity %d)\n",
-                    *thb_total_pinned, thb_defer_max );
-            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+            too_small = TRUE;
         }
     }
+
+    if ( too_small == TRUE || test == TRUE )
+    {
+        fprintf( stderr, "[INFO] p%d: three-body list too small at step %d (%d entries, capacity %d), found by the deferred size check: step computed again\n",
+                system->my_rank, step, system->total_thbodies,
+                lists[THREE_BODIES]->max_intrs );
+
+        /* as in GPU_Estimate_Storage_Three_Body for a list that is too small */
+        system->total_thbodies = MAX( (int) (lists[THREE_BODIES]->max_intrs * SAFE_ZONE),
+                (int) (system->total_thbodies * SAFE_ZONE) );
+        workspace->realloc[RE_THBODY] = TRUE;
+
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 

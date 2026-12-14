@@ -27,7 +27,8 @@
 #include "../vector.h"
 
 
-void GPU_Valence_Deferred_Check( reax_system * const );
+int GPU_Valence_Deferred_Check( reax_system * const, storage * const,
+        reax_list ** const, int, int );
 
 int GPU_Compute_Valence_Angles( reax_system * const,
         control_params const * const, simulation_data * const, storage * const ,

@@ -39,6 +39,10 @@ int GPU_Compute_Forces( reax_system * const, control_params * const,
         simulation_data * const, storage * const, reax_list ** const,
         output_controls * const, mpi_datatypes * const );
 
+int GPU_Compute_Initial_Forces( reax_system * const, control_params * const,
+        simulation_data * const, storage * const, reax_list ** const,
+        output_controls * const, mpi_datatypes * const );
+
 #ifdef __cplusplus
 }
 #endif

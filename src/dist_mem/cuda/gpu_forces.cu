@@ -21,6 +21,7 @@
 #include "gpu_valence_angles.h"
 
 #include "../basic_comm.h"
+#include "../comm_tools.h"
 #include "../forces.h"
 #include "../index_utils.h"
 #include "../tool_box.h"
@@ -4651,6 +4652,74 @@ static int est_first_need[3] = { FALSE, FALSE, FALSE };
 static int est_first_step = -1;
 
 
+/* Do the ranks have to compute this step again? Call after all streams have been
+ * synchronized.
+ *
+ * Two shortfalls are known only once the forces of the step are complete, that is,
+ * after the charge solve and the collection of the forces of the ghost atoms, in which
+ * all ranks have taken part: torsion records that did not fit into their arrays, and a
+ * three-body list found too small by the deferred size check. A rank that computed the
+ * step again alone would start a second charge solve while the other ranks are already
+ * in the next step, and the MPI calls of the ranks would no longer pair. So the ranks
+ * agree here, with one reduction of one integer per step, and either all of them
+ * compute the step again or none does. (Shortfalls found before the charge solve are
+ * handled on the rank alone: the other ranks wait for it in the solver.)
+ *
+ * PUREMD_TEST_REPEAT=step,rank[,kind] (diagnostic): the given rank (-1: every rank)
+ * reports once, at the given step, lost torsion records (kind 0) or a three-body list
+ * that was too small (kind 1), although nothing was lost.
+ *
+ * returns: TRUE if the step has to be computed again */
+static int Repeat_Step( reax_system * const system, control_params const * const control,
+        simulation_data const * const data, storage * const workspace,
+        reax_list ** const lists )
+{
+    static int t_step = -2, t_rank = -2, t_kind = 0, t_done = FALSE;
+    int mine, all, test, ret;
+
+    if ( t_step == -2 ) {
+        char const * const e = getenv( "PUREMD_TEST_REPEAT" );
+
+        t_step = -1;
+        if ( e != NULL && sscanf( e, "%d,%d,%d", &t_step, &t_rank, &t_kind ) < 2 ) {
+            t_step = -1;
+        }
+    }
+
+    test = -1;
+    if ( t_done == FALSE && t_step >= 0 && data->step == t_step
+            && (t_rank == -1 || t_rank == system->my_rank) ) {
+        t_done = TRUE;
+        test = (t_kind == 1) ? 1 : 0;
+        fprintf( stderr, "[TEST] p%d: PUREMD_TEST_REPEAT: shortfall of kind %d reported at step %d\n",
+                system->my_rank, test, data->step );
+    }
+
+    mine = 0;
+
+    if ( GPU_Valence_Deferred_Check( system, workspace, lists, data->step,
+                (test == 1) ? TRUE : FALSE ) == FALSE ) {
+        mine = 1;
+    }
+
+    /* torsion records that did not fit into their arrays were not evaluated (the
+     * torsion stage of the next pass then counts first and sizes its arrays) */
+    if ( GPU_Torsion_Records_Lost( ) == TRUE || test == 0 ) {
+        fprintf( stderr, "[INFO] p%d: torsion record arrays too small at step %d: step computed again\n",
+                system->my_rank, data->step );
+        mine = 1;
+    }
+
+    all = mine;
+    if ( control->nprocs > 1 ) {
+        ret = MPI_Allreduce( &mine, &all, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+    }
+
+    return (all != 0) ? TRUE : FALSE;
+}
+
+
 extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace, reax_list ** const lists,
         output_controls * const out_control, mpi_datatypes * const mpi_data )
@@ -4781,14 +4850,8 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
 
         cudaEventSynchronize( forces_done );
 
-        GPU_Valence_Deferred_Check( system );
-
-        /* torsion records that did not fit into their arrays were not evaluated:
-         * the step is computed again (the torsion stage then counts first and
-         * sizes its arrays) */
-        if ( GPU_Torsion_Records_Lost( ) == TRUE ) {
-            fprintf( stderr, "[INFO] torsion record arrays too small at step %d: step computed again\n",
-                    data->step );
+        /* forces that are not complete on one rank: all ranks compute the step again */
+        if ( Repeat_Step( system, control, data, workspace, lists ) == TRUE ) {
             /* the total force kernels of this pass are still queued on stream 0
              * (the host waited only for the event recorded before them): let them
              * finish, so that they cannot add into the arrays of the next pass */
@@ -4953,6 +5016,30 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
 
         init_forces_done = FALSE;
         nonbonded_forces_part1_done = FALSE;
+    }
+
+    return ret;
+}
+
+
+/* Forces of the first step, before the step routines take over: the computation is
+ * tried again while it asks for more storage. Storage that a try found too small is
+ * grown before the next try, as the step routines do between their tries.
+ *
+ * returns: SUCCESS, or FAILURE if no try succeeded (the caller ends the run) */
+extern "C" int GPU_Compute_Initial_Forces( reax_system * const system,
+        control_params * const control, simulation_data * const data,
+        storage * const workspace, reax_list ** const lists,
+        output_controls * const out_control, mpi_datatypes * const mpi_data )
+{
+    int ret, retries;
+
+    retries = 0;
+    while ( (ret = GPU_Compute_Forces( system, control, data, workspace, lists,
+                    out_control, mpi_data )) != SUCCESS && retries < MAX_RETRIES )
+    {
+        ++retries;
+        GPU_Reallocate_Part2( system, control, data, workspace, lists, mpi_data );
     }
 
     return ret;

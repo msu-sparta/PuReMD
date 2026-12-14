@@ -312,11 +312,12 @@ int simulate( const void * const handle )
         GPU_Generate_Neighbor_Lists( system, control, data, workspace, lists );
 
         /* memfix: retry while a candidate row overflows (rows grow each time) */
-        retries = 0;
-        while ( GPU_Compute_Forces( system, control, data, workspace, lists,
-                    out_control, mpi_data ) != SUCCESS && retries < MAX_RETRIES )
+        if ( GPU_Compute_Initial_Forces( system, control, data, workspace, lists,
+                    out_control, mpi_data ) != SUCCESS )
         {
-            ++retries;
+            fprintf( stderr, "[ERROR] p%d: cannot compute initial forces. Terminating...\n",
+                    system->my_rank );
+            MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
         }
 
         GPU_Compute_Kinetic_Energy( system, control, workspace,
