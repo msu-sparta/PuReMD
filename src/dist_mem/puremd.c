@@ -117,9 +117,14 @@ static void GPU_Post_Evolve( reax_system * const system, control_params * const 
         GPU_Remove_CoM_Velocities( system, control, data );
     }
 
-    /* NVE: the kinetic energy and temperature are read only on output and
-     * restart steps (the thermostats of the other ensembles compute them) */
-    if ( control->ensemble == NVE
+    /* NVE and Nose-Hoover NVT: the kinetic energy and temperature are read only on
+     * output and restart steps, so they are computed only there. The Berendsen
+     * thermostat computes them in every step for its own use. The Nose-Hoover
+     * integrator keeps its kinetic energy to itself, and the reset at the start of
+     * a step sets the stored values to zero: without this call a Nose-Hoover run
+     * prints a kinetic energy and a temperature of zero and writes a temperature
+     * of zero to its restart files. */
+    if ( (control->ensemble == NVE || control->ensemble == nhNVT)
             && ((out_control->energy_update_freq > 0
                     && (data->step - data->prev_steps) % out_control->energy_update_freq == 0)
                 || (out_control->write_steps > 0
@@ -171,7 +176,9 @@ static void Post_Evolve( reax_system * const system, control_params * const cont
         }
     }
 
-    if ( control->ensemble == NVE )
+    /* Nose-Hoover NVT as NVE: its integrator does not store the kinetic energy
+     * and temperature that the output reads (see GPU_Post_Evolve) */
+    if ( control->ensemble == NVE || control->ensemble == nhNVT )
     {
         /* compute kinetic energy of system */
         Compute_Kinetic_Energy( system, data, mpi_data->comm_mesh3D );
