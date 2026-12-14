@@ -283,6 +283,24 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
     control->num_threads = 1;
 #endif
 
+    /* tabulate_long_range > 0 is not used on GPUs: the direct evaluation is used.
+     * With the table, the energies of the water benchmark were wrong from step 0 in this
+     * code, in the CUDA code this work started from, and in the host code (-3.6e6,
+     * -5.1e6 and -5.4e6 kcal/mol against -6.66e6 without the table, different for each
+     * number of ranks), and the temperature rose by tens of K per step. On GPUs the
+     * direct evaluation is also the fast path (the charge solver builds its FSAI
+     * preconditioner only without the table). */
+    if ( control->tabulate > 0 )
+    {
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[WARNING] tabulate_long_range = %d is ignored on GPUs: the long-range interactions are evaluated directly (the table gave wrong energies in tests, and the direct evaluation is the fast path on GPUs)\n",
+                    control->tabulate );
+        }
+
+        control->tabulate = 0;
+    }
+
     Init_MPI_Datatypes( system, workspace, mpi_data );
 
 #if !defined(GPU_DEVICE_PACK)
@@ -355,6 +373,17 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
     if ( control->tabulate > 0 )
     {
         Make_LR_Lookup_Table( system, control, workspace, mpi_data );
+    }
+
+    /* settings that are valid but cost time or accuracy without a sign in the output */
+    if ( system->my_rank == MASTER_NODE )
+    {
+        if ( control->nprocs > 1 && control->charge_method == QEQ_CM
+                && control->cm_solver_q_err > 3.0e-7 * (1.0 + 1.0e-9) )
+        {
+            fprintf( stderr, "[INFO] cm_solver_q_err = %.1e with %d ranks: the preconditioner of several ranks differs from that of one rank, and in tests 3e-7 (the default) was needed with several ranks for the energy conservation of one rank at 1e-6.\n",
+                    control->cm_solver_q_err, control->nprocs );
+        }
     }
 
 #if defined(DEBUG_FOCUS)

@@ -58,7 +58,9 @@ void Read_Control_File( const char * const control_file, control_params * const 
     control->procs_by_dim[1] = 1;
     control->procs_by_dim[2] = 1;
     control->geo_format = 1;
-    control->gpus_per_node = 1;
+    /* 0: not set in the control file; the GPU setup then takes the number of GPUs that
+     * the process sees on its node (GPU_Setup_Environment) */
+    control->gpus_per_node = 0;
     control->num_gpu_streams = MAX_GPU_STREAMS;
     control->gpu_block_size = GPU_BLOCK_SIZE;
 
@@ -100,7 +102,11 @@ void Read_Control_File( const char * const control_file, control_params * const 
     control->cm_solver_type = CG_S;
     control->cm_solver_max_iters = 1000;
     control->cm_solver_restart = 100;
-    control->cm_solver_q_err = 0.000001;
+    /* 3e-7 (before: 1e-6): with several ranks the FSAI preconditioner is ordered
+     * differently from that of one rank, and 1e-6 then gave three times the energy
+     * drift of one rank on water; at 3e-7 the drift is that of one rank, for under 1% more
+     * time per step */
+    control->cm_solver_q_err = 3.0e-7;
     control->cm_domain_sparsify_enabled = FALSE;
     control->cm_init_guess_extrap1 = 3;
     control->cm_init_guess_extrap2 = 2;

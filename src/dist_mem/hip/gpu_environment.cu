@@ -33,7 +33,7 @@ static void compute_nearest_multiple_warp( int blocks, int *new_blocks )
  * PUREMD_GPU_ASSIGN=0 keeps the rule so far in any case, PUREMD_GPU_ASSIGN=1 uses the
  * rank within the node in any case. */
 static int GPU_Device_Of_Rank( reax_system const * const system,
-        control_params const * const control )
+        control_params const * const control, int device_count )
 {
     int dev, mode, node_rank, node_size, i, cmin, cmax, uneven;
     int *devs, *cnt;
@@ -68,7 +68,10 @@ static int GPU_Device_Of_Rank( reax_system const * const system,
 
     for ( i = 0; i < node_size; ++i )
     {
-        ++cnt[devs[i]];
+        if ( devs[i] >= 0 && devs[i] < control->gpus_per_node )
+        {
+            ++cnt[devs[i]];
+        }
     }
     cmin = cnt[0];
     cmax = cnt[0];
@@ -88,6 +91,16 @@ static int GPU_Device_Of_Rank( reax_system const * const system,
             fprintf( stderr, "[INFO] p%d: GPUs assigned by the rank within the node (%d ranks on this node, %d GPUs; by the rank in the process grid a GPU would get %d to %d ranks)\n",
                     system->my_rank, node_size, control->gpus_per_node, cmin, cmax );
         }
+    }
+
+    /* more ranks than GPUs in use on this node while the node has GPUs that stay
+     * unused: most often gpus_per_node is smaller than it was meant to be */
+    if ( node_rank == 0 && node_size > control->gpus_per_node
+            && device_count > control->gpus_per_node )
+    {
+        fprintf( stderr, "[WARNING] p%d: %d ranks on this node share %d GPU(s) although %d GPUs are visible (gpus_per_node = %d in the control file; without the keyword all visible GPUs are used)\n",
+                system->my_rank, node_size, control->gpus_per_node, device_count,
+                control->gpus_per_node );
     }
 
     free( cnt );
@@ -115,7 +128,22 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
         fprintf( stderr, "[ERROR] no HIP capable device(s) found. Terminating...\n" );
         MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
     }
-    else if ( deviceCount < control->gpus_per_node || control->gpus_per_node < 1 )
+
+    /* gpus_per_node not given in the control file: all GPUs that this process sees.
+     * (Before, the default was 1, and all ranks of a node then used its first GPU.) With
+     * one GPU bound to each rank by the scheduler this is 1, and each rank uses its GPU. */
+    if ( control->gpus_per_node == 0 )
+    {
+        control->gpus_per_node = deviceCount;
+
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[INFO] gpus_per_node not set: the %d GPU(s) visible to a process are used\n",
+                    deviceCount );
+        }
+    }
+
+    if ( deviceCount < control->gpus_per_node || control->gpus_per_node < 1 )
     {
         fprintf( stderr, "[ERROR] invalid number of HIP capable devices requested (gpus_per_node = %d). Terminating...\n",
                 control->gpus_per_node );
@@ -124,7 +152,7 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
 
     /* assign the GPU for each process */
     //TODO: handle condition where # CPU procs > # GPUs
-    dev = GPU_Device_Of_Rank( system, control );
+    dev = GPU_Device_Of_Rank( system, control, deviceCount );
     ret = hipSetDevice( dev );
 
     if ( ret == hipErrorInvalidDevice )
