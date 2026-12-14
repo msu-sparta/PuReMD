@@ -232,25 +232,31 @@ int Velocity_Verlet_Berendsen_NVT( reax_system * const system, control_params * 
  *
  * conserved: E_kin + E_pot + Q v_xi^2 / 2 + N_f k_B T xi
  *
- * 1 / Q, the inverse of the thermostat mass, comes from the keyword t_mass:
- * 1 / Q = t_mass * 1e-3 in 1 / (amu A^2). This is the meaning t_mass had for the
- * Nose-Hoover thermostat in the manual and in the code before 2024 (0.16666 in the
- * example control files). control->Tau_T holds t_mass in seconds, which is what
- * the Berendsen thermostat needs; used as 1 / Q, as it was after that change of
- * units, the thermostat force was smaller by twelve orders of magnitude and the
- * run was an NVE run.
+ * The keyword t_mass is the coupling time tau of the thermostat in fs, for the
+ * Nose-Hoover thermostat as for the Berendsen thermostat (control->Tau_T holds
+ * it in seconds). The thermostat mass follows from it as
  *
- * The coupling time tau = sqrt(Q / (N_f k_B T)) is the time that codes with a
- * time-based input ask for (Tdamp of fix nvt in LAMMPS, one thermostat). With a
- * given t_mass it gets shorter as the system and the temperature grow. */
-real Nose_Hoover_Inv_Mass( control_params const * const control )
+ *   Q = N_f k_B T tau^2,   so that   G_xi = (T_now / T - 1) / tau^2
+ *
+ * which is the definition of Tdamp of fix nvt in LAMMPS (with one thermostat,
+ * tchain 1). A coupling time gives the same thermostat for a small and for a
+ * large system. Until Dec 2026 t_mass was the inverse of the thermostat mass
+ * for this ensemble (0.16666 in the example files), which made the coupling
+ * stiffer as the system grew; Init_Nose_Hoover_Thermostat stops a run whose
+ * t_mass is still such a number. T is the target temperature of the step, so
+ * Q follows a temperature ramp, as in LAMMPS. */
+real Nose_Hoover_Inv_Mass( control_params const * const control,
+        simulation_data const * const data )
 {
-    return control->Tau_T * 1.0e12;
+    /* coupling time in ps */
+    const real tau = control->Tau_T * 1.0e12;
+
+    return 1.0 / (data->N_f * K_B * control->T * SQR(tau));
 }
 
 
-/* called once at start, after the kinetic energy of step 0 is known: thermostat
- * force of step 0 and one line on the coupling.
+/* called once at start, after the kinetic energy of step 0 is known: checks
+ * the coupling time and sets the thermostat force of step 0.
  *
  * G_xi follows from the velocities and the target temperature, so it is computed
  * here for a restart too and not taken from the restart file (a file written by
@@ -259,33 +265,43 @@ real Nose_Hoover_Inv_Mass( control_params const * const control )
 void Init_Nose_Hoover_Thermostat( reax_system const * const system,
         control_params const * const control, simulation_data * const data )
 {
-    real inv_Q, tau;
+    /* coupling time and time step in fs */
+    const real tau = control->Tau_T * 1.0e15;
+    const real dt = control->dt * 1.0e3;
 
-    inv_Q = Nose_Hoover_Inv_Mass( control );
+    if ( !(tau >= 5.0 * dt) || !(control->T > 0.0) )
+    {
+        if ( system->my_rank == MASTER_NODE )
+        {
+            if ( !(control->T > 0.0) )
+            {
+                fprintf( stderr, "[ERROR] Nose-Hoover thermostat: the target temperature must be positive (it is %g K). Terminating...\n",
+                        control->T );
+            }
+            else
+            {
+                fprintf( stderr, "[ERROR] Nose-Hoover thermostat: t_mass = %g fs is a coupling time of %.2f steps (dt = %g fs); at least 5 steps are needed, about 100 steps are usual. t_mass is the coupling time of the thermostat in fs (as Tdamp of fix nvt in LAMMPS). It used to be the inverse of the thermostat mass for this ensemble: a value such as 0.16666 from an older control file must be replaced. Terminating...\n",
+                        tau, tau / dt, dt );
+            }
+            fflush( stderr );
+        }
+        /* all ranks wait for the message of the master rank before they end the run */
+        MPI_Barrier( MPI_COMM_WORLD );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+    }
 
     /* sys_en[E_KIN] is in kcal/mol */
-    data->therm.G_xi = inv_Q * (2.0 * data->sys_en[E_KIN] / E_CONV
-            - data->N_f * K_B * control->T);
+    data->therm.G_xi = Nose_Hoover_Inv_Mass( control, data )
+        * (2.0 * data->sys_en[E_KIN] / E_CONV - data->N_f * K_B * control->T);
 
     if ( system->my_rank == MASTER_NODE )
     {
-        if ( inv_Q > 0.0 && control->T > 0.0 )
-        {
-            /* in fs */
-            tau = 1.0e3 / SQRT( inv_Q * data->N_f * K_B * control->T );
+        fprintf( stderr, "[INFO] Nose-Hoover thermostat: coupling time t_mass = %g fs (%.1f steps), target %.2f K\n",
+                tau, tau / dt, control->T );
 
-            fprintf( stderr, "[INFO] Nose-Hoover thermostat: t_mass = %g is the inverse of the thermostat mass (times 1000, in 1/(amu A^2)); for this system at %.2f K that is a coupling time of %.2f fs (%.1f steps)\n",
-                    control->Tau_T * 1.0e15, control->T, tau, tau / (control->dt * 1.0e3) );
-
-            if ( tau < 5.0 * control->dt * 1.0e3 )
-            {
-                fprintf( stderr, "[WARNING] Nose-Hoover thermostat: the coupling time is shorter than 5 steps, which the integrator cannot follow accurately. Use a smaller t_mass (the coupling time grows as 1/sqrt(t_mass * atoms * temperature)) or a smaller time step.\n" );
-            }
-        }
-        else
+        if ( tau < 20.0 * dt )
         {
-            fprintf( stderr, "[WARNING] Nose-Hoover thermostat: t_mass = %g gives no coupling: the run is an NVE run\n",
-                    control->Tau_T * 1.0e15 );
+            fprintf( stderr, "[WARNING] Nose-Hoover thermostat: a coupling time below 20 steps is a stiff thermostat (the temperature oscillates with a period of about 4.4 coupling times); about 100 steps are usual\n" );
         }
     }
 }
@@ -300,7 +316,7 @@ void Check_Nose_Hoover_Iteration( reax_system const * const system,
     {
         if ( system->my_rank == MASTER_NODE )
         {
-            fprintf( stderr, "[ERROR] Nose-Hoover thermostat: the iteration for the thermostat velocity did not converge at step %d (pass %d: v_xi = %g, pass before: %g). The coupling is too strong for the time step (smaller t_mass or smaller dt), or the simulation has become unstable. Terminating...\n",
+            fprintf( stderr, "[ERROR] Nose-Hoover thermostat: the iteration for the thermostat velocity did not converge at step %d (pass %d: v_xi = %g, pass before: %g). The coupling is too strong for the time step (larger t_mass or smaller dt), or the simulation has become unstable. Terminating...\n",
                     data->step, itr, v_xi_new, v_xi_old );
             fflush( stderr );
         }
@@ -406,7 +422,7 @@ int Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system * const system,
                     MPI_SUM, mpi_data->comm_mesh3D  );
             Check_MPI_Error( ret_mpi, __FILE__, __LINE__ );
     
-            G_xi_new = Nose_Hoover_Inv_Mass( control )
+            G_xi_new = Nose_Hoover_Inv_Mass( control, data )
                 * ( 2.0 * new_ekin - data->N_f * K_B * control->T );
             v_xi_new = therm->v_xi + 0.5 * dt * ( therm->G_xi + G_xi_new );
 

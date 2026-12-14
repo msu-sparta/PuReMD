@@ -2650,7 +2650,7 @@ int GPU_Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system* system,
             Check_MPI_Error( ret_mpi, __FILE__, __LINE__ );
     
             /* 1 / Q from t_mass: see Nose_Hoover_Inv_Mass in ../integrate.c */
-            G_xi_new = Nose_Hoover_Inv_Mass( control )
+            G_xi_new = Nose_Hoover_Inv_Mass( control, data )
                 * ( 2.0 * new_ekin - data->N_f * K_B * control->T );
             v_xi_new = therm->v_xi + 0.5 * dt * ( therm->G_xi + G_xi_new );
 

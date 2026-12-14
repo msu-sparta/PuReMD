@@ -121,7 +121,10 @@ void Read_Control_File( const char * const control_file, control_params * const 
 
     control->T_init = 0.0;
     control->T_final = 300.;
-    control->Tau_T = 500.0;
+    /* coupling time of the thermostat: 500 fs, stored in seconds as the value of
+     * the keyword t_mass is (was 500.0, that is 500 s: a thermostat without effect
+     * in a run whose control file has no t_mass line) */
+    control->Tau_T = 500.0 * 1.0e-15;
     control->T_mode = 0;
     control->T_rate = 1.0;
     control->T_freq = 1.0;
@@ -515,7 +518,8 @@ void Read_Control_File( const char * const control_file, control_params * const 
             else if ( strncmp(tmp[0], "t_mass", MAX_LINE) == 0 )
             {
                 val = sstrtod( tmp[1], __FILE__, __LINE__ );
-                /* convert from fs to s */
+                /* coupling time of the thermostat (Berendsen and Nose-Hoover):
+                 * convert from fs to s */
                 control->Tau_T = val * 1.0e-15;
             }
             else if ( strncmp(tmp[0], "t_mode", MAX_LINE) == 0 )

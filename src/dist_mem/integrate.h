@@ -36,7 +36,7 @@ int Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system * const, control_params *
         simulation_data * const, storage * const, reax_list** const, output_controls * const,
         mpi_datatypes * const );
 
-real Nose_Hoover_Inv_Mass( control_params const * const );
+real Nose_Hoover_Inv_Mass( control_params const * const, simulation_data const * const );
 
 void Init_Nose_Hoover_Thermostat( reax_system const * const, control_params const * const,
         simulation_data * const );
