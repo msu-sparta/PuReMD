@@ -1076,24 +1076,43 @@ void Append_Frame( reax_system *system, control_params *control,
         output_controls *out_control, mpi_datatypes *mpi_data )
 {
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
-    reax_list *bond_list = NULL, *thb_list = NULL;
+    /* host copies of the lists on the device, filled for the output of bonds and
+     * angles and freed at the end of the frame */
+    reax_list bond_list, thb_list;
+
+    bond_list.allocated = FALSE;
+    thb_list.allocated = FALSE;
 #endif
 
     Write_Frame_Header( system, control, data, out_control, mpi_data );
 
+#if defined(HAVE_CUDA) || defined(HAVE_HIP)
+    /* the atoms on the host (also the ids of the atoms that bonds and angles name)
+     * can be older than those on the device */
+    if ( out_control->write_atoms || out_control->write_bonds
+            || out_control->write_angles )
+    {
+        GPU_Copy_Atoms_Device_to_Host( system, control );
+    }
+#endif
+
     if ( out_control->write_atoms )
     {
-#if defined(HAVE_CUDA) || defined(HAVE_HIP)
-        GPU_Copy_Atoms_Device_to_Host( system, control );
-#endif
         Write_Atoms( system, control, out_control, mpi_data );
     }
+
+#if defined(HAVE_CUDA) || defined(HAVE_HIP)
+    /* the angles are written from the bond list and the three-body list */
+    if ( out_control->write_bonds || out_control->write_angles )
+    {
+        GPU_Copy_List_Device_to_Host( control, &bond_list, lists[BONDS], TYP_BOND );
+    }
+#endif
 
     if ( out_control->write_bonds )
     {
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
-        GPU_Copy_List_Device_to_Host( control, bond_list, lists[BONDS], TYP_BOND );
-        Write_Bonds( system, control, bond_list, out_control, mpi_data );
+        Write_Bonds( system, control, &bond_list, out_control, mpi_data );
 #else
         Write_Bonds( system, control, lists[BONDS], out_control, mpi_data );
 #endif
@@ -1102,9 +1121,9 @@ void Append_Frame( reax_system *system, control_params *control,
     if ( out_control->write_angles )
     {
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
-        GPU_Copy_List_Device_to_Host( control, thb_list, lists[THREE_BODIES],
+        GPU_Copy_List_Device_to_Host( control, &thb_list, lists[THREE_BODIES],
                 TYP_THREE_BODY );
-        Write_Angles( system, control, bond_list, thb_list,
+        Write_Angles( system, control, &bond_list, &thb_list,
                       out_control, mpi_data );
 #else
         Write_Angles( system, control, lists[BONDS], lists[THREE_BODIES],
@@ -1113,13 +1132,13 @@ void Append_Frame( reax_system *system, control_params *control,
     }
 
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
-    if ( bond_list != NULL )
+    if ( bond_list.allocated == TRUE )
     {
-        Delete_List( bond_list );
+        Delete_List( &bond_list );
     }
-    if ( thb_list != NULL )
+    if ( thb_list.allocated == TRUE )
     {
-        Delete_List( thb_list );
+        Delete_List( &thb_list );
     }
 #endif
 }

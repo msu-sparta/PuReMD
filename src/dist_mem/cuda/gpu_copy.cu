@@ -10,6 +10,7 @@
 #include "../vector.h"
 #include "../basic_comm.h"
 #include "../comm_tools.h"
+#include "../tool_box.h"
 /* mgpu step 153: the queries of Open MPI for device buffers (MPIX_Query_*_support) */
 #if defined(OPEN_MPI) && OPEN_MPI
   #include <mpi-ext.h>
@@ -192,22 +193,40 @@ extern "C" void GPU_Copy_Simulation_Data_Device_to_Host( control_params const * 
 
 
 /* Copy interaction lists from device to host,
- * with allocation for the host list */
+ * with allocation for the host list
+ *
+ * host_list: list struct of the caller; its storage is allocated here (and freed
+ *   first if it holds a list from an earlier call)
+ *
+ * Bond list and three-body list: the device keeps one array per member
+ * (bond_data_gpu, three_body_interaction_data_gpu), the host one struct per entry.
+ * Only the members that the host reads from a copied list, for the output of bonds
+ * and angles, are copied array by array and then set entry by entry:
+ *   bond list: nbr, d, BO, BO_s, BO_pi, BO_pi2
+ *   three-body list: thb, pthb, theta
+ * The other members of the host entries are not set. */
 extern "C" void GPU_Copy_List_Device_to_Host( control_params const * const control,
         reax_list * const host_list, reax_list * const device_list, int type )
 {
-    int format;
+    int i, m;
+    int *t_int;
+    real *t_real;
 
-//    assert( device_list != NULL );
-//    assert( device_list->allocated == TRUE );
+    if ( host_list == NULL || device_list == NULL || device_list->allocated != TRUE )
+    {
+        fprintf( stderr, "[ERROR] list of type %d cannot be copied from the device (no list)\n",
+                type );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+    }
 
-    format = host_list->format;
-
-    if ( host_list != NULL && host_list->allocated == TRUE )
+    if ( host_list->allocated == TRUE )
     {
         Delete_List( host_list );
     }
-    Make_List( device_list->n, device_list->max_intrs, type, format, host_list );
+    /* the format (half or full) is not kept for the lists on the device and is not
+     * read from a copied list */
+    Make_List( device_list->n, device_list->max_intrs, type, FULL_LIST, host_list );
+    m = device_list->max_intrs;
 
 #if defined(DEBUG_FOCUS)
     fprintf( stderr, " [INFO] trying to copy %d list from device to host\n", type );
@@ -238,10 +257,35 @@ extern "C" void GPU_Copy_List_Device_to_Host( control_params const * const contr
             break;
 
         case TYP_BOND:
-            //TODO: update for bond_list_gpu (convert between data struct formats)
-            sCudaMemcpyAsync( host_list->bond_list, device_list->bond_list,
-                    sizeof(bond_data) * device_list->max_intrs,
+            t_int = (int *) smalloc( sizeof(int) * m, __FILE__, __LINE__ );
+            t_real = (real *) smalloc( sizeof(real) * 5 * m, __FILE__, __LINE__ );
+
+            sCudaMemcpyAsync( t_int, device_list->bond_list_gpu.nbr, sizeof(int) * m,
                     cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            sCudaMemcpyAsync( t_real, device_list->bond_list_gpu.d, sizeof(real) * m,
+                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            sCudaMemcpyAsync( &t_real[m], device_list->bond_list_gpu.BO, sizeof(real) * m,
+                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            sCudaMemcpyAsync( &t_real[2 * m], device_list->bond_list_gpu.BO_s, sizeof(real) * m,
+                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            sCudaMemcpyAsync( &t_real[3 * m], device_list->bond_list_gpu.BO_pi, sizeof(real) * m,
+                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            sCudaMemcpyAsync( &t_real[4 * m], device_list->bond_list_gpu.BO_pi2, sizeof(real) * m,
+                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            cudaStreamSynchronize( control->gpu_streams[0] );
+
+            for ( i = 0; i < m; ++i )
+            {
+                host_list->bond_list[i].nbr = t_int[i];
+                host_list->bond_list[i].d = t_real[i];
+                host_list->bond_list[i].bo_data.BO = t_real[m + i];
+                host_list->bond_list[i].bo_data.BO_s = t_real[2 * m + i];
+                host_list->bond_list[i].bo_data.BO_pi = t_real[3 * m + i];
+                host_list->bond_list[i].bo_data.BO_pi2 = t_real[4 * m + i];
+            }
+
+            sfree( t_real, __FILE__, __LINE__ );
+            sfree( t_int, __FILE__, __LINE__ );
             break;
 
         case TYP_HBOND:
@@ -254,22 +298,29 @@ extern "C" void GPU_Copy_List_Device_to_Host( control_params const * const contr
             sCudaMemcpyAsync( host_list->hbond_list.ptr, device_list->hbond_list.ptr,
                     sizeof(int) * device_list->max_intrs,
                     cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
-#if (defined(HAVE_CUDA) || defined(HAVE_HIP)) && !defined(GPU_KERNEL_ATOMIC)
-//            sCudaMemcpyAsync( host_list->hbond_list.sym_index, device_list->hbond_list.sym_index,
-//                    sizeof(int) * device_list->max_intrs,
-//                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
-//            sCudaMemcpyAsync( host_list->hbond_list.f_hb, device_list->hbond_list.f_hb,
-//                    sizeof(int) * device_list->max_intrs,
-//                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
-#endif
             break;
 
         case TYP_THREE_BODY:
-            //TODO: update for three_body_list_gpu (convert between data struct formats)
-            sCudaMemcpyAsync( host_list->three_body_list,
-                    device_list->three_body_list,
-                    sizeof(three_body_interaction_data ) * device_list->max_intrs,
+            t_int = (int *) smalloc( sizeof(int) * 2 * m, __FILE__, __LINE__ );
+            t_real = (real *) smalloc( sizeof(real) * m, __FILE__, __LINE__ );
+
+            sCudaMemcpyAsync( t_int, device_list->three_body_list_gpu.thb, sizeof(int) * m,
                     cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            sCudaMemcpyAsync( &t_int[m], device_list->three_body_list_gpu.pthb, sizeof(int) * m,
+                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            sCudaMemcpyAsync( t_real, device_list->three_body_list_gpu.theta, sizeof(real) * m,
+                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            cudaStreamSynchronize( control->gpu_streams[0] );
+
+            for ( i = 0; i < m; ++i )
+            {
+                host_list->three_body_list[i].thb = t_int[i];
+                host_list->three_body_list[i].pthb = t_int[m + i];
+                host_list->three_body_list[i].theta = t_real[i];
+            }
+
+            sfree( t_real, __FILE__, __LINE__ );
+            sfree( t_int, __FILE__, __LINE__ );
             break;
 
         default:
