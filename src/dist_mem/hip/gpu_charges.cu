@@ -473,7 +473,7 @@ static void Setup_Preconditioner_QEq( reax_system const * const system,
         case FG_ILUT_PC:
             fprintf( stderr, "[ERROR] Unsupported preconditioner computation method (%d). Terminating...\n",
                    control->cm_solver_pre_comp_type );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             break;
 
         case SAI_PC:
@@ -503,7 +503,7 @@ static void Setup_Preconditioner_QEq( reax_system const * const system,
         default:
             fprintf( stderr, "[ERROR] Unrecognized preconditioner computation method (%d). Terminating...\n",
                    control->cm_solver_pre_comp_type );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             break;
     }
 
@@ -571,7 +571,7 @@ static void Compute_Preconditioner_QEq( reax_system const * const system,
 
 #else
         fprintf( stderr, "[ERROR] LAPACKE support disabled. Re-compile before enabling. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
 #endif
     }
 
@@ -1016,7 +1016,7 @@ void QEq( reax_system const * const system, control_params const * const control
     case GMRES_S:
     case GMRES_H_S:
         fprintf( stderr, "[ERROR] Unsupported solver selection. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
 
     case CG_S:
@@ -1101,7 +1101,7 @@ void QEq( reax_system const * const system, control_params const * const control
 
     default:
         fprintf( stderr, "[ERROR] Unrecognized solver selection. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
     }
 
@@ -1147,7 +1147,7 @@ void EE( reax_system const * const system, control_params const * const control,
         mpi_datatypes * const mpi_data, hipStream_t s )
 {
     fprintf( stderr, "[ERROR] Unsupported charge model (EE). Terminating...\n" );
-    exit( INVALID_INPUT );
+    MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
 }
 
 
@@ -1157,7 +1157,7 @@ void ACKS2( reax_system const * const system, control_params const * const contr
         mpi_datatypes * const mpi_data, hipStream_t s )
 {
     fprintf( stderr, "[ERROR] Unsupported charge model (ACKS2). Terminating...\n" );
-    exit( INVALID_INPUT );
+    MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
 }
 
 
@@ -1184,7 +1184,7 @@ void GPU_Compute_Charges( reax_system const * const system,
 
     default:
         fprintf( stderr, "[ERROR] Invalid charge method. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
     }
 }

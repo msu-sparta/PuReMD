@@ -1452,7 +1452,7 @@ void sparse_approx_inverse( reax_system const * const system,
             fprintf( stderr, "The diagonal element %i of the triangular factor ", info );
             fprintf( stderr, "of A is zero, so that A does not have full rank;\n" );
             fprintf( stderr, "the least squares solution could not be computed.\n" );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
 
         /* accumulate the resulting vector to build A_app_inv */
@@ -2053,7 +2053,7 @@ void sparse_approx_inverse( reax_system const * const system,
                 fprintf( stderr, "  [INFO] The diagonal element %i of the triangular factor\n", info );
                 fprintf( stderr, "         of A is zero, so A does not have full rank.\n" );
 //                MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
-                exit( RUNTIME_ERROR );
+                MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
             }
 
             if ( A_spar_patt->end[i] - A_spar_patt->start[i] < N )
@@ -2061,7 +2061,7 @@ void sparse_approx_inverse( reax_system const * const system,
                 fprintf( stderr, "[ERROR] SAI preconditioner computation failure\n" );
                 fprintf( stderr, "  [INFO] out of memory for row i = %d\n", i );
 //                MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
-                exit( RUNTIME_ERROR );
+                MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
             }
 
             /* least-squares solution in e_i comprises non-zero values for i-th row in A_app_inv
@@ -2222,7 +2222,7 @@ static void dual_apply_preconditioner( reax_system const * const system,
 
                         default:
                             fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            exit( INVALID_INPUT );
+                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                             break;
                     }
                     break;
@@ -2261,7 +2261,7 @@ static void dual_apply_preconditioner( reax_system const * const system,
 
                         default:
                             fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            exit( INVALID_INPUT );
+                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                             break;
                     }
                     break;
@@ -2270,7 +2270,7 @@ static void dual_apply_preconditioner( reax_system const * const system,
 
             default:
                 fprintf( stderr, "Unrecognized preconditioner computation method. Terminating...\n" );
-                exit( INVALID_INPUT );
+                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                 break;
     }
 }
@@ -2391,7 +2391,7 @@ static void apply_preconditioner( reax_system const * const system,
 
                         default:
                             fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            exit( INVALID_INPUT );
+                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                             break;
                     }
                     break;
@@ -2430,7 +2430,7 @@ static void apply_preconditioner( reax_system const * const system,
 
                         default:
                             fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            exit( INVALID_INPUT );
+                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                             break;
                     }
                     break;
@@ -2439,7 +2439,7 @@ static void apply_preconditioner( reax_system const * const system,
 
             default:
                 fprintf( stderr, "Unrecognized preconditioner computation method. Terminating...\n" );
-                exit( INVALID_INPUT );
+                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                 break;
     }
 }

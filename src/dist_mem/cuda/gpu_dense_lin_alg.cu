@@ -261,7 +261,7 @@ void Vector_Copy( real * const dest, real const * const v,
     if ( ret != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDcopy failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 #else
     int blocks;
@@ -302,7 +302,7 @@ void Vector_Copy_rvec2( rvec2 * const dest, rvec2 const * const v,
     if ( ret != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDcopy failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 #else
     int blocks;
@@ -334,7 +334,7 @@ void Vector_Copy_From_rvec2( real * const dst, rvec2 const * const src,
     if ( ret != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDcopy failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 #else
     int blocks;
@@ -366,7 +366,7 @@ void Vector_Copy_To_rvec2( rvec2 * const dst, real const * const src,
     if ( ret != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDcopy failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 #else
     int blocks;
@@ -414,7 +414,7 @@ void Vector_Sum( real * const dest, real c, real const * const v,
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
     else if ( dest == v )
@@ -424,7 +424,7 @@ void Vector_Sum( real * const dest, real c, real const * const v,
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDaxpy( handle, k, &d, y, 1, dest, 1 );
@@ -432,7 +432,7 @@ void Vector_Sum( real * const dest, real c, real const * const v,
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
     else if ( dest == y )
@@ -442,7 +442,7 @@ void Vector_Sum( real * const dest, real c, real const * const v,
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDaxpy( handle, k, &c, v, 1, dest, 1 );
@@ -450,7 +450,7 @@ void Vector_Sum( real * const dest, real c, real const * const v,
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
     else
@@ -460,7 +460,7 @@ void Vector_Sum( real * const dest, real c, real const * const v,
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDcopy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDscal( handle, k, &c, dest, 1 );
@@ -468,7 +468,7 @@ void Vector_Sum( real * const dest, real c, real const * const v,
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDaxpy( handle, k, &d, y, 1, dest, 1 );
@@ -476,7 +476,7 @@ void Vector_Sum( real * const dest, real c, real const * const v,
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
 #else
@@ -514,7 +514,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDscal( handle, k, &temp1, &((double *) dest)[1], 2 );
@@ -522,7 +522,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
     else if ( dest == v )
@@ -532,7 +532,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDscal( handle, k, &c1, &((double *) dest)[1], 2 );
@@ -540,7 +540,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDaxpy( handle, k, &d0, (double *) y, 2, (double *) dest, 2 );
@@ -548,7 +548,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDaxpy( handle, k, &d1, &((double *) y)[1], 2, &((double *) dest)[1], 2 );
@@ -556,7 +556,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
     else if ( dest == y )
@@ -566,7 +566,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDscal( handle, k, &d1, &((double *) dest)[1], 2 );
@@ -574,7 +574,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDaxpy( handle, k, &c0, (double *) v, 2, (double *) dest, 2 );
@@ -582,7 +582,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDaxpy( handle, k, &c1, &((double *) v)[1], 2, &((double *) dest)[1], 2 );
@@ -590,7 +590,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
     else
@@ -600,7 +600,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDcopy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDscal( handle, k, &c0, (double *) dest, 2 );
@@ -608,7 +608,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDscal( handle, k, &c1, &((double *) dest)[1], 2 );
@@ -616,7 +616,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDscal failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDaxpy( handle, k, &d0, (double *) y, 2, (double *) dest, 2 );
@@ -624,7 +624,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
 
         ret = cublasDaxpy( handle, k, &d1, &((double *) y)[1], 2, &((double *) dest)[1], 2 );
@@ -632,7 +632,7 @@ void Vector_Sum_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
         if ( ret != CUBLAS_STATUS_SUCCESS )
         {
             fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
 #else
@@ -677,7 +677,7 @@ void Vector_Add( real * const dest, real c, real const * const v,
     if ( ret != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 #else
     int blocks;
@@ -721,7 +721,7 @@ void Vector_Add_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
     if ( ret != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 
     ret = cublasDaxpy( handle, k, &c1, &((double *) v)[1], 2, &((double *) dest)[1], 2 );
@@ -729,7 +729,7 @@ void Vector_Add_rvec2( rvec2 * const dest, real c0, real c1, rvec2 const * const
     if ( ret != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDaxpy failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 #else
     int blocks;
@@ -836,7 +836,7 @@ real Dot( storage * const workspace,
     if ( ret_cublas != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDdot failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 
     cudaStreamSynchronize( s );
@@ -848,7 +848,7 @@ real Dot( storage * const workspace,
     if ( ret_cublas != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDdot failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 
     ret = MPI_Allreduce( &temp, &sum, 1, MPI_DOUBLE, MPI_SUM, comm );
@@ -920,7 +920,7 @@ real Dot_local( storage * const workspace,
     if ( ret != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDdot failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 #else
     real sum, *spad;
@@ -974,7 +974,7 @@ void Dot_local_rvec2( storage * const workspace,
     if ( ret != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDdot failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 
     ret = cublasDdot( handle, k, &((double *) v1)[1], 2, &((double *) v2)[1], 2, sum2 );
@@ -982,7 +982,7 @@ void Dot_local_rvec2( storage * const workspace,
     if ( ret != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasDdot failure. Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 #else
     rvec2 sum, *spad;

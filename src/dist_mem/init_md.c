@@ -1008,7 +1008,7 @@ static void Finalize_Workspace( reax_system * const system, control_params * con
 
         default:
             fprintf( stderr, "[ERROR] Unknown charge method linear solver type. Terminating...\n" );
-            exit( UNKNOWN_OPTION );
+            MPI_Abort( MPI_COMM_WORLD, UNKNOWN_OPTION );
             break;
     }
 

@@ -40,7 +40,7 @@ extern "C" void * sHipHostMallocWrapper( size_t n, const char * const filename, 
                 n );
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INSUFFICIENT_MEMORY );
+        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
     }
 
     sHipHostMalloc( &ptr, n, hipHostMallocNumaUser | hipHostMallocPortable, filename, line );
@@ -60,7 +60,7 @@ extern "C" void * sHipHostReallocWrapper( void *ptr, size_t cur_size, size_t new
                 new_size );
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INSUFFICIENT_MEMORY );
+        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
     }
 
     sHipHostMalloc( &new_ptr, new_size, hipHostMallocNumaUser | hipHostMallocPortable, filename, line );
@@ -700,7 +700,7 @@ void GPU_Allocate_Workspace_Part2( control_params const * const control,
 
     default:
         fprintf( stderr, "[ERROR] Unknown charge method linear solver type. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
     }
 
@@ -911,7 +911,7 @@ void GPU_Deallocate_Workspace_Part2( control_params const * const control,
 
         default:
             fprintf( stderr, "[ERROR] Unknown charge method linear solver type. Terminating...\n" );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             break;
     }
 

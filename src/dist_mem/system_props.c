@@ -329,19 +329,19 @@ void Check_Energy( simulation_data* data )
     if ( !isfinite(data->my_en[E_POL]) )
     {
         fprintf( stderr, "[ERROR] NaN or infinite detected for polarization energy. Terminating...\n" );
-        exit( NUMERIC_BREAKDOWN );
+        MPI_Abort( MPI_COMM_WORLD, NUMERIC_BREAKDOWN );
     }
 
     if ( !isfinite(data->my_en[E_POT]) )
     {
         fprintf( stderr, "[ERROR] NaN or infinite detected for potential energy. Terminating...\n" );
-        exit( NUMERIC_BREAKDOWN );
+        MPI_Abort( MPI_COMM_WORLD, NUMERIC_BREAKDOWN );
     }
 
     if ( !isfinite(data->my_en[E_TOT]) )
     {
         fprintf( stderr, "[ERROR] NaN or infinite detected for total energy. Terminating...\n" );
-        exit( NUMERIC_BREAKDOWN );
+        MPI_Abort( MPI_COMM_WORLD, NUMERIC_BREAKDOWN );
     }
 }
 

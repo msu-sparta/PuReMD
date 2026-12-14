@@ -275,7 +275,7 @@ extern "C" void GPU_Copy_List_Device_to_Host( control_params const * const contr
         default:
             fprintf( stderr, "[ERROR] Unknown list synching from device to host (%d)\n",
                     type );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             break;
     }  
 

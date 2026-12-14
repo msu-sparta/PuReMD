@@ -62,7 +62,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     {
         fprintf( stderr, "[ERROR] reading force field failed\n" \
                  "  [INFO] reading first header comment\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     /* line 2 is number of global parameters */
@@ -70,7 +70,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     {
         fprintf( stderr, "[ERROR] reading force field failed\n" \
                  "  [INFO] reading number of global parameters\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 
@@ -101,7 +101,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         {
             fprintf( stderr, "[ERROR] reading force field failed\n" \
                      "  [INFO] reading global parameters (entry %d)\n", i );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
         c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 
@@ -121,7 +121,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     {
         fprintf( stderr, "[ERROR] reading force field failed\n" \
                  "  [INFO] reading number of single body parameters\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
     if ( c > 0 )
@@ -136,7 +136,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     {
         fprintf( stderr, "[ERROR] reading force field failed\n" \
                  "  [INFO] reading single body comments\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     /* Allocating structures in reax_interaction */
@@ -177,7 +177,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         {
             fprintf( stderr, "[ERROR] reading force field failed\n" \
                      "  [INFO] reading single body parameters (entry %d, line 1)\n", i );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
         c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 
@@ -219,7 +219,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         {
             fprintf( stderr, "[ERROR] reading force field failed\n" \
                      "  [INFO] reading single body parameters (entry %d, line 2)\n", i );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
         c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 
@@ -251,7 +251,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         {
             fprintf( stderr, "[ERROR] reading force field failed\n" \
                      "  [INFO] reading single body parameters (entry %d, line 3)\n", i );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
         c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 
@@ -278,7 +278,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         {
             fprintf( stderr, "[ERROR] reading force field failed\n" \
                      "  [INFO] reading single body parameters (entry %d, line 4)\n", i );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
         c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 
@@ -414,7 +414,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     {
         fprintf( stderr, "[ERROR] reading force field failed\n" \
                  "  [INFO] reading number of two body parameters\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
     l = atoi( tmp[0] );
@@ -424,7 +424,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     {
         fprintf( stderr, "[ERROR] reading force field failed\n" \
                  "  [INFO] reading two body comments\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     for ( i = 0; i < l; i++ )
@@ -434,7 +434,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         {
             fprintf( stderr, "[ERROR] reading force field failed\n" \
                      "  [INFO] reading two body parameters (entry %d, line 1)\n", i );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
         c = Tokenize(s, &tmp, MAX_TOKEN_LEN);
 
@@ -476,7 +476,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
             {
                 fprintf( stderr, "[ERROR] reading force field failed\n" \
                          "  [INFO] reading two body parameters (entry %d, line 2)\n", i );
-                exit( INVALID_INPUT );
+                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             }
             c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 
@@ -565,7 +565,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     {
         fprintf( stderr, "[ERROR] reading force field failed\n" \
                  "  [INFO] reading number of two body off-diagonal parameters\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
     l = atoi(tmp[0]);
@@ -576,7 +576,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         {
             fprintf( stderr, "[ERROR] reading force field failed\n" \
                      "  [INFO] reading two body off-diagonal parameters (entry %d)\n", i );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
         c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 
@@ -645,7 +645,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     {
         fprintf( stderr, "[ERROR] reading force field failed\n" \
                  "  [INFO] reading number of three body parameters\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
     l = atoi( tmp[0] );
@@ -656,7 +656,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         {
             fprintf( stderr, "[ERROR] reading force field failed\n" \
                      "  [INFO] reading three body parameters (entry %d)\n", i );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
         c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 
@@ -739,7 +739,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     {
         fprintf( stderr, "[ERROR] reading force field failed\n" \
                  "  [INFO] reading number of four body parameters\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
     l = atoi( tmp[0] );
@@ -750,7 +750,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         {
             fprintf( stderr, "[ERROR] reading force field failed\n" \
                      "  [INFO] reading four body parameters (entry %d)\n", i );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
         c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 
@@ -855,7 +855,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     {
         fprintf( stderr, "[ERROR] reading force field failed\n" \
                  "  [INFO] reading number of hydrogen bond parameters\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
     l = atoi( tmp[0] );
@@ -877,7 +877,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         {
             fprintf( stderr, "[ERROR] reading force field failed\n" \
                      "  [INFO] reading hydrogen bond parameters (entry %d)\n", i );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         }
         c = Tokenize( s, &tmp, MAX_TOKEN_LEN );
 

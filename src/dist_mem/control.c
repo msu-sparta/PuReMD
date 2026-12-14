@@ -202,7 +202,7 @@ void Read_Control_File( const char * const control_file, control_params * const 
                 {
                     fprintf( stderr, "[ERROR] invalid control file value for gpu_streams (0 < gpu_streams <= %d). Terminating...\n",
                             MAX_GPU_STREAMS );
-                    exit( INVALID_INPUT );
+                    MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                 }
             }
             else if ( strncmp(tmp[0], "gpu_block_size", MAX_LINE) == 0 )
@@ -215,7 +215,7 @@ void Read_Control_File( const char * const control_file, control_params * const 
                 {
                     fprintf( stderr, "[ERROR] invalid control file value for gpu_block_size (must be a multiple of warp size %d). Terminating...\n",
                             WARP_SIZE );
-                    exit( INVALID_INPUT );
+                    MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                 }
 #endif
             }

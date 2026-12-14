@@ -160,7 +160,7 @@ void Setup_Big_Box( real a, real b, real c, real alpha, real beta, real gamma,
             || !isfinite(alpha) || !isfinite(beta) || !isfinite(gamma) )
     {
         fprintf( stderr, "[ERROR] Invalid simulation box boundaries for big box (NaN or infinite). Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     c_alpha = COS(DEG2RAD(alpha));

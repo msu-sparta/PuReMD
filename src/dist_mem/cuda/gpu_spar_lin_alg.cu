@@ -1408,7 +1408,7 @@ static void dual_apply_preconditioner( reax_system const * const system,
 
                         default:
                             fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            exit( INVALID_INPUT );
+                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                             break;
                     }
                     break;
@@ -1447,7 +1447,7 @@ static void dual_apply_preconditioner( reax_system const * const system,
 
                         default:
                             fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            exit( INVALID_INPUT );
+                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                             break;
                     }
                     break;
@@ -1456,7 +1456,7 @@ static void dual_apply_preconditioner( reax_system const * const system,
 
             default:
                 fprintf( stderr, "Unrecognized preconditioner computation method. Terminating...\n" );
-                exit( INVALID_INPUT );
+                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                 break;
     }
 }
@@ -1582,7 +1582,7 @@ static void apply_preconditioner( reax_system const * const system,
 
                         default:
                             fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            exit( INVALID_INPUT );
+                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                             break;
                     }
                     break;
@@ -1621,7 +1621,7 @@ static void apply_preconditioner( reax_system const * const system,
 
                         default:
                             fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            exit( INVALID_INPUT );
+                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                             break;
                     }
                     break;
@@ -1630,7 +1630,7 @@ static void apply_preconditioner( reax_system const * const system,
 
             default:
                 fprintf( stderr, "Unrecognized preconditioner computation method. Terminating...\n" );
-                exit( INVALID_INPUT );
+                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                 break;
     }
 }

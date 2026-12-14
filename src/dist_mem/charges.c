@@ -206,7 +206,7 @@ static void Setup_Preconditioner_QEq( reax_system const * const system,
         case FG_ILUT_PC:
             fprintf( stderr, "[ERROR] Unsupported preconditioner computation method (%d). Terminating...\n",
                    control->cm_solver_pre_comp_type );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             break;
 
         case SAI_PC:
@@ -218,7 +218,7 @@ static void Setup_Preconditioner_QEq( reax_system const * const system,
         default:
             fprintf( stderr, "[ERROR] Unrecognized preconditioner computation method (%d). Terminating...\n",
                    control->cm_solver_pre_comp_type );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             break;
     }
 
@@ -274,7 +274,7 @@ static void Compute_Preconditioner_QEq( reax_system const * const system,
                 control->nprocs );
 #else
         fprintf( stderr, "[ERROR] LAPACKE support disabled. Re-compile before enabling. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
 #endif
     }
 
@@ -451,7 +451,7 @@ static void QEq( reax_system const * const system, control_params const * const 
     case GMRES_S:
     case GMRES_H_S:
         fprintf( stderr, "[ERROR] Unsupported solver selection. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
 
     case CG_S:
@@ -521,7 +521,7 @@ static void QEq( reax_system const * const system, control_params const * const 
 
     default:
         fprintf( stderr, "[ERROR] Unrecognized solver selection. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
     }
 
@@ -591,7 +591,7 @@ static void EE( reax_system const * const system, control_params const * const c
     case GMRES_S:
     case GMRES_H_S:
         fprintf( stderr, "[ERROR] Unsupported solver selection. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
 
     case CG_S:
@@ -621,7 +621,7 @@ static void EE( reax_system const * const system, control_params const * const c
 
     default:
         fprintf( stderr, "[ERROR] Unrecognized solver selection. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
     }
 
@@ -691,7 +691,7 @@ static void ACKS2( reax_system const * const system, control_params const * cons
     case GMRES_S:
     case GMRES_H_S:
         fprintf( stderr, "[ERROR] Unsupported solver selection. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
 
     case CG_S:
@@ -721,7 +721,7 @@ static void ACKS2( reax_system const * const system, control_params const * cons
 
     default:
         fprintf( stderr, "[ERROR] Unrecognized solver selection. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
     }
 
@@ -756,7 +756,7 @@ void Compute_Charges( reax_system const * const system,
 
     default:
         fprintf( stderr, "[ERROR] Invalid charge method. Terminating...\n" );
-        exit( UNKNOWN_OPTION );
+        MPI_Abort( MPI_COMM_WORLD, UNKNOWN_OPTION );
         break;
     }
 }

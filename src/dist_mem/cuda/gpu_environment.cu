@@ -61,7 +61,7 @@ static int GPU_Device_Of_Rank( reax_system const * const system,
     if ( devs == NULL || cnt == NULL )
     {
         fprintf( stderr, "[ERROR] not enough memory for the GPU assignment. Terminating...\n" );
-        exit( INSUFFICIENT_MEMORY );
+        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
     }
 
     MPI_Allgather( &dev, 1, MPI_INT, devs, 1, MPI_INT, node_comm );
@@ -113,13 +113,13 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
     if ( ret != cudaSuccess || deviceCount < 1 )
     {
         fprintf( stderr, "[ERROR] no CUDA capable device(s) found. Terminating...\n" );
-        exit( CANNOT_INITIALIZE );
+        MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
     }
     else if ( deviceCount < control->gpus_per_node || control->gpus_per_node < 1 )
     {
         fprintf( stderr, "[ERROR] invalid number of CUDA capable devices requested (gpus_per_node = %d). Terminating...\n",
                 control->gpus_per_node );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     /* assign the GPU for each process */
@@ -131,13 +131,13 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
     {
         fprintf( stderr, "[ERROR] invalid CUDA device ID set (%d). Terminating...\n",
               dev );
-        exit( CANNOT_INITIALIZE );
+        MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
     }
     else if ( ret == cudaErrorDeviceAlreadyInUse )
     {
         fprintf( stderr, "[ERROR] CUDA device with specified ID already in use (%d). Terminating...\n",
                 dev );
-        exit( CANNOT_INITIALIZE );
+        MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
     }
 
     ret = cudaDeviceGetAttribute( &is_stream_priority_supported,
@@ -147,7 +147,7 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
     if ( ret != cudaSuccess )
     {
         fprintf( stderr, "[ERROR] cudaDeviceGetAttribute failure. Terminating...\n" );
-        exit( CANNOT_INITIALIZE );
+        MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
     }
 
     if ( is_stream_priority_supported == 1 )
@@ -157,7 +157,7 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
         if ( ret != cudaSuccess )
         {
             fprintf( stderr, "[ERROR] CUDA stream priority query failed. Terminating...\n" );
-            exit( CANNOT_INITIALIZE );
+            MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
         }
     
         /* stream assignment (default to 0 for any kernel not listed):
@@ -186,7 +186,7 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
                 {
                     fprintf( stderr, "[ERROR] cudaStreamCreateWithPriority failure (%d). Terminating...\n",
                             i );
-                    exit( CANNOT_INITIALIZE );
+                    MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
                 }
             }
             else
@@ -215,7 +215,7 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
                 {
                     fprintf( stderr, "[ERROR] cudaStreamCreateWithFlags failure (%d). Terminating...\n",
                             i );
-                    exit( CANNOT_INITIALIZE );
+                    MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
                 }
             }
             else
@@ -233,7 +233,7 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
         {
             fprintf( stderr, "[ERROR] cudaEventCreateWithFlags failure (%d). Terminating...\n",
                     i );
-            exit( CANNOT_INITIALIZE );
+            MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
         }
     }
 
@@ -245,7 +245,7 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
         if ( ret != cudaSuccess )
         {
             fprintf( stderr, "[ERROR] cudaEventCreate failure (%d). Terminating...\n", i );
-            exit( CANNOT_INITIALIZE );
+            MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
         }
     }
 #endif
@@ -256,7 +256,7 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
     if ( ret_cublas != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cuBLAS initialization failure. Terminating...\n" );
-        exit( CANNOT_INITIALIZE );
+        MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
     }
 
     ret_cublas = cublasSetStream( control->cublas_handle, control->gpu_streams[5] );
@@ -264,7 +264,7 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
     if ( ret_cublas != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cublasSetStream failure. Terminating...\n" );
-        exit( CANNOT_INITIALIZE );
+        MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
     }
 #endif
 
@@ -304,7 +304,7 @@ extern "C" void GPU_Cleanup_Environment( control_params const * const control )
             {
                 fprintf( stderr, "[ERROR] CUDA stream destruction failed (%d). Terminating...\n",
                         i );
-                exit( CANNOT_INITIALIZE );
+                MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
             }
         }
     }
@@ -317,7 +317,7 @@ extern "C" void GPU_Cleanup_Environment( control_params const * const control )
         {
             fprintf( stderr, "[ERROR] CUDA event destruction failure (%d). Terminating...\n",
                     i );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
 
@@ -329,7 +329,7 @@ extern "C" void GPU_Cleanup_Environment( control_params const * const control )
         if ( ret != cudaSuccess )
         {
             fprintf( stderr, "[ERROR] CUDA event destruction failure (%d). Terminating...\n", i );
-            exit( RUNTIME_ERROR );
+            MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
         }
     }
 #endif
@@ -340,7 +340,7 @@ extern "C" void GPU_Cleanup_Environment( control_params const * const control )
     if ( ret_cublas != CUBLAS_STATUS_SUCCESS )
     {
         fprintf( stderr, "[ERROR] cuBLAS cleanup failure. Terminating...\n" );
-        exit( CANNOT_INITIALIZE );
+        MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
     }
 #endif
 }

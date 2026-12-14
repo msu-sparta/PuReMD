@@ -136,14 +136,14 @@ static inline real Init_Charge_Matrix_Entry_Tab( const reax_system * const syste
 
             default:
                 fprintf( stderr, "[ERROR] Invalid matrix position. Terminating...\n" );
-                exit( INVALID_INPUT );
+                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             break;
         }
         break;
 
     default:
         fprintf( stderr, "[ERROR] Invalid charge method. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
     }
 
@@ -193,14 +193,14 @@ static inline real Init_Charge_Matrix_Entry( const reax_system * const system,
 
             default:
                 fprintf( stderr, "[ERROR] Invalid matrix position. Terminating...\n" );
-                exit( INVALID_INPUT );
+                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                 break;
         }
         break;
 
     default:
         fprintf( stderr, "[ERROR] Invalid charge method. Terminating...\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
         break;
     }
 

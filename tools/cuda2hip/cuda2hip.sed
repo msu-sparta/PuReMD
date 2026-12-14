@@ -23,5 +23,6 @@ s/\bCuda_/Hip_/g
 s/CUDA error:/HIP error:/g
 s/CUDA capable/HIP capable/g
 s/CUDA device/HIP device/g
+s/CUDA API error/HIP API error/g
 /HAVE_HIP/!s/\bHAVE_CUDA\b/HAVE_HIP/g
 s/"cuda\//"hip\//g

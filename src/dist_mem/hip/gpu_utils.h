@@ -53,7 +53,7 @@ static inline void __hipCheckError( const char *file, const int line )
         fprintf( stderr, "    [INFO] HIP API error code: %d\n", err );
         fprintf( stderr, "    [INFO] HIP API error name: %s\n", hipGetErrorName( err ) );
         fprintf( stderr, "    [INFO] HIP API error text: %s\n", hipGetErrorString( err ) );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 #endif
 
@@ -68,7 +68,7 @@ static inline void __hipCheckError( const char *file, const int line )
         fprintf( stderr, "    [WARNING] HIP error info may not be precise due to async nature of HIP kernels!"
                " Rebuild in debug mode to get more accurate accounts of errors (--enable-debug=yes with configure script).\n" );
 #endif
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 }
 

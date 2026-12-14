@@ -53,7 +53,7 @@ static inline void __cudaCheckError( const char *file, const int line )
         fprintf( stderr, "    [INFO] CUDA API error code: %d\n", err );
         fprintf( stderr, "    [INFO] CUDA API error name: %s\n", cudaGetErrorName( err ) );
         fprintf( stderr, "    [INFO] CUDA API error text: %s\n", cudaGetErrorString( err ) );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 #endif
 
@@ -68,7 +68,7 @@ static inline void __cudaCheckError( const char *file, const int line )
         fprintf( stderr, "    [WARNING] CUDA error info may not be precise due to async nature of CUDA kernels!"
                " Rebuild in debug mode to get more accurate accounts of errors (--enable-debug=yes with configure script).\n" );
 #endif
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 }
 

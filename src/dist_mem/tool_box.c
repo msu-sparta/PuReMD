@@ -182,7 +182,7 @@ void Trim_Spaces( char * const element, const size_t size )
     if ( n == size )
     {
         fprintf( stderr, "[ERROR] buffer not NULL-terminated (Trim_Spaces). Terminating...\n" );
-        exit( RUNTIME_ERROR );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
 
     /* skip initial space chars */
@@ -348,7 +348,7 @@ void * smalloc( size_t n, const char * const filename, int line )
                 n );
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INSUFFICIENT_MEMORY );
+        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
     }
 
 #if defined(DEBUG_FOCUS)
@@ -365,7 +365,7 @@ void * smalloc( size_t n, const char * const filename, int line )
                 n );
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INSUFFICIENT_MEMORY );
+        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
     }
 
 #if defined(DEBUG_FOCUS)
@@ -431,7 +431,7 @@ void * srealloc( void *ptr, size_t n, const char * const filename, int line )
                 n );
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INSUFFICIENT_MEMORY );
+        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
     }
 
 #if defined(DEBUG_FOCUS)
@@ -450,7 +450,7 @@ void * srealloc( void *ptr, size_t n, const char * const filename, int line )
                 n );
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INSUFFICIENT_MEMORY );
+        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
     }
 
 #if defined(DEBUG_FOCUS)
@@ -519,7 +519,7 @@ void * scalloc( size_t n, size_t size, const char * const filename, int line )
                 n * size );
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INSUFFICIENT_MEMORY );
+        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
     }
 
 #if defined(DEBUG_FOCUS)
@@ -536,7 +536,7 @@ void * scalloc( size_t n, size_t size, const char * const filename, int line )
                 n * size );
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INSUFFICIENT_MEMORY );
+        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
     }
 
 #if defined(DEBUG_FOCUS)
@@ -743,7 +743,7 @@ FILE * sfopen( const char * fname, const char * mode,
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
         fprintf( stderr, "  [INFO] NULL file name\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     if ( mode == NULL )
     {
@@ -751,7 +751,7 @@ FILE * sfopen( const char * fname, const char * mode,
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
         fprintf( stderr, "  [INFO] NULL mode\n" );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     ptr = fopen( fname, mode );
@@ -762,7 +762,7 @@ FILE * sfopen( const char * fname, const char * mode,
               fname, mode );
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     return ptr;
@@ -794,7 +794,7 @@ void sfclose( FILE * fp, const char * const filename, int line )
         fprintf( stderr, "[ERROR] error detected when closing file\n" );
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 }
 
@@ -820,7 +820,7 @@ int sstrtol( const char * const str,
          * before calling sconvert_string_to_int */
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     errno = 0;
@@ -836,7 +836,7 @@ int sstrtol( const char * const str,
                 line, (int) strlen(filename), filename );
         fprintf( stderr, "    [INFO] str: %.*s\n",
                 (int) strlen(str), str );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     else if ( endptr == str )
     {
@@ -847,7 +847,7 @@ int sstrtol( const char * const str,
                 line, (int) strlen(filename), filename );
         fprintf( stderr, "    [INFO] str: %.*s\n",
                 (int) strlen(str), str );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     else if ( *endptr != '\0' )
     {
@@ -858,7 +858,7 @@ int sstrtol( const char * const str,
                 line, (int) strlen(filename), filename );
         fprintf( stderr, "    [INFO] str: %.*s\n",
                 (int) strlen(str), str );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     return (int) ret;
@@ -886,7 +886,7 @@ double sstrtod( const char * const str,
          * before calling sconvert_string_to_int */
         fprintf( stderr, "    [INFO] At line %d in file %.*s\n",
                 line, (int) strlen(filename), filename );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     errno = 0;
@@ -902,7 +902,7 @@ double sstrtod( const char * const str,
                 line, (int) strlen(filename), filename );
         fprintf( stderr, "    [INFO] str: %.*s\n",
                 (int) strlen(str), str );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     else if ( endptr == str )
     {
@@ -913,7 +913,7 @@ double sstrtod( const char * const str,
                 line, (int) strlen(filename), filename );
         fprintf( stderr, "    [INFO] str: %.*s\n",
                 (int) strlen(str), str );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
     else if ( *endptr != '\0' )
     {
@@ -924,7 +924,7 @@ double sstrtod( const char * const str,
                 line, (int) strlen(filename), filename );
         fprintf( stderr, "    [INFO] str: %.*s\n",
                 (int) strlen(str), str );
-        exit( INVALID_INPUT );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
     return ret;

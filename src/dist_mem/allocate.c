@@ -302,7 +302,7 @@ static void Deallocate_Workspace_Part2( control_params * const control,
 
         default:
             fprintf( stderr, "[ERROR] Unknown charge method linear solver type. Terminating...\n" );
-            exit( UNKNOWN_OPTION );
+            MPI_Abort( MPI_COMM_WORLD, UNKNOWN_OPTION );
             break;
     }
 
@@ -412,7 +412,7 @@ void Allocate_Workspace_Part2( reax_system * const system, control_params * cons
             break;
         default:
             fprintf( stderr, "[ERROR] Unknown charge method type. Terminating...\n" );
-            exit( INVALID_INPUT );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             break;
     }
 
@@ -553,7 +553,7 @@ void Allocate_Workspace_Part2( reax_system * const system, control_params * cons
 
         default:
             fprintf( stderr, "[ERROR] Unknown charge method linear solver type. Terminating...\n" );
-            exit( UNKNOWN_OPTION );
+            MPI_Abort( MPI_COMM_WORLD, UNKNOWN_OPTION );
             break;
     }
 

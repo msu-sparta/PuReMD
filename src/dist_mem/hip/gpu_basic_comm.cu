@@ -361,7 +361,7 @@ static void * Get_Buffer_Offset( void const * const buffer,
 
         default:
             fprintf( stderr, "[ERROR] unknown pointer type. Terminating...\n" );
-            exit( UNKNOWN_OPTION );
+            MPI_Abort( MPI_COMM_WORLD, UNKNOWN_OPTION );
             break;
     }
 
@@ -393,7 +393,7 @@ static gpu_dist_packer Get_Packer( int type )
 
         default:
             fprintf( stderr, "[ERROR] unknown pointer type. Terminating...\n" );
-            exit( UNKNOWN_OPTION );
+            MPI_Abort( MPI_COMM_WORLD, UNKNOWN_OPTION );
             break;
     }
 
@@ -425,7 +425,7 @@ static gpu_coll_unpacker Get_Unpacker( int type )
 
         default:
             fprintf( stderr, "[ERROR] unknown pointer type. Terminating...\n" );
-            exit( UNKNOWN_OPTION );
+            MPI_Abort( MPI_COMM_WORLD, UNKNOWN_OPTION );
             break;
     }
 
