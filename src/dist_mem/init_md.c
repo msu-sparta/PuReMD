@@ -735,6 +735,29 @@ void Init_Lists( reax_system * const system, control_params * const control,
 }
 
 
+/* tabulate_long_range > 0 is not used: the long-range interactions are
+ * evaluated directly. With the table the energies of the water benchmark
+ * (78,480 atoms, 10,000 points) were wrong from step 0 (-5.4e6 kcal/mol on
+ * 16 ranks against -6.66e6 without the table, different for each number of
+ * ranks) and the temperature rose by tens of K per step, without any
+ * message. Until the fault in the table is found, the option is ignored
+ * with a warning, as in the GPU builds (GPU_Initialize). */
+static void Ignore_LR_Lookup_Table( reax_system const * const system,
+        control_params * const control )
+{
+    if ( control->tabulate > 0 )
+    {
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[WARNING] tabulate_long_range = %d is ignored: the long-range interactions are evaluated directly (the table gave wrong energies in tests)\n",
+                    control->tabulate );
+        }
+
+        control->tabulate = 0;
+    }
+}
+
+
 #if defined(PURE_REAX)
 void Initialize( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace,
@@ -775,6 +798,9 @@ void Initialize( reax_system * const system, control_params * const control,
 
     Init_Lists( system, control, data, workspace, lists, mpi_data );
 
+    /* before the output files: the trajectory header reports the option */
+    Ignore_LR_Lookup_Table( system, control );
+
     Init_Output_Files( system, control, out_control, mpi_data );
 
     if ( control->tabulate > 0 )
@@ -806,6 +832,9 @@ void Initialize( reax_system * const system, control_params * const control,
     Init_MPI_Datatypes( system, workspace, mpi_data );
 
     Init_Lists( system, control, workspace, lists );
+
+    /* before the output files: the trajectory header reports the option */
+    Ignore_LR_Lookup_Table( system, control );
 
     Init_Output_Files( system, control, out_control, mpi_data );
 

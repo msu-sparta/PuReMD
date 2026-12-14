@@ -314,6 +314,10 @@ This method gives significant speed-up compared to computing everything from
 scratch each time and with only 10000 sample points it is able to provide 
 results with an accuracy at machine precision level.
 
+Note: in the distributed-memory code (MPI and GPU builds) this option is
+currently ignored with a warning and the long range interactions are computed
+directly, because the table gave wrong energies in tests.
+
 Default: 0 (no tabulation)
 
 \subsubsection{energy\_update\_freq}
