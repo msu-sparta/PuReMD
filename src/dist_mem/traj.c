@@ -462,6 +462,24 @@ void Init_Traj( reax_system *system, control_params *control,
     int angle_line_len[ NR_OPT_ANGLE ] = { 0, ANGLE_BASIC_LEN };
     int ret;
 
+    /* traj_method 1 (MPI-IO) is not used: the regular method writes the file.
+     * The MPI-IO method does not work in this code. Write_Header passes the number of
+     * header lines to MPI_File_write_all on every rank although only the master rank
+     * holds the header, which ends a run on several ranks with a segmentation fault.
+     * Set_My_Trajectory_View resizes the line type to a whole section, so that every
+     * line is placed one section further on: on one rank the first frame of 78,480
+     * atoms asks for about 200 GB. Its offsets are also int. In the regular method
+     * the ranks send their lines to the master rank, which writes the file. */
+    if ( out_control->traj_method == MPI_TRAJ )
+    {
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[WARNING] traj_method 1 (MPI-IO) is not available: the trajectory is written with traj_method 0 (the master rank writes the file)\n" );
+        }
+
+        out_control->traj_method = REG_TRAJ;
+    }
+
     /* generate trajectory name */
     sprintf( fname, "%s.trj", control->sim_name );
 

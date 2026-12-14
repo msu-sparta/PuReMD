@@ -47,7 +47,7 @@ press_mode               0                      ! 0: internal + external pressur
 
 geo_format               1                      ! 0: custom  1: pdb (only if natoms < 100000) 2: bgf 3: ASCII restart 3: binary restart
 write_freq               0                      ! write trajectory after so many steps
-traj_method              1                      ! 0: simple parallel I/O, 1: MPI I/O
+traj_method              0                      ! 0: simple parallel I/O (1: MPI I/O is not available, 0 is used in its place)
 traj_title               WATER_NVE              ! (no white spaces)
 atom_info                1                      ! 0: no atom info, 1: print basic atom info in the trajectory file
 atom_forces              0                      ! 0: basic atom format, 1: print force on each atom in the trajectory file
