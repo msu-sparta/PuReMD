@@ -301,6 +301,26 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
         control->tabulate = 0;
     }
 
+    /* NPT (ensemble_type 3, 4 and 5) is not supported on GPUs yet. The device copy of
+     * the external pressure is declared as a value and used as a device pointer
+     * (d_my_ext_press in reax_types.h), so an NPT run ended at its first device call
+     * with an error of the GPU runtime (invalid argument in a memset), and the
+     * pressure coupling on the device has never been run or checked against the
+     * host code. The run ends here with a message that says so. */
+    if ( control->ensemble == sNPT || control->ensemble == iNPT || control->ensemble == NPT )
+    {
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[ERROR] ensemble_type = %d (NPT) is not supported on GPUs yet: the pressure coupling of the GPU code has not been validated. Use ensemble_type 0 (NVE), 1 (Berendsen NVT) or 2 (Nose-Hoover NVT). Terminating...\n",
+                    control->ensemble );
+            fflush( stderr );
+        }
+
+        /* all ranks wait for the message of the master rank before they end the run */
+        MPI_Barrier( MPI_COMM_WORLD );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+    }
+
     Init_MPI_Datatypes( system, workspace, mpi_data );
 
 #if !defined(GPU_DEVICE_PACK)
