@@ -489,16 +489,8 @@ void GPU_Allocate_Simulation_Data( simulation_data * const data, cudaStream_t s 
 void GPU_Allocate_Workspace_Part1( control_params const * const control, 
         storage * const workspace, int local_cap )
 {
-    int local_rvec;
-
-    local_rvec = sizeof(rvec) * local_cap;
-
-    /* integrator storage */
-    if ( control->ensemble == nhNVT )
-    {
-        sCudaMalloc( (void **) &workspace->v_const, local_rvec,
-                __FILE__, __LINE__ );
-    }
+    /* the Nose-Hoover integrator needs no storage on the device (it kept an
+     * array of trial velocities, v_const, until Dec 2026) */
 
     /* storage for analysis */
     if ( control->molecular_analysis || control->diffusion_coef )
@@ -728,12 +720,6 @@ void GPU_Allocate_Workspace_Part2( control_params const * const control,
 void GPU_Deallocate_Workspace_Part1( control_params const * const control,
         storage * const workspace )
 {
-    /* Nose-Hoover integrator */
-    if ( control->ensemble == nhNVT )
-    {
-        sCudaFree( workspace->v_const, __FILE__, __LINE__ );
-    }
-
     /* storage for analysis */
     if ( control->molecular_analysis || control->diffusion_coef )
     {

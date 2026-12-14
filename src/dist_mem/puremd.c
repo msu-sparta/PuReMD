@@ -117,14 +117,13 @@ static void GPU_Post_Evolve( reax_system * const system, control_params * const 
         GPU_Remove_CoM_Velocities( system, control, data );
     }
 
-    /* NVE and Nose-Hoover NVT: the kinetic energy and temperature are read only on
-     * output and restart steps, so they are computed only there. The Berendsen
-     * thermostat computes them in every step for its own use. The Nose-Hoover
-     * integrator keeps its kinetic energy to itself, and the reset at the start of
-     * a step sets the stored values to zero: without this call a Nose-Hoover run
-     * prints a kinetic energy and a temperature of zero and writes a temperature
-     * of zero to its restart files. */
-    if ( (control->ensemble == NVE || control->ensemble == nhNVT)
+    /* The kinetic energy and temperature are read only on output and restart steps,
+     * so they are summed over the atoms only there. An NVE step does not compute
+     * them at all. The two thermostats compute them in every step for their own
+     * use and keep the stored values current, but the removal of the motion of the
+     * center of mass just above changes the velocities after that, so the output
+     * of all three ensembles comes from the sum here. */
+    if ( (control->ensemble == NVE || control->ensemble == bNVT || control->ensemble == nhNVT)
             && ((out_control->energy_update_freq > 0
                     && (data->step - data->prev_steps) % out_control->energy_update_freq == 0)
                 || (out_control->write_steps > 0

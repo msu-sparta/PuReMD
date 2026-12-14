@@ -75,14 +75,23 @@ GPU_GLOBAL void k_velocity_verlet_part2( reax_atom * const my_atoms,
 }
 
 
-/* scalar1 = dt - dt^2 / 2 * v_xi (the friction of the thermostat is part of the
- * acceleration in the position update), scalar2 = -dt^2 / 2 * F_CONV */
-GPU_GLOBAL void k_velocity_verlet_nose_hoover_nvt( reax_atom * const my_atoms, 
-        single_body_parameters const * const sbp, real scalar2, real scalar1, int n )
+/* Nose-Hoover NVT, 1st part: the half step of the velocities with the friction
+ * of the thermostat, then the positions
+ *
+ *   v(t + dt/2) = (1 - dt/2 v_xi) v(t) + dt/2 a(t)
+ *   x(t + dt)   = x(t) + dt v(t + dt/2)
+ *
+ * (the same positions as x + (dt - dt^2/2 v_xi) v + dt^2/2 a). The half-step
+ * velocities are kept in the atoms as in the NVE integrator, so the step needs
+ * neither the forces of the step before nor a second array of velocities, and
+ * the atoms can be exchanged and sorted on the device as in an NVE run.
+ *
+ * scalar0 = 1 - dt/2 v_xi, scalar1 = -dt/2 * F_CONV */
+GPU_GLOBAL void k_velocity_verlet_nose_hoover_nvt_part1( reax_atom * const my_atoms,
+        single_body_parameters const * const sbp, real scalar0, real scalar1, real dt, int n )
 {
     int i;
     real inv_m;
-    rvec dx;
     reax_atom *atom;
 
     i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -91,63 +100,21 @@ GPU_GLOBAL void k_velocity_verlet_nose_hoover_nvt( reax_atom * const my_atoms,
         return;
     }
 
-    /* velocity verlet, 1st part */
     atom = &my_atoms[i];
     inv_m = 1.0 / sbp[atom->type].mass;
 
-    rvec_ScaledSum( dx, scalar1, atom->v, scalar2 * inv_m, atom->f );
-    rvec_Add( atom->x, dx );
-    rvec_Copy( atom->f_old, atom->f );
-}
+    /* Compute v(t + dt/2) */
+    rvec_Scale( atom->v, scalar0, atom->v );
+    rvec_ScaledAdd( atom->v, scalar1 * inv_m, atom->f );
 
-GPU_GLOBAL void k_velocity_verlet_nose_hoover_nvt_part2( reax_atom * const my_atoms,
-        rvec * const v_const, single_body_parameters const * const sbp,
-        real scalar1, real dt, real v_xi, int n )
-{
-    reax_atom *atom;
-    real inv_m;
-    int i;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= n ) {
-        return;
-    }
-
-    /* velocity verlet, 2nd part */
-    atom = &my_atoms[i];
-    inv_m = 1.0 / sbp[atom->type].mass;
-
-    /* Compute v(t + dt) */
-    rvec_Scale( v_const[i], 1.0 - 0.5 * dt * v_xi, atom->v );
-    rvec_ScaledAdd( v_const[i], scalar1 * inv_m, atom->f_old );
-    rvec_ScaledAdd( v_const[i], scalar1 * inv_m, atom->f );
+    /* Compute x(t + dt) */
+    rvec_ScaledAdd( atom->x, dt, atom->v );
 }
 
 
-GPU_GLOBAL void k_velocity_verlet_nose_hoover_nvt_part3( reax_atom * const my_atoms,
-        rvec const * const v_const, single_body_parameters const * const sbp,
-        real dt, real v_xi_old, real * const my_ekin, int n )
-{
-    int i;
-    real coef_v;
-    reax_atom *atom;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= n ) {
-        return;
-    }
-
-    atom = &my_atoms[i];
-
-    coef_v = 1.0 / (1.0 + 0.5 * dt * v_xi_old);
-    rvec_Scale( atom->v, coef_v, v_const[i] );
-    my_ekin[i] = 0.5 * sbp[atom->type].mass * rvec_Dot( atom->v, atom->v );
-}
-
-
-GPU_GLOBAL void k_scale_velocites_berendsen_nvt( reax_atom * const my_atoms,
+/* all velocities times one factor: the Berendsen thermostat, and the friction
+ * of the Nose-Hoover thermostat at the end of a step */
+GPU_GLOBAL void k_scale_velocities( reax_atom * const my_atoms,
         real lambda, int n )
 {
     int i;
@@ -159,7 +126,6 @@ GPU_GLOBAL void k_scale_velocites_berendsen_nvt( reax_atom * const my_atoms,
         return;
     }
 
-    /* Scale velocities and positions at t+dt */
     atom = &my_atoms[i];
     rvec_Scale( atom->v, lambda, atom->v );
 }
@@ -210,58 +176,129 @@ static void Velocity_Verlet_Part2( reax_system * const system,
 }
 
 
-static void Velocity_Verlet_Nose_Hoover_NVT_Part1( reax_system *system,
-        control_params *control, real dt, real v_xi )
+static void Velocity_Verlet_Nose_Hoover_NVT_Part1( reax_system * const system,
+        control_params const * const control, real dt, real v_xi )
 {
-    k_velocity_verlet_nose_hoover_nvt <<< control->blocks_n, control->gpu_block_size,
-                                      0, control->gpu_streams[0] >>>
-        ( system->d_my_atoms, system->reax_param.d_sbp,
-          -0.5 * SQR(dt) * F_CONV, dt - 0.5 * SQR(dt) * v_xi, system->n );
-    hipCheckError( );
-}
-
-
-static void Velocity_Verlet_Nose_Hoover_NVT_Part2( reax_system * const system,
-        control_params const * const control, storage * const workspace,
-        real dt, real v_xi )
-{
-    k_velocity_verlet_nose_hoover_nvt_part2 <<< control->blocks_n, control->gpu_block_size,
-                                      0, control->gpu_streams[0] >>>
-        ( system->d_my_atoms, workspace->v_const, system->reax_param.d_sbp,
-          -0.5 * dt * F_CONV, dt, v_xi, system->n );
-    hipCheckError( );
-}
-
-
-static real Velocity_Verlet_Nose_Hoover_NVT_Part3( reax_system * const system,
-        control_params const * const control, storage * const workspace,
-        real dt, real v_xi_old, real * const d_my_ekin, real * const d_total_my_ekin )
-{
-    real my_ekin;
-
-    k_velocity_verlet_nose_hoover_nvt_part3 <<< control->blocks_n, control->gpu_block_size,
+    k_velocity_verlet_nose_hoover_nvt_part1 <<< control->blocks_n, control->gpu_block_size,
                                             0, control->gpu_streams[0] >>>
-        ( system->d_my_atoms, workspace->v_const, system->reax_param.d_sbp,
-          dt, v_xi_old, d_my_ekin, system->n );
+        ( system->d_my_atoms, system->reax_param.d_sbp,
+          1.0 - 0.5 * dt * v_xi, -0.5 * dt * F_CONV, dt, system->n );
     hipCheckError( );
-
-    GPU_Reduction_Sum( d_my_ekin, d_total_my_ekin, system->n, 0, control->gpu_streams[0] );
-
-    sHipMemcpyAsync( &my_ekin, d_total_my_ekin, sizeof(real), 
-            hipMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-
-    return my_ekin;
 }
 
 
-static void GPU_Scale_Velocities_Berendsen_NVT( reax_system * const system,
+static void GPU_Scale_Velocities( reax_system * const system,
         control_params const * const control, real lambda )
 {
-    k_scale_velocites_berendsen_nvt <<< control->blocks_n, control->gpu_block_size,
-                                    0, control->gpu_streams[0] >>>
+    k_scale_velocities <<< control->blocks_n, control->gpu_block_size,
+                       0, control->gpu_streams[0] >>>
         ( system->d_my_atoms, lambda, system->n );
     hipCheckError( );
+}
+
+
+/* the velocities of all atoms were multiplied by lambda: the kinetic energy and
+ * the temperature that GPU_Compute_Kinetic_Energy stored follow without a second
+ * sum over the atoms */
+static void Scale_Kinetic_Energy( simulation_data * const data, real lambda )
+{
+    data->my_en[E_KIN] *= SQR( lambda );
+    data->sys_en[E_KIN] *= SQR( lambda );
+
+    data->therm.T = (2.0 * data->sys_en[E_KIN]) / (data->N_f * K_B / F_CONV);
+
+    /* avoid T being an absolute zero, might cause F.P.E! */
+    if ( FABS(data->therm.T) < ALMOST_ZERO ) {
+        data->therm.T = ALMOST_ZERO;
+    }
+}
+
+
+/* Berendsen thermostat at the end of a step: one sum for the kinetic energy,
+ * then all velocities times lambda */
+static void GPU_Thermostat_Berendsen( reax_system * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data, real dt )
+{
+    real lambda;
+
+    GPU_Compute_Kinetic_Energy( system, control, workspace,
+            data, mpi_data->comm_mesh3D );
+
+    lambda = 1.0 + ((dt * 1.0e-12) / control->Tau_T)
+        * (control->T / data->therm.T - 1.0);
+
+    if ( lambda < MIN_dT ) {
+        lambda = MIN_dT;
+    }
+
+    lambda = SQRT( lambda );
+
+    if ( lambda > MAX_dT ) {
+        lambda = MAX_dT;
+    }
+
+    GPU_Scale_Velocities( system, control, lambda );
+
+    Scale_Kinetic_Energy( data, lambda );
+}
+
+
+/* Nose-Hoover thermostat at the end of a step. After the second half step of the
+ * forces the atoms hold
+ *
+ *   v_c = v(t + dt/2) + dt/2 a(t + dt)
+ *
+ * and the velocities of the step are v(t + dt) = v_c / (1 + dt/2 v_xi(t + dt)),
+ * where v_xi(t + dt) depends on the kinetic energy of v(t + dt): the iteration
+ * of the integrator (Klein). All atoms get the same factor, so the kinetic energy
+ * of a trial v_xi is the kinetic energy of v_c times the square of the factor:
+ * the iteration needs one sum over the atoms and one MPI_Allreduce, not one per
+ * pass, and no array of trial velocities. The numbers of each pass are those of
+ * the iteration over the atoms (the host code, integrate.c) up to rounding. */
+static void GPU_Thermostat_Nose_Hoover( reax_system * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data, real dt )
+{
+    int itr;
+    real ekin_c, inv_Q, coef_v, G_xi_new, v_xi_new, v_xi_old;
+    thermostat * const therm = &data->therm;
+
+    /* kinetic energy of v_c, in amu A^2 / ps^2 */
+    GPU_Compute_Kinetic_Energy( system, control, workspace,
+            data, mpi_data->comm_mesh3D );
+    ekin_c = data->sys_en[E_KIN] / E_CONV;
+
+    /* 1 / Q from t_mass: see Nose_Hoover_Inv_Mass in ../integrate.c */
+    inv_Q = Nose_Hoover_Inv_Mass( control, data );
+
+    v_xi_new = therm->v_xi_old + 2.0 * dt * therm->G_xi;
+    coef_v = 1.0;
+    G_xi_new = 0.0;
+    itr = 0;
+
+    do {
+        itr++;
+
+        /* new values become old in this iteration */
+        v_xi_old = v_xi_new;
+
+        coef_v = 1.0 / (1.0 + 0.5 * dt * v_xi_old);
+
+        G_xi_new = inv_Q * ( 2.0 * SQR(coef_v) * ekin_c - data->N_f * K_B * control->T );
+        v_xi_new = therm->v_xi + 0.5 * dt * ( therm->G_xi + G_xi_new );
+
+        Check_Nose_Hoover_Iteration( system, data, itr, v_xi_new, v_xi_old );
+    } while ( FABS(v_xi_new - v_xi_old) > 1e-5 );
+
+    therm->v_xi_old = therm->v_xi;
+    therm->v_xi = v_xi_new;
+    therm->G_xi = G_xi_new;
+
+    /* v(t + dt), with the factor of the last pass as in the iteration over the atoms */
+    GPU_Scale_Velocities( system, control, coef_v );
+
+    Scale_Kinetic_Energy( data, coef_v );
 }
 
 
@@ -2338,7 +2375,17 @@ static void Evs_Print( reax_system const * const system, control_params const * 
 }
 
 
-int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
+/* One step of velocity Verlet for the NVE, Berendsen NVT and Nose-Hoover NVT
+ * ensembles (control->ensemble). The three differ only in the update of the
+ * velocities: the first half step of the Nose-Hoover integrator has the friction
+ * of the thermostat, and the two thermostats act on the velocities at the end of
+ * the step. Everything between is shared: the exchange of the atoms and of the
+ * ghost positions on the device, reneighboring by displacement, the neighbor
+ * list with a size known before it is built, and the forces. (Until Dec 2026
+ * the two NVT ensembles had step routines of their own, which moved all atoms
+ * through the host in every step and took 1.75 to 2 times the time of an NVE
+ * step.) */
+static int GPU_Velocity_Verlet_Step( reax_system *system, control_params *control,
         simulation_data *data, storage *workspace, reax_list **lists,
         output_controls *out_control, mpi_datatypes *mpi_data )
 {
@@ -2363,7 +2410,14 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
     }
 
     if ( verlet_part1_done == FALSE ) {
-        Velocity_Verlet_Part1( system, control, dt );
+        if ( control->ensemble == nhNVT ) {
+            Velocity_Verlet_Nose_Hoover_NVT_Part1( system, control, dt, data->therm.v_xi );
+
+            /* Compute xi(t + dt) */
+            data->therm.xi += data->therm.v_xi * dt + 0.5 * SQR(dt) * data->therm.G_xi;
+        } else {
+            Velocity_Verlet_Part1( system, control, dt );
+        }
 
         if ( control->reneighbor_disp != 0 ) {
             renbr = GPU_Displacement_Exceeded( system, control );
@@ -2518,6 +2572,12 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
     if ( ret == SUCCESS ) {
         Velocity_Verlet_Part2( system, control, dt );
 
+        if ( control->ensemble == bNVT ) {
+            GPU_Thermostat_Berendsen( system, control, data, workspace, mpi_data, dt );
+        } else if ( control->ensemble == nhNVT ) {
+            GPU_Thermostat_Nose_Hoover( system, control, data, workspace, mpi_data, dt );
+        }
+
         verlet_part1_done = FALSE;
         gpu_copy = FALSE;
         gen_nbr_list = FALSE;
@@ -2536,259 +2596,33 @@ int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
 }
 
 
+int GPU_Velocity_Verlet_NVE( reax_system *system, control_params *control,
+        simulation_data *data, storage *workspace, reax_list **lists,
+        output_controls *out_control, mpi_datatypes *mpi_data )
+{
+    return GPU_Velocity_Verlet_Step( system, control, data, workspace, lists,
+            out_control, mpi_data );
+}
+
+
 int GPU_Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system* system,
         control_params* control, simulation_data *data, storage *workspace,
         reax_list **lists, output_controls *out_control, mpi_datatypes *mpi_data )
 {
-    int itr, steps, renbr, ret, ret_mpi;
-    static int verlet_part1_done = FALSE, gen_nbr_list = FALSE, gpu_copy = FALSE;
-    real *d_my_ekin, *d_total_my_ekin;
-    real dt, dt_sqr;
-    real my_ekin, new_ekin;
-    real G_xi_new, v_xi_new, v_xi_old;
-    thermostat *therm;
-
-    ret = SUCCESS;
-    dt = control->dt;
-    dt_sqr = SQR(dt);
-    therm = &data->therm;
-    steps = data->step - data->prev_steps;
-    renbr = steps % control->reneighbor == 0 ? TRUE : FALSE;
-
-    if ( verlet_part1_done == FALSE ) {
-        Velocity_Verlet_Nose_Hoover_NVT_Part1( system, control, dt, therm->v_xi );
-    
-        /* Compute xi(t + dt) */
-        therm->xi += therm->v_xi * dt + 0.5 * dt_sqr * therm->G_xi;
-
-        GPU_Reallocate_Part1( system, control, data, workspace, lists, mpi_data );
-
-        if ( renbr == TRUE ) {
-            Update_Grid( system, control, MPI_COMM_WORLD );
-        }
-
-        /* PUREMD_MGPU_AUTO=1: next candidate of the exchange path (see Velocity_Verlet_NVE) */
-        if ( GPU_Halo_Auto_Step( (out_control->energy_update_freq > 0
-                    && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE ) == TRUE && renbr == FALSE ) {
-            GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
-        }
-
-        GPU_Copy_Atoms_Device_to_Host( system, control );
-        Comm_Atoms( system, control, data, workspace, mpi_data, renbr );
-
-#if defined(GPU_DEVICE_PACK)
-        if ( renbr == TRUE ) {
-            //TODO: remove once Comm_Atoms ported
-            GPU_Copy_MPI_Data_Host_to_Device( control, mpi_data );
-        }
-#else
-        if ( renbr == TRUE ) {
-            GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
-        }
-#endif
-
-        GPU_Init_Block_Sizes( system, control );
-
-        verlet_part1_done = TRUE;
-    }
-
-    GPU_Reallocate_Part2( system, control, data, workspace, lists, mpi_data );
-
-    if ( gpu_copy == FALSE ) {
-        GPU_Copy_Atoms_Host_to_Device( system, control );
-
-        if ( renbr == TRUE ) {
-            GPU_Copy_Grid_Host_to_Device( control, &system->my_grid, &system->d_my_grid );
-        }
-
-        GPU_Reset( system, control, data, workspace, lists, renbr );
-
-        gpu_copy = TRUE;
-    }
-
-    if ( renbr == TRUE && gen_nbr_list == FALSE ) {
-        ret = GPU_Generate_Neighbor_Lists( system, control, data, workspace, lists );
-
-        if ( ret == SUCCESS ) {
-            gen_nbr_list = TRUE;
-        } else {
-            GPU_Estimate_Num_Neighbors( system, control, data );
-        }
-    }
-
-    if ( ret == SUCCESS ) {
-        ret = GPU_Compute_Forces( system, control, data, workspace,
-                lists, out_control, mpi_data );
-    }
-
-    if ( ret == SUCCESS ) {
-        /* Compute iteration constants for each atom's velocity */
-        Velocity_Verlet_Nose_Hoover_NVT_Part2( system, control,
-                workspace->d_workspace, dt, therm->v_xi );
-    
-        v_xi_new = therm->v_xi_old + 2.0 * dt * therm->G_xi;
-        my_ekin = G_xi_new = v_xi_old = 0;
-        itr = 0;
-
-        sHipMalloc( (void **) &d_my_ekin, sizeof(real) * system->n,
-                __FILE__, __LINE__ );
-        sHipMalloc( (void **) &d_total_my_ekin, sizeof(real),
-                __FILE__, __LINE__ );
-
-        do {
-            itr++;
-    
-            /* new values become old in this iteration */
-            v_xi_old = v_xi_new;
-    
-            my_ekin = Velocity_Verlet_Nose_Hoover_NVT_Part3( system, control,
-                    workspace->d_workspace, dt, v_xi_old,
-                    d_my_ekin, d_total_my_ekin );
-    
-            ret_mpi = MPI_Allreduce( &my_ekin, &new_ekin, 1, MPI_DOUBLE, MPI_SUM,
-                    mpi_data->comm_mesh3D  );
-            Check_MPI_Error( ret_mpi, __FILE__, __LINE__ );
-    
-            /* 1 / Q from t_mass: see Nose_Hoover_Inv_Mass in ../integrate.c */
-            G_xi_new = Nose_Hoover_Inv_Mass( control, data )
-                * ( 2.0 * new_ekin - data->N_f * K_B * control->T );
-            v_xi_new = therm->v_xi + 0.5 * dt * ( therm->G_xi + G_xi_new );
-
-            Check_Nose_Hoover_Iteration( system, data, itr, v_xi_new, v_xi_old );
-        } while ( FABS(v_xi_new - v_xi_old) > 1e-5 );
-        therm->v_xi_old = therm->v_xi;
-        therm->v_xi = v_xi_new;
-        therm->G_xi = G_xi_new;
-
-        sHipFree( d_total_my_ekin, __FILE__, __LINE__ );
-        sHipFree( d_my_ekin, __FILE__, __LINE__ );
-
-        verlet_part1_done = FALSE;
-        gpu_copy = FALSE;
-        gen_nbr_list = FALSE;
-    }
-
-    return ret;
+    return GPU_Velocity_Verlet_Step( system, control, data, workspace, lists,
+            out_control, mpi_data );
 }
 
 
-/* uses Berendsen-type coupling for both T and P.
-   All box dimensions are scaled by the same amount,
-   there is no change in the angles between axes. */
 int GPU_Velocity_Verlet_Berendsen_NVT( reax_system* system, control_params* control,
         simulation_data *data, storage *workspace, reax_list **lists,
         output_controls *out_control, mpi_datatypes *mpi_data )
 {
-    int steps, renbr, ret;
-    static int verlet_part1_done = FALSE, gen_nbr_list = FALSE, gpu_copy = FALSE;
-    real dt, lambda;
-
-    ret = SUCCESS;
-    dt = control->dt;
-    steps = data->step - data->prev_steps;
-    renbr = steps % control->reneighbor == 0 ? TRUE : FALSE;
-
-    if ( verlet_part1_done == FALSE ) {
-        Velocity_Verlet_Part1( system, control, dt );
-
-        GPU_Reallocate_Part1( system, control, data, workspace, lists, mpi_data );
-
-        if ( renbr == TRUE ) {
-            Update_Grid( system, control, MPI_COMM_WORLD );
-        }
-
-        /* PUREMD_MGPU_AUTO=1: next candidate of the exchange path (see Velocity_Verlet_NVE) */
-        if ( GPU_Halo_Auto_Step( (out_control->energy_update_freq > 0
-                    && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE ) == TRUE && renbr == FALSE ) {
-            GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
-        }
-
-        GPU_Copy_Atoms_Device_to_Host( system, control );
-        Comm_Atoms( system, control, data, workspace, mpi_data, renbr );
-
-#if defined(GPU_DEVICE_PACK)
-        if ( renbr == TRUE ) {
-            //TODO: remove once Comm_Atoms ported
-            GPU_Copy_MPI_Data_Host_to_Device( control, mpi_data );
-        }
-#else
-        if ( renbr == TRUE ) {
-            GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
-        }
-#endif
-
-        GPU_Init_Block_Sizes( system, control );
-
-        verlet_part1_done = TRUE;
-    }
-
-    GPU_Reallocate_Part2( system, control, data, workspace, lists, mpi_data );
-
-    if ( gpu_copy == FALSE ) {
-        GPU_Copy_Atoms_Host_to_Device( system, control );
-
-        if ( renbr == TRUE ) {
-            GPU_Copy_Grid_Host_to_Device( control, &system->my_grid, &system->d_my_grid );
-        }
-
-        GPU_Reset( system, control, data, workspace, lists, renbr );
-
-        gpu_copy = TRUE;
-    }
-
-    if ( renbr == TRUE && gen_nbr_list == FALSE ) {
-        ret = GPU_Generate_Neighbor_Lists( system, control, data, workspace, lists );
-
-        if ( ret == SUCCESS ) {
-            gen_nbr_list = TRUE;
-        } else {
-            GPU_Estimate_Num_Neighbors( system, control, data );
-        }
-    }
-
-    if ( ret == SUCCESS ) {
-        ret = GPU_Compute_Forces( system, control, data, workspace,
-                lists, out_control, mpi_data );
-    }
-
-    if ( ret == SUCCESS ) {
-        Velocity_Verlet_Part2( system, control, dt );
-
-        /* temperature scaler */
-        GPU_Compute_Kinetic_Energy( system, control, workspace,
-                data, mpi_data->comm_mesh3D );
-
-        lambda = 1.0 + ((dt * 1.0e-12) / control->Tau_T)
-            * (control->T / data->therm.T - 1.0);
-        
-        if ( lambda < MIN_dT ) {
-            lambda = MIN_dT;
-        }
-
-        lambda = SQRT( lambda );
-
-        if ( lambda > MAX_dT ) {
-            lambda = MAX_dT;
-        }
-
-        /* Scale velocities and positions at t+dt */
-        GPU_Scale_Velocities_Berendsen_NVT( system, control, lambda );
-
-        GPU_Compute_Kinetic_Energy( system, control, workspace,
-                data, mpi_data->comm_mesh3D );
-
-        verlet_part1_done = FALSE;
-        gpu_copy = FALSE;
-        gen_nbr_list = FALSE;
-    }
-
-    return ret;
+    return GPU_Velocity_Verlet_Step( system, control, data, workspace, lists,
+            out_control, mpi_data );
 }
 
 
-/* uses Berendsen-type coupling for both T and P.
- * All box dimensions are scaled by the same amount,
- * there is no change in the angles between axes. */
 int GPU_Velocity_Verlet_Berendsen_NPT( reax_system* system, control_params* control,
         simulation_data *data, storage *workspace, reax_list **lists,
         output_controls *out_control, mpi_datatypes *mpi_data )

@@ -1724,7 +1724,11 @@ struct control_params
     int fsai_every;
     /* current decision for the step in progress when reneighbor_disp is set */
     int renbr_now;
-#define IS_RENBR_STEP(c, d) (((c)->reneighbor_disp != 0 && (c)->ensemble == NVE) \
+/* is the step in progress a reneighboring step? NVE, Berendsen NVT and Nose-Hoover
+ * NVT share one step routine on the GPU, which reneighbors by displacement when
+ * reneighbor_disp is set; the NPT step routine reneighbors at a fixed interval */
+#define IS_RENBR_STEP(c, d) (((c)->reneighbor_disp != 0 && ((c)->ensemble == NVE \
+                || (c)->ensemble == bNVT || (c)->ensemble == nhNVT)) \
         ? (c)->renbr_now \
         : ((((d)->step - (d)->prev_steps) % (c)->reneighbor == 0) ? TRUE : FALSE))
     /* far neighbor (Verlet list) interaction cutoff, in Angstroms */
