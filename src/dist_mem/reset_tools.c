@@ -96,11 +96,13 @@ static void Reset_Energies( real * const en )
 
 static void Reset_Temperatures( simulation_data * const data )
 {
+    /* Only the temperature. This function runs at the start of every step. The
+     * variables of the Nose-Hoover thermostat (xi, v_xi, v_xi_old, G_xi) are the
+     * state of the thermostat and carry over from one step to the next: set to
+     * zero here, the thermostat lost in every step what it had built up. They are
+     * set at start (Init_Simulation_Data, Init_Nose_Hoover_Thermostat) or come
+     * from the restart file. */
     data->therm.T = 0.0;
-    data->therm.xi = 0.0;
-    data->therm.v_xi = 0.0;
-    data->therm.v_xi_old = 0.0;
-    data->therm.G_xi = 0.0;
 }
 
 

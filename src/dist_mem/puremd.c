@@ -330,6 +330,12 @@ int simulate( const void * const handle )
         GPU_Compute_Kinetic_Energy( system, control, workspace,
                 data, mpi_data->comm_mesh3D );
 
+        /* force of the Nose-Hoover thermostat at step 0, from the kinetic energy */
+        if ( control->ensemble == nhNVT )
+        {
+            Init_Nose_Hoover_Thermostat( system, control, data );
+        }
+
         Compute_Total_Energy( system, control, data, MPI_COMM_WORLD );
 
         Output_Results( system, control, data, lists, out_control, mpi_data );
@@ -434,6 +440,12 @@ int simulate( const void * const handle )
         }
 
         Compute_Kinetic_Energy( system, data, mpi_data->comm_mesh3D );
+
+        /* force of the Nose-Hoover thermostat at step 0, from the kinetic energy */
+        if ( control->ensemble == nhNVT )
+        {
+            Init_Nose_Hoover_Thermostat( system, control, data );
+        }
 
         Compute_Total_Energy( system, control, data, MPI_COMM_WORLD );
 

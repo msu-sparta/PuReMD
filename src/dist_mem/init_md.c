@@ -276,18 +276,11 @@ void Init_Simulation_Data( reax_system * const system, control_params * const co
         break;
 
     case nhNVT:
-        fprintf( stderr, "[WARNING] Nose-Hoover NVT is still under testing.\n" );
         data->N_f = 3 * system->bigN + 1;
         control->Evolve = &Velocity_Verlet_Nose_Hoover_NVT_Klein;
         control->virial = 0;
-        if ( !control->restart || (control->restart && control->random_vel) )
-        {
-            data->therm.G_xi = control->Tau_T
-                * (2.0 * data->sys_en[E_KIN] - data->N_f * K_B * control->T );
-            data->therm.v_xi = data->therm.G_xi * control->dt;
-            data->therm.v_xi_old = 0;
-            data->therm.xi = 0;
-        }
+        /* the state of the thermostat is set after the switch, its force once the
+         * kinetic energy of step 0 is known (Init_Nose_Hoover_Thermostat) */
         break;
 
     /* Semi-Isotropic NPT */
@@ -338,6 +331,19 @@ void Init_Simulation_Data( reax_system * const system, control_params * const co
               system->my_rank );
         MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
+
+    /* State of the Nose-Hoover thermostat. A new run starts with the thermostat at
+     * rest, and so does a restart that draws new velocities. A Nose-Hoover run that
+     * continues from a restart file keeps the state that Read_Restart_File and
+     * Read_Binary_Restart_File took from the file. The force G_xi is set when the
+     * kinetic energy of step 0 is known (Init_Nose_Hoover_Thermostat). */
+    if ( control->ensemble != nhNVT || !control->restart || control->random_vel )
+    {
+        data->therm.xi = 0.0;
+        data->therm.v_xi = 0.0;
+        data->therm.v_xi_old = 0.0;
+    }
+    data->therm.G_xi = 0.0;
 }
 
 

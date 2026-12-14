@@ -222,6 +222,94 @@ int Velocity_Verlet_Berendsen_NVT( reax_system * const system, control_params * 
  *
  * Reference: Understanding Molecular Simulation, Frenkel and Smit
  *  Academic Press Inc. San Diego, 1996 p. 388-391 */
+/* Nose-Hoover thermostat: equations of motion, in the units of the code
+ * (A, ps, amu; energies in amu A^2 / ps^2):
+ *
+ *   dx/dt    = v
+ *   dv/dt    = F / m - v_xi * v
+ *   dv_xi/dt = G_xi = (2 E_kin - N_f k_B T) / Q
+ *   dxi/dt   = v_xi
+ *
+ * conserved: E_kin + E_pot + Q v_xi^2 / 2 + N_f k_B T xi
+ *
+ * 1 / Q, the inverse of the thermostat mass, comes from the keyword t_mass:
+ * 1 / Q = t_mass * 1e-3 in 1 / (amu A^2). This is the meaning t_mass had for the
+ * Nose-Hoover thermostat in the manual and in the code before 2024 (0.16666 in the
+ * example control files). control->Tau_T holds t_mass in seconds, which is what
+ * the Berendsen thermostat needs; used as 1 / Q, as it was after that change of
+ * units, the thermostat force was smaller by twelve orders of magnitude and the
+ * run was an NVE run.
+ *
+ * The coupling time tau = sqrt(Q / (N_f k_B T)) is the time that codes with a
+ * time-based input ask for (Tdamp of fix nvt in LAMMPS, one thermostat). With a
+ * given t_mass it gets shorter as the system and the temperature grow. */
+real Nose_Hoover_Inv_Mass( control_params const * const control )
+{
+    return control->Tau_T * 1.0e12;
+}
+
+
+/* called once at start, after the kinetic energy of step 0 is known: thermostat
+ * force of step 0 and one line on the coupling.
+ *
+ * G_xi follows from the velocities and the target temperature, so it is computed
+ * here for a restart too and not taken from the restart file (a file written by
+ * an NVE or Berendsen run holds zero). xi, v_xi and v_xi_old of a restart come
+ * from the file (Init_Simulation_Data). */
+void Init_Nose_Hoover_Thermostat( reax_system const * const system,
+        control_params const * const control, simulation_data * const data )
+{
+    real inv_Q, tau;
+
+    inv_Q = Nose_Hoover_Inv_Mass( control );
+
+    /* sys_en[E_KIN] is in kcal/mol */
+    data->therm.G_xi = inv_Q * (2.0 * data->sys_en[E_KIN] / E_CONV
+            - data->N_f * K_B * control->T);
+
+    if ( system->my_rank == MASTER_NODE )
+    {
+        if ( inv_Q > 0.0 && control->T > 0.0 )
+        {
+            /* in fs */
+            tau = 1.0e3 / SQRT( inv_Q * data->N_f * K_B * control->T );
+
+            fprintf( stderr, "[INFO] Nose-Hoover thermostat: t_mass = %g is the inverse of the thermostat mass (times 1000, in 1/(amu A^2)); for this system at %.2f K that is a coupling time of %.2f fs (%.1f steps)\n",
+                    control->Tau_T * 1.0e15, control->T, tau, tau / (control->dt * 1.0e3) );
+
+            if ( tau < 5.0 * control->dt * 1.0e3 )
+            {
+                fprintf( stderr, "[WARNING] Nose-Hoover thermostat: the coupling time is shorter than 5 steps, which the integrator cannot follow accurately. Use a smaller t_mass (the coupling time grows as 1/sqrt(t_mass * atoms * temperature)) or a smaller time step.\n" );
+            }
+        }
+        else
+        {
+            fprintf( stderr, "[WARNING] Nose-Hoover thermostat: t_mass = %g gives no coupling: the run is an NVE run\n",
+                    control->Tau_T * 1.0e15 );
+        }
+    }
+}
+
+
+/* the iteration for the velocity of the thermostat at the end of a step must
+ * converge in a few passes; all ranks see the same numbers and end together */
+void Check_Nose_Hoover_Iteration( reax_system const * const system,
+        simulation_data const * const data, int itr, real v_xi_new, real v_xi_old )
+{
+    if ( !isfinite(v_xi_new) || itr >= 100 )
+    {
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[ERROR] Nose-Hoover thermostat: the iteration for the thermostat velocity did not converge at step %d (pass %d: v_xi = %g, pass before: %g). The coupling is too strong for the time step (smaller t_mass or smaller dt), or the simulation has become unstable. Terminating...\n",
+                    data->step, itr, v_xi_new, v_xi_old );
+            fflush( stderr );
+        }
+        MPI_Barrier( MPI_COMM_WORLD );
+        MPI_Abort( MPI_COMM_WORLD, NUMERIC_BREAKDOWN );
+    }
+}
+
+
 int Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system * const system,
         control_params * const control, simulation_data * const data, storage * const workspace,
         reax_list ** const lists, output_controls * const out_control, mpi_datatypes * const mpi_data )
@@ -249,7 +337,10 @@ int Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system * const system,
         for ( i = 0; i < system->n; i++ ) {
             atom = &system->my_atoms[i];
             inv_m = 1.0 / system->reax_param.sbp[atom->type].mass;
-            rvec_ScaledSum( dx, dt, atom->v, -0.5 * dt_sqr * F_CONV * inv_m, atom->f );
+            /* x(t + dt) = x + dt * v + dt^2 / 2 * (F / m - v_xi * v): the friction
+             * of the thermostat is part of the acceleration */
+            rvec_ScaledSum( dx, dt - 0.5 * dt_sqr * therm->v_xi, atom->v,
+                    -0.5 * dt_sqr * F_CONV * inv_m, atom->f );
             rvec_Add( system->my_atoms[i].x, dx );
             rvec_Copy( atom->f_old, atom->f );
         }
@@ -315,8 +406,11 @@ int Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system * const system,
                     MPI_SUM, mpi_data->comm_mesh3D  );
             Check_MPI_Error( ret_mpi, __FILE__, __LINE__ );
     
-            G_xi_new = control->Tau_T * ( 2.0 * new_ekin - data->N_f * K_B * control->T );
+            G_xi_new = Nose_Hoover_Inv_Mass( control )
+                * ( 2.0 * new_ekin - data->N_f * K_B * control->T );
             v_xi_new = therm->v_xi + 0.5 * dt * ( therm->G_xi + G_xi_new );
+
+            Check_Nose_Hoover_Iteration( system, data, itr, v_xi_new, v_xi_old );
         } while ( FABS(v_xi_new - v_xi_old) > 1e-5 );
 
         therm->v_xi_old = therm->v_xi;

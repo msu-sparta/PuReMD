@@ -21,6 +21,7 @@
 
 #include "../comm_tools.h"
 #include "../grid.h"
+#include "../integrate.h"
 #include "../tool_box.h"
 #include "../vector.h"
 
@@ -74,8 +75,10 @@ GPU_GLOBAL void k_velocity_verlet_part2( reax_atom * const my_atoms,
 }
 
 
+/* scalar1 = dt - dt^2 / 2 * v_xi (the friction of the thermostat is part of the
+ * acceleration in the position update), scalar2 = -dt^2 / 2 * F_CONV */
 GPU_GLOBAL void k_velocity_verlet_nose_hoover_nvt( reax_atom * const my_atoms, 
-        single_body_parameters const * const sbp, real scalar2, real dt, int n )
+        single_body_parameters const * const sbp, real scalar2, real scalar1, int n )
 {
     int i;
     real inv_m;
@@ -92,7 +95,7 @@ GPU_GLOBAL void k_velocity_verlet_nose_hoover_nvt( reax_atom * const my_atoms,
     atom = &my_atoms[i];
     inv_m = 1.0 / sbp[atom->type].mass;
 
-    rvec_ScaledSum( dx, dt, atom->v, scalar2 * inv_m, atom->f );
+    rvec_ScaledSum( dx, scalar1, atom->v, scalar2 * inv_m, atom->f );
     rvec_Add( atom->x, dx );
     rvec_Copy( atom->f_old, atom->f );
 }
@@ -208,12 +211,12 @@ static void Velocity_Verlet_Part2( reax_system * const system,
 
 
 static void Velocity_Verlet_Nose_Hoover_NVT_Part1( reax_system *system,
-        control_params *control, real dt )
+        control_params *control, real dt, real v_xi )
 {
     k_velocity_verlet_nose_hoover_nvt <<< control->blocks_n, control->gpu_block_size,
                                       0, control->gpu_streams[0] >>>
         ( system->d_my_atoms, system->reax_param.d_sbp,
-          -0.5 * SQR(dt) * F_CONV, dt, system->n );
+          -0.5 * SQR(dt) * F_CONV, dt - 0.5 * SQR(dt) * v_xi, system->n );
     hipCheckError( );
 }
 
@@ -2553,7 +2556,7 @@ int GPU_Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system* system,
     renbr = steps % control->reneighbor == 0 ? TRUE : FALSE;
 
     if ( verlet_part1_done == FALSE ) {
-        Velocity_Verlet_Nose_Hoover_NVT_Part1( system, control, dt );
+        Velocity_Verlet_Nose_Hoover_NVT_Part1( system, control, dt, therm->v_xi );
     
         /* Compute xi(t + dt) */
         therm->xi += therm->v_xi * dt + 0.5 * dt_sqr * therm->G_xi;
@@ -2646,8 +2649,12 @@ int GPU_Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system* system,
                     mpi_data->comm_mesh3D  );
             Check_MPI_Error( ret_mpi, __FILE__, __LINE__ );
     
-            G_xi_new = control->Tau_T * ( 2.0 * new_ekin - data->N_f * K_B * control->T );
+            /* 1 / Q from t_mass: see Nose_Hoover_Inv_Mass in ../integrate.c */
+            G_xi_new = Nose_Hoover_Inv_Mass( control )
+                * ( 2.0 * new_ekin - data->N_f * K_B * control->T );
             v_xi_new = therm->v_xi + 0.5 * dt * ( therm->G_xi + G_xi_new );
+
+            Check_Nose_Hoover_Iteration( system, data, itr, v_xi_new, v_xi_old );
         } while ( FABS(v_xi_new - v_xi_old) > 1e-5 );
         therm->v_xi_old = therm->v_xi;
         therm->v_xi = v_xi_new;
