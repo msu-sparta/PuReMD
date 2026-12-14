@@ -164,7 +164,8 @@ int32_t Set_Control_Parameter( const char * const keyword,
         }
     } else if ( strncmp(keyword, "t_mass", MAX_LINE) == 0 ) {
         val = sstrtod( values[0], __FILE__, __LINE__ );
-        /* convert from fs to s */
+        /* coupling time of the thermostat (Berendsen and Nose-Hoover NVT),
+         * converted from fs to s */
         control->Tau_T = val * 1.0e-15;
     } else if ( strncmp(keyword, "t_mode", MAX_LINE) == 0 ) {
         control->T_mode = (uint8_t) sstrtoul( values[0], __FILE__, __LINE__ );
@@ -335,7 +336,9 @@ void Set_Control_Defaults( reax_system * const system,
 
     control->T_init = 0.0;
     control->T_final = 300.0;
-    control->Tau_T = 1.0;
+    /* coupling time of the thermostat: 500 fs, held in s as the value of the
+     * keyword t_mass (it was 1.0, that is 1 s: no thermostat without the keyword) */
+    control->Tau_T = 500.0 * 1.0e-15;
     control->T_mode = 0;
     control->T_rate = 1.0;
     control->T_freq = 1.0;

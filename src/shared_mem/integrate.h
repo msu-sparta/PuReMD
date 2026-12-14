@@ -32,6 +32,9 @@ int32_t Velocity_Verlet_NVE( reax_system *, control_params *, simulation_data *,
 int32_t Velocity_Verlet_Berendsen_NVT( reax_system *, control_params *,
         simulation_data *, static_storage *, reax_list **, output_controls * );
 
+void Init_Nose_Hoover_Thermostat( control_params const * const,
+        simulation_data * const );
+
 int32_t Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system *, control_params *,
         simulation_data *, static_storage *, reax_list **, output_controls * );
 

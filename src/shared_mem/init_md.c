@@ -177,10 +177,15 @@ static void Init_Simulation_Data( reax_system * const system,
     Reset_Pressures( control, data );
     Reset_Energies( data );
 
+    /* the thermostat of a restarted run continues from the state in the restart
+     * file, which is read before this routine (new velocities start it anew);
+     * the thermostat force follows from the kinetic energy below */
+    if ( control->restart == FALSE || control->random_vel == TRUE ) {
+        data->therm.xi = 0.0;
+        data->therm.v_xi = 0.0;
+        data->therm.v_xi_old = 0.0;
+    }
     data->therm.T = 0.0;
-    data->therm.xi = 0.0;
-    data->therm.v_xi = 0.0;
-    data->therm.v_xi_old = 0.0;
     data->therm.G_xi = 0.0;
 
     /* initialize for non-restarted run,
@@ -206,15 +211,8 @@ static void Init_Simulation_Data( reax_system * const system,
     case nhNVT:
         data->N_f = 3.0 * system->N + 1.0;
         *Evolve = &Velocity_Verlet_Nose_Hoover_NVT_Klein;
-
-        if ( control->restart == FALSE
-                || (control->restart == TRUE && control->random_vel == TRUE) ) {
-            data->therm.G_xi = control->Tau_T * (2.0 * data->E_Kin
-                    - data->N_f * K_B / F_CONV * control->T);
-            data->therm.v_xi = data->therm.G_xi * control->dt;
-            data->therm.v_xi_old = 0.0;
-            data->therm.xi = 0.0;
-        }
+        /* the thermostat force of step 0 is set below, once the kinetic
+         * energy is known (Init_Nose_Hoover_Thermostat) */
         break;
 
     /* anisotropic NPT */
@@ -254,6 +252,10 @@ static void Init_Simulation_Data( reax_system * const system,
     }
 
     Compute_Kinetic_Energy( system, data );
+
+    if ( control->ensemble == nhNVT ) {
+        Init_Nose_Hoover_Thermostat( control, data );
+    }
 
     /* init timing info */
     data->timing.start = Get_Time( );

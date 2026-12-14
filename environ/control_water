@@ -34,7 +34,7 @@ cm_solver_pre_app_jacobi_iters    50            ! num. Jacobi iterations used fo
 
 temp_init               0.0                     ! desired initial temperature of the simulated system
 temp_final              300.0                   ! desired final temperature of the simulated system
-t_mass                  0.16666                 ! 0.16666 for Nose-Hoover nvt ! 100.0 for npt! in fs, thermal inertia parameter
+t_mass                  500.0                   ! coupling time of the thermostat in fs (Berendsen and Nose-Hoover NVT, Berendsen NPT; as Tdamp of fix nvt in LAMMPS; about 100 time steps or more)
 t_mode                  0                       ! 0: T-coupling only, 1: step-wise, 2: constant slope
 t_rate                  -100.0                  ! in K
 t_freq                  4.0                     ! in ps

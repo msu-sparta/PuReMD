@@ -1058,7 +1058,7 @@ struct control_params
     real T_final;
     /* current temperature (in K) */
     real T;
-    /* thermostat inertial damping constant (in K / s) */
+    /* coupling time of the thermostat (in s), from the keyword t_mass (in fs) */
     real Tau_T;
     /* control mode for thermostat,
      * 0: none, 1: step-wise, 2: constant slope */
