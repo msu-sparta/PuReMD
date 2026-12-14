@@ -1566,8 +1566,12 @@ static void Init_Bond_Full( reax_system const * const system,
                                 && nbr_pj->d <= control->hbond_cut ) {
                             jhb = sbp_j->p_hbond;
 
+                            /* an entry must fit in the total size of the list and in the
+                             * part of the list set aside for its atom (max_hbonds): past
+                             * that part it would land in the entries of the next atom */
                             if ( ihb == H_ATOM && jhb == H_BONDING_ATOM ) {
-                                if ( num_hbonds < hbonds->total_intrs ) {
+                                if ( num_hbonds < hbonds->total_intrs
+                                        && (uint32_t) ihb_top < Start_Index( i, hbonds ) + system->max_hbonds[i] ) {
                                     hbonds->hbond_list[ihb_top].nbr = j;
                                     hbonds->hbond_list[ihb_top].scl = 1;
                                     hbonds->hbond_list[ihb_top].ptr = nbr_pj;
@@ -1578,7 +1582,8 @@ static void Init_Bond_Full( reax_system const * const system,
                                 }
                             }
                             else if ( ihb == H_BONDING_ATOM && jhb == H_ATOM ) {
-                                if ( num_hbonds < hbonds->total_intrs ) {
+                                if ( num_hbonds < hbonds->total_intrs
+                                        && End_Index( j, hbonds ) < Start_Index( j, hbonds ) + system->max_hbonds[j] ) {
                                     jhb_top = End_Index( j, hbonds );
                                     hbonds->hbond_list[jhb_top].nbr = i;
                                     hbonds->hbond_list[jhb_top].scl = -1;
@@ -1623,7 +1628,11 @@ static void Init_Bond_Full( reax_system const * const system,
                             BO = BO_s + BO_pi + BO_pi2;
 
                             if ( BO >= control->bo_cut ) {
-                                if ( num_bonds < bonds->total_intrs ) {
+                                /* as for the hydrogen bonds: the two entries of a bond must
+                                 * fit in the parts of the list of both atoms (max_bonds) */
+                                if ( num_bonds < bonds->total_intrs
+                                        && btop_i < Start_Index( i, bonds ) + system->max_bonds[i]
+                                        && End_Index( j, bonds ) < Start_Index( j, bonds ) + system->max_bonds[j] ) {
                                     /****** bonds i-j and j-i ******/
                                     ibond = &bonds->bond_list[btop_i];
                                     btop_j = End_Index( j, bonds );
@@ -2168,6 +2177,20 @@ bool Compute_Forces( reax_system * const system, control_params * const control,
     data->timing.init_forces += t_elapsed;
 
     if ( ret != SUCCESS ) {
+        if ( workspace->realloc.bonds == TRUE || workspace->realloc.hbonds == TRUE ) {
+            fprintf( stderr, "[INFO] step %u: %s too small for an atom or in total, sizes estimated again and step computed again\n",
+                    data->step, (workspace->realloc.bonds == TRUE && workspace->realloc.hbonds == TRUE)
+                    ? "bond list and hydrogen-bond list"
+                    : (workspace->realloc.bonds == TRUE ? "bond list" : "hydrogen-bond list") );
+
+            /* the estimate below gives every atom a new share in both lists,
+             * so both lists must get the new total size, not only the one that was full */
+            workspace->realloc.bonds = TRUE;
+            if ( control->hbond_cut > 0.0 && workspace->num_H > 0 ) {
+                workspace->realloc.hbonds = TRUE;
+            }
+        }
+
         Estimate_Storages( system, control, workspace, lists, workspace->realloc.cm,
                workspace->realloc.bonds || workspace->realloc.hbonds );
     }
