@@ -519,8 +519,15 @@ void Setup_Environment( reax_system * const system, control_params * const contr
     Setup_Boundary_Cutoffs( system, control );
     Setup_Process_Grid( system, control );
 
-    /* initialize communicator - 3D mesh with wrap-arounds = 3D torus */
-    ret = MPI_Cart_create( MPI_COMM_WORLD, 3, control->procs_by_dim, periodic, 1,
+    /* initialize communicator - 3D mesh with wrap-arounds = 3D torus
+     *
+     * reorder = 0: every process keeps the rank it has in MPI_COMM_WORLD. The code
+     * uses the two communicators side by side (sums over the ranks are collected on
+     * rank 0 of MPI_COMM_WORLD, and the rank that prints and writes is rank 0 of the
+     * process grid), which is right only if the ranks are the same in both. With
+     * reorder = 1 the MPI library may number the grid differently, and then the
+     * energies were printed by a rank that never received them. */
+    ret = MPI_Cart_create( MPI_COMM_WORLD, 3, control->procs_by_dim, periodic, 0,
             &mpi_data->comm_mesh3D );
     Check_MPI_Error( ret, __FILE__, __LINE__ );
     ret = MPI_Comm_rank( mpi_data->comm_mesh3D, &system->my_rank );
