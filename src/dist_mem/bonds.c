@@ -88,6 +88,12 @@ void Bonds( reax_system * const system, control_params * const control,
                 exp_be12 = EXP( twbp->p_be1 * ( 1.0 - pow_BOs_be2 ) );
                 CEbo = -twbp->De_s * exp_be12
                     * (1.0 - twbp->p_be1 * twbp->p_be2 * pow_BOs_be2);
+                if ( control->reaxff_smooth > 0 && bo_ij->BO_s <= 0.0 )
+                {
+                    /* smooth variants: sigma part clipped at zero (bond_orders.c),
+                     * so no sigma energy and no sigma force */
+                    CEbo = 0.0;
+                }
 
                 /* calculate bond energy */
                 ebond = -twbp->De_s * bo_ij->BO_s * exp_be12

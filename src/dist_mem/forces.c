@@ -1030,7 +1030,7 @@ static void Init_Bond_Half( reax_system *system, control_params *control,
 
                 /* uncorrected bond orders */
                 if ( far_nbr_list->far_nbr_list.d[pj] <= control->bond_cut
-                        && BOp( workspace, bond_list, control->bo_cut,
+                        && BOp( workspace, bond_list, control->bo_cut, control->reaxff_smooth,
                             i, btop_i, far_nbr_list->far_nbr_list.nbr[pj],
                             &far_nbr_list->far_nbr_list.rel_box[pj], far_nbr_list->far_nbr_list.d[pj],
                             &far_nbr_list->far_nbr_list.dvec[pj], far_nbr_list->format,
@@ -1145,7 +1145,7 @@ static void Init_Bond_Full( reax_system *system, control_params *control,
                 twbp = &system->reax_param.tbp[
                     index_tbp(type_i, type_j, system->reax_param.num_atom_types) ];
 
-                if ( BOp( workspace, bond_list, control->bo_cut,
+                if ( BOp( workspace, bond_list, control->bo_cut, control->reaxff_smooth,
                             i, btop_i, far_nbr_list->far_nbr_list.nbr[pj],
                             &far_nbr_list->far_nbr_list.rel_box[pj], far_nbr_list->far_nbr_list.d[pj],
                             &far_nbr_list->far_nbr_list.dvec[pj], far_nbr_list->format,
@@ -1197,7 +1197,7 @@ static void Init_Bond_Full( reax_system *system, control_params *control,
                 twbp = &system->reax_param.tbp[
                     index_tbp(type_i, type_j, system->reax_param.num_atom_types) ];
 
-                if ( BOp( workspace, bond_list, control->bo_cut,
+                if ( BOp( workspace, bond_list, control->bo_cut, control->reaxff_smooth,
                             i, btop_i, far_nbr_list->far_nbr_list.nbr[pj],
                             &far_nbr_list->far_nbr_list.rel_box[pj], far_nbr_list->far_nbr_list.d[pj],
                             &far_nbr_list->far_nbr_list.dvec[pj], far_nbr_list->format,

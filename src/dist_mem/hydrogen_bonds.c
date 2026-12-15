@@ -44,6 +44,8 @@
   #include "reax_vector.h"
 #endif
 
+#include "smooth.h"
+
 
 void Hydrogen_Bonds( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace,
@@ -57,6 +59,7 @@ void Hydrogen_Bonds( reax_system * const system, control_params * const control,
     ivec rel_jk;
     real r_ij, r_jk, theta, cos_theta, sin_xhz4, cos_xhz1, sin_theta2;
     real e_hb, exp_hb2, exp_hb3, CEhb1, CEhb2, CEhb3;
+    real S_bo, dS_bo, S_r, dS_r, hb_rcut;
     rvec dcos_theta_di, dcos_theta_dj, dcos_theta_dk;
     rvec dvec_jk, force, ext_press;
     hbond_parameters *hbp;
@@ -70,6 +73,8 @@ void Hydrogen_Bonds( reax_system * const system, control_params * const control,
 
     hblist = NULL;
     hblist_size = 0;
+    /* cutoff of the hydrogen bond list (see Init_Forces) */
+    hb_rcut = MIN( control->nonb_cut, control->hbond_cut );
     far_nbr_list = lists[FAR_NBRS];
     bond_list = lists[BONDS];
     hbond_list = lists[HBONDS];
@@ -163,12 +168,26 @@ void Hydrogen_Bonds( reax_system * const system, control_params * const control,
                                     + r_jk / hbp->r0_hb - 2.0 ) );
 
                         e_hb = hbp->p_hb1 * (1.0 - exp_hb2) * exp_hb3 * sin_xhz4;
-                        data->my_en[E_HB] += e_hb;
 
                         CEhb1 = hbp->p_hb1 * hbp->p_hb2 * exp_hb2 * exp_hb3 * sin_xhz4;
                         CEhb2 = -0.5 * hbp->p_hb1 * (1.0 - exp_hb2) * exp_hb3 * cos_xhz1;
                         CEhb3 = hbp->p_hb3 * e_hb * (hbp->r0_hb / SQR( r_jk )
                                 + -1.0 / hbp->r0_hb);
+
+                        /* smooth variants: times S(BO_ij), rising from 0.01 to 0.04,
+                         * and S(r_jk), falling from 0.9 hbond_cut to hbond_cut
+                         * (Furman and Wales 2019) */
+                        if ( control->reaxff_smooth > 0 )
+                        {
+                            S_bo = Smooth_BO_Taper( bo_ij->BO, HB_THRESHOLD, &dS_bo );
+                            S_r = Smooth_R_Taper( r_jk, hb_rcut, &dS_r );
+                            CEhb1 = CEhb1 * S_bo * S_r + e_hb * dS_bo * S_r;
+                            CEhb2 *= S_bo * S_r;
+                            CEhb3 = CEhb3 * S_bo * S_r + e_hb * S_bo * dS_r;
+                            e_hb *= S_bo * S_r;
+                        }
+
+                        data->my_en[E_HB] += e_hb;
 
                         /* hydrogen bond forces */
                         /* dbo term */

@@ -35,7 +35,7 @@ void Add_dBond_to_Forces( int, int, reax_system*, simulation_data*,
 void Add_dBond_to_Forces_NPT( int, int, reax_system*, simulation_data*,
         storage*, reax_list** );
 
-int BOp( storage * const, reax_list * const, real, int, int, int,
+int BOp( storage * const, reax_list * const, real, int, int, int, int,
         ivec * const, real, rvec * const, int,
         single_body_parameters const * const, single_body_parameters const * const,
         two_body_parameters const * const );

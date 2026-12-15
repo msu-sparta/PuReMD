@@ -275,6 +275,7 @@ bin_puremd_mpi_SOURCES = src/dist_mem/allocate.c \
 			 src/dist_mem/reset_tools.h \
 			 src/dist_mem/restart.c \
 			 src/dist_mem/restart.h \
+			 src/dist_mem/smooth.h \
 			 src/dist_mem/system_props.c \
 			 src/dist_mem/system_props.h \
 			 src/dist_mem/tool_box.c \
@@ -359,6 +360,7 @@ bin_puremd_mpi_cuda_SOURCES = src/dist_mem/allocate.c \
 			      src/dist_mem/reset_tools.h \
 			      src/dist_mem/restart.c \
 			      src/dist_mem/restart.h \
+			      src/dist_mem/smooth.h \
 			      src/dist_mem/system_props.c \
 			      src/dist_mem/system_props.h \
 			      src/dist_mem/tool_box.c \
@@ -500,6 +502,7 @@ bin_puremd_mpi_hip_SOURCES = src/dist_mem/allocate.c \
 			     src/dist_mem/reset_tools.h \
 			     src/dist_mem/restart.c \
 			     src/dist_mem/restart.h \
+			     src/dist_mem/smooth.h \
 			     src/dist_mem/system_props.c \
 			     src/dist_mem/system_props.h \
 			     src/dist_mem/tool_box.c \

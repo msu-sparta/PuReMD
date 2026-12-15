@@ -48,6 +48,7 @@ void Atom_Energy( reax_system * const system, control_params * const control,
     int i, j, pj, type_i, type_j;
     real Delta_lpcorr, dfvl;
     real e_lp, expvd2, inv_expvd2, dElp, CElp, DlpVi;
+    real const *dlp;
     real e_lph, Di, vov3, deahu2dbo, deahu2dsbo;
     real e_ov, CEover1, CEover2, CEover3, CEover4;
     real exp_ovun1, exp_ovun2, sum_ovun1, sum_ovun2;
@@ -70,6 +71,12 @@ void Atom_Energy( reax_system * const system, control_params * const control,
     p_ovun6 = system->reax_param.gp.l[6];
     p_ovun7 = system->reax_param.gp.l[8];
     p_ovun8 = system->reax_param.gp.l[9];
+    /* derivative of the lone-pair correction used in the over/under-coordination
+     * terms: canonical ReaxFF (Fortran, LAMMPS, PuReMD) uses dDelta_lp of the
+     * neighbor although atoms heavier than 21 amu use a constant Delta_lp_temp;
+     * the smooth variants use the matching derivative dDelta_lp_temp (zero for
+     * those atoms), which makes the forces the exact gradient of the energy */
+    dlp = (control->reaxff_smooth > 0) ? workspace->dDelta_lp_temp : workspace->dDelta_lp;
 
     for ( i = 0; i < system->n; ++i )
     {
@@ -203,7 +210,7 @@ void Atom_Energy( reax_system * const system, control_params * const control,
         CEover2 = sum_ovun1 * DlpVi * inv_exp_ovun2 * (1.0 - Delta_lpcorr
                 * ( DlpVi + p_ovun2 * exp_ovun2 * inv_exp_ovun2 ));
 
-        CEover3 = CEover2 * (1.0 - dfvl * workspace->dDelta_lp[i] * inv_exp_ovun1 );
+        CEover3 = CEover2 * (1.0 - dfvl * dlp[i] * inv_exp_ovun1 );
 
         CEover4 = CEover2 * (dfvl * workspace->Delta_lp_temp[i])
             * p_ovun4 * exp_ovun1 * SQR(inv_exp_ovun1);
@@ -224,7 +231,7 @@ void Atom_Energy( reax_system * const system, control_params * const control,
         CEunder1 = inv_exp_ovun2n * ( p_ovun5 * p_ovun6 * exp_ovun6 * inv_exp_ovun8
                 + p_ovun2 * e_un * exp_ovun2n );
         CEunder2 = -e_un * p_ovun8 * exp_ovun8 * inv_exp_ovun8;
-        CEunder3 = CEunder1 * (1.0 - dfvl * workspace->dDelta_lp[i] * inv_exp_ovun1);
+        CEunder3 = CEunder1 * (1.0 - dfvl * dlp[i] * inv_exp_ovun1);
         CEunder4 = CEunder1 * (dfvl * workspace->Delta_lp_temp[i])
             * p_ovun4 * exp_ovun1 * SQR(inv_exp_ovun1) + CEunder2;
 
@@ -246,14 +253,14 @@ void Atom_Energy( reax_system * const system, control_params * const control,
                         system->reax_param.num_atom_types) ];
 
             bo_ij->Cdbo += CEover1 * twbp->p_ovun1 * twbp->De_s;// OvCoor-1st
-            workspace->CdDelta[j] += CEover4 * (1.0 - dfvl * workspace->dDelta_lp[j])
+            workspace->CdDelta[j] += CEover4 * (1.0 - dfvl * dlp[j])
                 * (bo_ij->BO_pi + bo_ij->BO_pi2); // OvCoor-3a
             bo_ij->Cdbopi += CEover4 * (workspace->Delta[j] - dfvl
                     * workspace->Delta_lp_temp[j]); // OvCoor-3b
             bo_ij->Cdbopi2 += CEover4 * (workspace->Delta[j] - dfvl
                     * workspace->Delta_lp_temp[j]); // OvCoor-3b
 
-            workspace->CdDelta[j] += CEunder4 * (1.0 - dfvl * workspace->dDelta_lp[j])
+            workspace->CdDelta[j] += CEunder4 * (1.0 - dfvl * dlp[j])
                 * (bo_ij->BO_pi + bo_ij->BO_pi2);   // UnCoor - 2a
             bo_ij->Cdbopi += CEunder4 * (workspace->Delta[j] - dfvl
                     * workspace->Delta_lp_temp[j]); // UnCoor-2b
@@ -264,18 +271,18 @@ void Atom_Energy( reax_system * const system, control_params * const control,
             /*    fprintf( out_control->eov, "%6d%12.6f\n",
                        workspace->reverse_map[j],
                        // CEover1 * twbp->p_ovun1 * twbp->De_s, CEover3,
-                       CEover4 * (1.0 - workspace->dDelta_lp[j]) *
+                       CEover4 * (1.0 - dlp[j]) *
                        (bo_ij->BO_pi + bo_ij->BO_pi2)
             *///           /*CEover4 * (workspace->Delta[j]-workspace->Delta_lp[j])*/);
 //    fprintf( out_control->eov, "%6d%12.6f\n",
 //    fprintf( out_control->eov, "%6d%24.15e\n",
 //         system->my_atoms[j].orig_id,
             // CEover1 * twbp->p_ovun1 * twbp->De_s, CEover3,
-//         CEover4 * (1.0 - workspace->dDelta_lp[j]) *
+//         CEover4 * (1.0 - dlp[j]) *
 //         (bo_ij->BO_pi + bo_ij->BO_pi2)
 //         /*CEover4 * (workspace->Delta[j]-workspace->Delta_lp[j])*/);
 
-            // CEunder4 * (1.0 - workspace->dDelta_lp[j]) *
+            // CEunder4 * (1.0 - dlp[j]) *
             // (bo_ij->BO_pi + bo_ij->BO_pi2),
             // CEunder4 * (workspace->Delta[j] - workspace->Delta_lp[j]) );
 #endif
@@ -285,7 +292,7 @@ void Atom_Energy( reax_system * const system, control_params * const control,
                      workspace->f_ov ); // OvCoor - 1st term
 
             Add_dDelta( system, lists, j,
-                        CEover4 * (1.0 - dfvl * workspace->dDelta_lp[j]) *
+                        CEover4 * (1.0 - dfvl * dlp[j]) *
                         (bo_ij->BO_pi + bo_ij->BO_pi2),
                         workspace->f_ov );   // OvCoor - 3a
 
@@ -297,7 +304,7 @@ void Atom_Energy( reax_system * const system, control_params * const control,
                            workspace->f_ov, workspace->f_ov ); // OvCoor - 3b
 
             Add_dDelta( system, lists, j,
-                        CEunder4 * (1.0 - dfvl * workspace->dDelta_lp[j]) *
+                        CEunder4 * (1.0 - dfvl * dlp[j]) *
                         (bo_ij->BO_pi + bo_ij->BO_pi2),
                         workspace->f_un ); // UnCoor - 2a
 

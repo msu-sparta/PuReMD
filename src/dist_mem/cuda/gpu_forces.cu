@@ -1279,7 +1279,7 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_tab( reax_atom * const my_atoms,
 GPU_GLOBAL void k_init_bonds( reax_atom * const my_atoms,
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         real * const total_bond_order, rvec * const dDeltap_self,
-        real cutoff1, real cutoff2, real bo_cut,
+        real cutoff1, real cutoff2, real bo_cut, int smooth,
         reax_list far_nbr_list, reax_list bond_list, int n, int N,
         int num_atom_types, int * const max_bonds, int * const realloc )
 {
@@ -1353,7 +1353,7 @@ GPU_GLOBAL void k_init_bonds( reax_atom * const my_atoms,
 
             if ( BO >= bo_cut ) {
                 /* compute and append bond info to list */
-                GPU_Compute_BOp( bond_list, bo_cut, i, btop_i,
+                GPU_Compute_BOp( bond_list, bo_cut, smooth, i, btop_i,
                         far_nbr_list.far_nbr_list.nbr[pj],
                         C12, C34, C56, BO_s, BO_pi, BO_pi2, BO,
                         &far_nbr_list.far_nbr_list.rel_box[pj],
@@ -1394,7 +1394,7 @@ GPU_GLOBAL void k_init_bonds( reax_atom * const my_atoms,
 GPU_GLOBAL void k_init_bonds_opt( reax_atom * const my_atoms,
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         real * const total_bond_order, rvec * const dDeltap_self,
-        real cutoff1, real cutoff2, real bo_cut,
+        real cutoff1, real cutoff2, real bo_cut, int smooth,
         reax_list far_nbr_list, reax_list bond_list, int n, int N,
         int num_atom_types, int * const max_bonds, int * const realloc )
 {
@@ -1486,7 +1486,7 @@ GPU_GLOBAL void k_init_bonds_opt( reax_atom * const my_atoms,
 
         if ( flag == TRUE && btop_i + offset < b_cap ) {
             /* compute and append bond info to list */
-            GPU_Compute_BOp( bond_list, bo_cut, i, btop_i + offset,
+            GPU_Compute_BOp( bond_list, bo_cut, smooth, i, btop_i + offset,
                     far_nbr_list.far_nbr_list.nbr[pj],
                     C12, C34, C56, BO_s, BO_pi, BO_pi2, BO,
                     &far_nbr_list.far_nbr_list.rel_box[pj],
@@ -1722,7 +1722,7 @@ GPU_GLOBAL void k_build_bond_cand( reax_atom const * const my_atoms,
 GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_cand_pack( reax_atom * const my_atoms,
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         real * const total_bond_order, rvec * const dDeltap_self,
-        real cutoff1, real cutoff2, real bo_cut,
+        real cutoff1, real cutoff2, real bo_cut, int smooth,
         reax_list far_nbr_list, reax_list bond_list, int n, int N,
         int num_atom_types, int * const max_bonds, int * const realloc,
         int const * const cand, int const * const cand_end,
@@ -1832,7 +1832,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
 
         if ( flag == TRUE && btop_i + offset < b_cap ) {
             /* compute and append bond info to list */
-            GPU_Compute_BOp( bond_list, bo_cut, i, btop_i + offset,
+            GPU_Compute_BOp( bond_list, bo_cut, smooth, i, btop_i + offset,
                     j,
                     C12, C34, C56, BO_s, BO_pi, BO_pi2, BO,
                     &far_nbr_list.far_nbr_list.rel_box[pj],
@@ -3403,7 +3403,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
 //            ( system->d_my_atoms, system->reax_param.d_sbp,
 //              system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
 //              workspace->d_workspace->dDeltap_self, MIN( control->nonb_cut, control->bond_cut ),
-//              control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
+//              control->bond_cut, control->bo_cut, control->reaxff_smooth, *(lists[FAR_NBRS]), *(lists[BONDS]),
 //              system->n, system->N, system->reax_param.num_atom_types,
 //              system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS] );
 //        cudaCheckError( );
@@ -3575,7 +3575,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 ( system->d_my_atoms, system->reax_param.d_sbp,
                   system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
                   workspace->d_workspace->dDeltap_self, MIN( control->nonb_cut, control->bond_cut ),
-                  control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
+                  control->bond_cut, control->bo_cut, control->reaxff_smooth, *(lists[FAR_NBRS]), *(lists[BONDS]),
                   system->n, system->N, system->reax_param.num_atom_types,
                   system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS],
                   d_bond_cand,
@@ -3593,7 +3593,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 ( system->d_my_atoms, system->reax_param.d_sbp,
                   system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
                   workspace->d_workspace->dDeltap_self, MIN( control->nonb_cut, control->bond_cut ),
-                  control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
+                  control->bond_cut, control->bo_cut, control->reaxff_smooth, *(lists[FAR_NBRS]), *(lists[BONDS]),
                   system->n, system->N, system->reax_param.num_atom_types,
                   system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS] );
             cudaCheckError( );
@@ -4120,7 +4120,7 @@ int GPU_Init_Forces_No_Charges( reax_system * const system, control_params * con
 //            ( system->d_my_atoms, system->reax_param.d_sbp,
 //              system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
 //              workspace->d_workspace->dDeltap_self, MIN( control->nonb_cut, control->bond_cut ),
-//              control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
+//              control->bond_cut, control->bo_cut, control->reaxff_smooth, *(lists[FAR_NBRS]), *(lists[BONDS]),
 //              system->n, system->N, system->reax_param.num_atom_types,
 //              system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS] );
 
@@ -4130,7 +4130,7 @@ int GPU_Init_Forces_No_Charges( reax_system * const system, control_params * con
             ( system->d_my_atoms, system->reax_param.d_sbp,
               system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
               workspace->d_workspace->dDeltap_self, MIN( control->nonb_cut, control->bond_cut ),
-              control->bond_cut, control->bo_cut, *(lists[FAR_NBRS]), *(lists[BONDS]),
+              control->bond_cut, control->bo_cut, control->reaxff_smooth, *(lists[FAR_NBRS]), *(lists[BONDS]),
               system->n, system->N, system->reax_param.num_atom_types,
               system->d_max_bonds, &workspace->d_workspace->realloc[RE_BONDS] );
         cudaCheckError( );

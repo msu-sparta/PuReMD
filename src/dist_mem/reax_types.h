@@ -1762,6 +1762,11 @@ struct control_params
     real bo_cut;
     /* three body interaction cutoff, as supplied by control file, in Angstroms */
     real thb_cut;
+    /* energy conserving ReaxFF variant (control keyword reaxff_smooth, see smooth.h):
+     * 0 = canonical ReaxFF (default), 1 = tapered bond orders and bonded terms
+     * (Furman and Wales 2019), 2 = 1 plus the lone pair, SBO2 and torsion
+     * functions of Furman and Wales 2020 */
+    int reaxff_smooth;
 
     /* flag to control if force computations are tablulated */
     int tabulate;

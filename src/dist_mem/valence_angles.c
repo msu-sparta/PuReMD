@@ -40,6 +40,8 @@
   #include "reax_vector.h"
 #endif
 
+#include "smooth.h"
+
 
 /* calculates the theta angle between atom triplet i-j-k */
 void Calculate_Theta( const rvec dvec_ji, real d_ji, rvec dvec_jk, real d_jk,
@@ -120,6 +122,7 @@ void Valence_Angles( reax_system * const system, control_params * const control,
     real f7_ij, f7_jk, f8_Dj, f9_Dj;
     real Ctheta_0, theta_0, theta_00, theta, cos_theta, sin_theta;
     real BOA_ij, BOA_jk;
+    real S_ij, dS_ij, S_jk, dS_jk, T, e_sum;
     rvec force, ext_press;
     //rtensor temp_rtensor, total_rtensor;
     three_body_header *thbh;
@@ -195,7 +198,12 @@ void Valence_Angles( reax_system * const system, control_params * const control,
             SBO = SBOp + (1.0 - prod_SBO) * (-workspace->Delta_boc[j] - p_val8 * vlpadj);
             dSBO1 = -8.0 * prod_SBO * ( workspace->Delta_boc[j] + p_val8 * vlpadj );
 
-            if ( SBO <= 0.0 )
+            if ( control->reaxff_smooth >= REAXFF_SMOOTH_TAPER_2020 )
+            {
+                /* fifth order switch of the 2020 paper */
+                SBO2 = Smooth_SBO2( SBO, &CSBO2 );
+            }
+            else if ( SBO <= 0.0 )
             {
                 SBO2 = 0.0;
                 CSBO2 = 0.0;
@@ -233,6 +241,12 @@ void Valence_Angles( reax_system * const system, control_params * const control,
                 {
                     bo_ij = &pbond_ij->bo_data;
                     BOA_ij = bo_ij->BO - control->thb_cut;
+                    S_ij = 1.0;
+                    dS_ij = 0.0;
+                    if ( control->reaxff_smooth > 0 )
+                    {
+                        S_ij = Smooth_BO_Taper( bo_ij->BO, control->thb_cut, &dS_ij );
+                    }
 
                     if ( BOA_ij >= 0.0 && (j < system->n || pbond_ij->nbr < system->n) )
                     {
@@ -306,7 +320,8 @@ void Valence_Angles( reax_system * const system, control_params * const control,
 
                             /* Fortran ReaxFF code hard-codes the constant below
                              * as of 2019-02-27, so use that for now */
-                            if ( j >= system->n || BOA_jk < 0.0 || (bo_ij->BO * bo_jk->BO) < 0.00001 )
+                            if ( j >= system->n || BOA_jk < 0.0
+                                    || (control->reaxff_smooth == 0 && (bo_ij->BO * bo_jk->BO) < 0.00001) )
 //                            if ( j < system->n || BOA_jk < 0.0 || (bo_ij->BO * bo_jk->BO) < SQR(control->thb_cut) )
                             {
                                 continue;
@@ -314,6 +329,17 @@ void Valence_Angles( reax_system * const system, control_params * const control,
 
                             thbh = &system->reax_param.thbp[
                                 index_thbp(type_i, type_j, type_k, system->reax_param.num_atom_types) ];
+
+                            /* smooth variants: the angle, penalty and coalition terms are
+                             * multiplied by S(BO_ij) S(BO_jk), S rising from thb_cut to
+                             * 4 thb_cut (Furman and Wales 2019) */
+                            S_jk = 1.0;
+                            dS_jk = 0.0;
+                            if ( control->reaxff_smooth > 0 )
+                            {
+                                S_jk = Smooth_BO_Taper( bo_jk->BO, control->thb_cut, &dS_jk );
+                            }
+                            T = S_ij * S_jk;
 
                             for ( cnt = 0; cnt < thbh->cnt; ++cnt )
                             {
@@ -378,7 +404,6 @@ void Valence_Angles( reax_system * const system, control_params * const control,
                                 CEval8 = CEval4 / sin_theta;
 
                                 e_ang = f7_ij * f7_jk * f8_Dj * expval12theta;
-                                data->my_en[E_ANG] += e_ang;
 
                                 /* calculate penalty for double bonds in valency angles */
                                 p_pen1 = thbp->p_pen1;
@@ -394,7 +419,6 @@ void Valence_Angles( reax_system * const system, control_params * const control,
                                             + p_pen4 * exp_pen4 )) / SQR( trm_pen34 );
 
                                 e_pen = p_pen1 * f9_Dj * exp_pen2ij * exp_pen2jk;
-                                data->my_en[E_PEN] += e_pen;
 
                                 CEpen1 = e_pen * Cf9j / f9_Dj;
                                 temp = -2.0 * p_pen2 * e_pen;
@@ -411,13 +435,43 @@ void Valence_Angles( reax_system * const system, control_params * const control,
                                     * EXP( -p_coa3 * SQR(workspace->total_bond_order[i] - BOA_ij) )
                                     * EXP( -p_coa3 * SQR(workspace->total_bond_order[k] - BOA_jk) )
                                     / (1.0 + exp_coa2);
-                                data->my_en[E_COA] += e_coa;
 
                                 CEcoa1 = -2.0 * p_coa4 * (BOA_ij - 1.5) * e_coa;
                                 CEcoa2 = -2.0 * p_coa4 * (BOA_jk - 1.5) * e_coa;
                                 CEcoa3 = -p_coa2 * exp_coa2 * e_coa / (1.0 + exp_coa2);
                                 CEcoa4 = -2.0 * p_coa3 * (workspace->total_bond_order[i] - BOA_ij) * e_coa;
                                 CEcoa5 = -2.0 * p_coa3 * (workspace->total_bond_order[k] - BOA_jk) * e_coa;
+
+                                if ( control->reaxff_smooth > 0 )
+                                {
+                                    e_sum = e_ang + e_pen + e_coa;
+                                    e_ang *= T;
+                                    e_pen *= T;
+                                    e_coa *= T;
+                                    CEval1 *= T;
+                                    CEval2 *= T;
+                                    CEval3 *= T;
+                                    CEval4 *= T;
+                                    CEval5 *= T;
+                                    CEval6 *= T;
+                                    CEval7 *= T;
+                                    CEval8 *= T;
+                                    CEpen1 *= T;
+                                    CEpen2 *= T;
+                                    CEpen3 *= T;
+                                    CEcoa1 *= T;
+                                    CEcoa2 *= T;
+                                    CEcoa3 *= T;
+                                    CEcoa4 *= T;
+                                    CEcoa5 *= T;
+                                    /* derivative of the taper */
+                                    bo_ij->Cdbo += e_sum * dS_ij * S_jk;
+                                    bo_jk->Cdbo += e_sum * S_ij * dS_jk;
+                                }
+
+                                data->my_en[E_ANG] += e_ang;
+                                data->my_en[E_PEN] += e_pen;
+                                data->my_en[E_COA] += e_coa;
 
                                 /* calculate force contributions */
                                 bo_ij->Cdbo += CEval1 + CEpen2 + (CEcoa1 - CEcoa4);

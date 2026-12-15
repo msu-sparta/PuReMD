@@ -37,6 +37,7 @@
 #endif
 
 #include "index_utils.h"
+#include "smooth.h"
 
 
 static inline real Cf45( real p1, real p2 )
@@ -568,15 +569,20 @@ static inline void Copy_Bond_Order_Data( bond_order_data *dest, bond_order_data 
 /* Compute the bond order term between atoms i and j,
  * and if this term exceeds the cutoff bo_cut, then adds
  * BOTH atoms the bonds list (i.e., compute term once
- * and copy to avoid redundant computation) */
-int BOp( storage * const workspace, reax_list * const bonds, real bo_cut,
+ * and copy to avoid redundant computation).
+ *
+ * smooth > 0 (control keyword reaxff_smooth): the uncorrected bond order
+ * BO' - bo_cut and its sigma, pi and pi-pi parts are multiplied by the seventh order
+ * switch S(BO') that rises from 0 at bo_cut to 1 at 4 bo_cut (Furman and Wales 2019);
+ * the stored derivatives are those of the tapered values */
+int BOp( storage * const workspace, reax_list * const bonds, real bo_cut, int smooth,
          int i, int btop_i, int j, ivec * const rel_box, real d, rvec * const dvec,
          int far_nbr_list_format, single_body_parameters const * const sbp_i,
          single_body_parameters const * const sbp_j, two_body_parameters const * const twbp )
 {
     real r2, C12, C34, C56;
     real Cln_BOp_s, Cln_BOp_pi, Cln_BOp_pi2;
-    real BO, BO_s, BO_pi, BO_pi2;
+    real BO, BO_s, BO_pi, BO_pi2, S, dS;
     bond_data *ibond, *jbond;
     bond_order_data *bo_ij, *bo_ji;
     int btop_j;
@@ -640,17 +646,9 @@ int BOp( storage * const workspace, reax_list * const bonds, real bo_cut,
         jbond->sym_index = btop_i;
 
         Set_End_Index( j, btop_j + 1, bonds );
-        
+
         bo_ij = &ibond->bo_data;
-        bo_ij->BO = BO;
-        bo_ij->BO_s = BO_s;
-        bo_ij->BO_pi = BO_pi;
-        bo_ij->BO_pi2 = BO_pi2;
         bo_ji = &jbond->bo_data;
-        bo_ji->BO = BO;
-        bo_ji->BO_s = BO_s;
-        bo_ji->BO_pi = BO_pi;
-        bo_ji->BO_pi2 = BO_pi2;
 
         /* Bond Order page2-3, derivative of total bond order prime */
         Cln_BOp_s = twbp->p_bo2 * C12 / r2;
@@ -659,33 +657,62 @@ int BOp( storage * const workspace, reax_list * const bonds, real bo_cut,
 
         /* Only dln_BOp_xx wrt. dr_i is stored here, note that
          * dln_BOp_xx/dr_i = -dln_BOp_xx/dr_j and all others are 0 */
-        rvec_Scale( bo_ij->dln_BOp_s, -1.0 * bo_ij->BO_s * Cln_BOp_s, ibond->dvec );
-        rvec_Scale( bo_ij->dln_BOp_pi, -1.0 * bo_ij->BO_pi * Cln_BOp_pi, ibond->dvec );
-        rvec_Scale( bo_ij->dln_BOp_pi2, -1.0 * bo_ij->BO_pi2 * Cln_BOp_pi2, ibond->dvec );
-        rvec_Scale( bo_ji->dln_BOp_s, -1.0, bo_ij->dln_BOp_s );
-        rvec_Scale( bo_ji->dln_BOp_pi, -1.0, bo_ij->dln_BOp_pi );
-        rvec_Scale( bo_ji->dln_BOp_pi2, -1.0, bo_ij->dln_BOp_pi2 );
+        rvec_Scale( bo_ij->dln_BOp_s, -1.0 * BO_s * Cln_BOp_s, ibond->dvec );
+        rvec_Scale( bo_ij->dln_BOp_pi, -1.0 * BO_pi * Cln_BOp_pi, ibond->dvec );
+        rvec_Scale( bo_ij->dln_BOp_pi2, -1.0 * BO_pi2 * Cln_BOp_pi2, ibond->dvec );
 
         /* Only dBOp wrt. dr_i is stored here, note that
          * dBOp/dr_i = -dBOp/dr_j and all others are 0 */
-        rvec_Scale( bo_ij->dBOp, -1.0 * (bo_ij->BO_s * Cln_BOp_s 
-                    + bo_ij->BO_pi * Cln_BOp_pi 
-                    + bo_ij->BO_pi2 * Cln_BOp_pi2), ibond->dvec );
+        rvec_Scale( bo_ij->dBOp, -1.0 * (BO_s * Cln_BOp_s
+                    + BO_pi * Cln_BOp_pi + BO_pi2 * Cln_BOp_pi2), ibond->dvec );
+
+        if ( smooth > 0 )
+        {
+            S = Smooth_BO_Taper( BO, bo_cut, &dS );
+
+            /* d[S (x - c)] = S dx + S' (x - c) dBO' for each part x */
+            rvec_Scale( bo_ij->dln_BOp_s, S, bo_ij->dln_BOp_s );
+            rvec_ScaledAdd( bo_ij->dln_BOp_s, dS * (BO_s - bo_cut), bo_ij->dBOp );
+            rvec_Scale( bo_ij->dln_BOp_pi, S, bo_ij->dln_BOp_pi );
+            rvec_ScaledAdd( bo_ij->dln_BOp_pi, dS * BO_pi, bo_ij->dBOp );
+            rvec_Scale( bo_ij->dln_BOp_pi2, S, bo_ij->dln_BOp_pi2 );
+            rvec_ScaledAdd( bo_ij->dln_BOp_pi2, dS * BO_pi2, bo_ij->dBOp );
+            rvec_Scale( bo_ij->dBOp, S + dS * (BO - bo_cut), bo_ij->dBOp );
+
+            BO = S * (BO - bo_cut);
+            BO_s = S * (BO_s - bo_cut);
+            BO_pi *= S;
+            BO_pi2 *= S;
+        }
+        else
+        {
+            BO -= bo_cut;
+            BO_s -= bo_cut;
+        }
+
+        rvec_Scale( bo_ji->dln_BOp_s, -1.0, bo_ij->dln_BOp_s );
+        rvec_Scale( bo_ji->dln_BOp_pi, -1.0, bo_ij->dln_BOp_pi );
+        rvec_Scale( bo_ji->dln_BOp_pi2, -1.0, bo_ij->dln_BOp_pi2 );
         rvec_Scale( bo_ji->dBOp, -1.0, bo_ij->dBOp );
 
         rvec_Add( workspace->dDeltap_self[i], bo_ij->dBOp );
         rvec_Add( workspace->dDeltap_self[j], bo_ji->dBOp );
 
-        bo_ij->BO_s -= bo_cut;
-        bo_ij->BO -= bo_cut;
+        bo_ij->BO = BO;
+        bo_ij->BO_s = BO_s;
+        bo_ij->BO_pi = BO_pi;
+        bo_ij->BO_pi2 = BO_pi2;
+        bo_ji->BO = BO;
+        bo_ji->BO_s = BO_s;
+        bo_ji->BO_pi = BO_pi;
+        bo_ji->BO_pi2 = BO_pi2;
+
         /* currently total_BOp */
-        workspace->total_bond_order[i] += bo_ij->BO;
+        workspace->total_bond_order[i] += BO;
+        workspace->total_bond_order[j] += BO;
         bo_ij->Cdbo = 0.0;
         bo_ij->Cdbopi = 0.0;
         bo_ij->Cdbopi2 = 0.0;
-        bo_ji->BO_s -= bo_cut;
-        bo_ji->BO -= bo_cut;
-        workspace->total_bond_order[j] += bo_ji->BO; //currently total_BOp
         bo_ji->Cdbo = 0.0;
         bo_ji->Cdbopi = 0.0;
         bo_ji->Cdbopi2 = 0.0;
@@ -1084,22 +1111,31 @@ void BO( reax_system *system, control_params *control,
 #endif
                 }
 
-                /* neglect weak bonds */
-                if ( bo_ij->BO < 1.0e-10 )
+                if ( control->reaxff_smooth == 0 )
                 {
-                    bo_ij->BO = 0.0;
+                    /* neglect weak bonds */
+                    if ( bo_ij->BO < 1.0e-10 )
+                    {
+                        bo_ij->BO = 0.0;
+                    }
+                    if ( bo_ij->BO_s < 1.0e-10 )
+                    {
+                        bo_ij->BO_s = 0.0;
+                    }
+                    if ( bo_ij->BO_pi < 1.0e-10 )
+                    {
+                        bo_ij->BO_pi = 0.0;
+                    }
+                    if ( bo_ij->BO_pi2 < 1.0e-10 )
+                    {
+                        bo_ij->BO_pi2 = 0.0;
+                    }
                 }
-                if ( bo_ij->BO_s < 1.0e-10 )
+                else if ( bo_ij->BO_s < 0.0 )
                 {
+                    /* smooth variants: no thresholds (Furman and Wales 2019);
+                     * the sigma part is kept non-negative for the bond energy */
                     bo_ij->BO_s = 0.0;
-                }
-                if ( bo_ij->BO_pi < 1.0e-10 )
-                {
-                    bo_ij->BO_pi = 0.0;
-                }
-                if ( bo_ij->BO_pi2 < 1.0e-10 )
-                {
-                    bo_ij->BO_pi2 = 0.0;
                 }
 
                 /* now keeps total_BO */
@@ -1180,12 +1216,23 @@ void BO( reax_system *system, control_params *control,
         workspace->Delta_boc[i] = workspace->total_bond_order[i]
             - sbp_j->valency_boc;
 
-        workspace->vlpex[i] = workspace->Delta_e[i]
-            - 2.0 * (int)(workspace->Delta_e[i] / 2.0);
-        explp1 = EXP(-p_lp1 * SQR(2.0 + workspace->vlpex[i]));
-        workspace->nlp[i] = explp1 - (int)(workspace->Delta_e[i] / 2.0);
+        if ( control->reaxff_smooth >= REAXFF_SMOOTH_TAPER_2020 )
+        {
+            /* smooth lone pair count (Furman and Wales 2020); the valence angle
+             * term uses nlp where vlpex < 0, here where Delta_e < 0 */
+            workspace->vlpex[i] = workspace->Delta_e[i];
+            workspace->nlp[i] = Smooth_Lone_Pairs( workspace->Delta_e[i], &explp1 );
+            workspace->Clp[i] = -explp1;
+        }
+        else
+        {
+            workspace->vlpex[i] = workspace->Delta_e[i]
+                - 2.0 * (int)(workspace->Delta_e[i] / 2.0);
+            explp1 = EXP(-p_lp1 * SQR(2.0 + workspace->vlpex[i]));
+            workspace->nlp[i] = explp1 - (int)(workspace->Delta_e[i] / 2.0);
+            workspace->Clp[i] = 2.0 * p_lp1 * explp1 * (2.0 + workspace->vlpex[i]);
+        }
         workspace->Delta_lp[i] = sbp_j->nlp_opt - workspace->nlp[i];
-        workspace->Clp[i] = 2.0 * p_lp1 * explp1 * (2.0 + workspace->vlpex[i]);
         /* Adri uses different dDelta_lp values than the ones in notes... */
         workspace->dDelta_lp[i] = workspace->Clp[i];
 //        workspace->dDelta_lp[i] = workspace->Clp[i] + (0.5 - workspace->Clp[i])

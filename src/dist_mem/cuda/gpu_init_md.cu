@@ -327,6 +327,24 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
         MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
+#if !defined(GPU_KERNEL_ATOMIC) || defined(GPU_ATOMIC_EV) || defined(GPU_STREAM_SINGLE_ACCUM)
+    /* the smooth ReaxFF variants (smooth.h) are implemented in the kernels of the
+     * default build only (GPU_KERNEL_ATOMIC defined, GPU_ATOMIC_EV and
+     * GPU_STREAM_SINGLE_ACCUM not defined) */
+    if ( control->reaxff_smooth > 0 )
+    {
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[ERROR] reaxff_smooth = %d needs a build with GPU_KERNEL_ATOMIC and without GPU_ATOMIC_EV and GPU_STREAM_SINGLE_ACCUM (reax_types.h). Terminating...\n",
+                    control->reaxff_smooth );
+            fflush( stderr );
+        }
+
+        MPI_Barrier( MPI_COMM_WORLD );
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+    }
+#endif
+
     Init_MPI_Datatypes( system, workspace, mpi_data );
 
 #if !defined(GPU_DEVICE_PACK)

@@ -42,6 +42,8 @@
   #include "reax_vector.h"
 #endif
 
+#include "smooth.h"
+
 #define MIN_SINE (1.0e-10)
 
 
@@ -185,6 +187,7 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
     real Cconj, CEconj1, CEconj2, CEconj3;
     real CEconj4, CEconj5, CEconj6;
     real e_tor, e_con;
+    real S_ij, dS_ij, S_jk, dS_jk, S_kl, dS_kl, T, e_sum, hs, sin3_ijk, sin3_jkl;
     rvec dvec_li;
     rvec force, ext_press;
     ivec rel_box_jl;
@@ -227,6 +230,12 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
                 {
                     bo_jk = &pbond_jk->bo_data;
                     BOA_jk = bo_jk->BO - control->thb_cut;
+                    S_jk = 1.0;
+                    dS_jk = 0.0;
+                    if ( control->reaxff_smooth > 0 )
+                    {
+                        S_jk = Smooth_BO_Taper( bo_jk->BO, control->thb_cut, &dS_jk );
+                    }
 
                     /* see if there are any 3-body interactions involving j and k
                      * where j is the central atom. Otherwise there is no point in
@@ -277,6 +286,12 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
                                     {
                                         r_ij = pbond_ij->d;
                                         BOA_ij = bo_ij->BO - control->thb_cut;
+                                        S_ij = 1.0;
+                                        dS_ij = 0.0;
+                                        if ( control->reaxff_smooth > 0 )
+                                        {
+                                            S_ij = Smooth_BO_Taper( bo_ij->BO, control->thb_cut, &dS_ij );
+                                        }
 
                                         theta_ijk = p_ijk->theta;
                                         sin_ijk = SIN( theta_ijk );
@@ -315,7 +330,8 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
 
                                             if ( i != l && fbh->cnt > 0
                                                     && bo_kl->BO > control->thb_cut
-                                                    && bo_ij->BO * bo_jk->BO * bo_kl->BO > control->thb_cut )
+                                                    && (control->reaxff_smooth > 0
+                                                        || bo_ij->BO * bo_jk->BO * bo_kl->BO > control->thb_cut) )
                                             {
 #if defined(DEBUG_FOCUS)
                                                 ++num_frb_intrs;
@@ -371,18 +387,30 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
 //                                                    + fbp->V2 * exp_tor1 * (1.0 - SQR(cos_omega))
 //                                                    + fbp->V3 * (0.5 + 2.0 * CUBE(cos_omega) - 1.5 * cos_omega);
 
-                                                e_tor = fn10 * sin_ijk * sin_jkl * CV;
-                                                data->my_en[E_TOR] += e_tor;
+                                                /* 2020 paper: the product of the bending sines
+                                                 * enters to the third power */
+                                                if ( control->reaxff_smooth >= REAXFF_SMOOTH_TAPER_2020 )
+                                                {
+                                                    sin3_ijk = sin_ijk * sin_ijk * sin_ijk;
+                                                    sin3_jkl = sin_jkl * sin_jkl * sin_jkl;
+                                                    hs = sin3_ijk * sin3_jkl;
+                                                }
+                                                else
+                                                {
+                                                    hs = sin_ijk * sin_jkl;
+                                                }
+
+                                                e_tor = fn10 * hs * CV;
 
                                                 dfn11 = (-p_tor3 * exp_tor3_DjDk
                                                         + (p_tor3 * exp_tor3_DjDk - p_tor4 * exp_tor4_DjDk)
                                                         * (2.0 + exp_tor3_DjDk) * exp_tor34_inv) * exp_tor34_inv;
 
-                                                CEtors1 = sin_ijk * sin_jkl * CV;
+                                                CEtors1 = hs * CV;
 
                                                 CEtors2 = -fn10 * 2.0 * fbp->p_tor1 * fbp->V2 * exp_tor1
                                                     * (2.0 - bo_jk->BO_pi - f11_DjDk)
-                                                    * (1.0 - SQR(cos_omega)) * sin_ijk * sin_jkl;
+                                                    * (1.0 - SQR(cos_omega)) * hs;
                                                 CEtors3 = CEtors2 * dfn11;
 
                                                 CEtors4 = CEtors1 * p_tor2 * exp_tor2_ij
@@ -393,10 +421,19 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
                                                     * (1.0 - exp_tor2_jk) * exp_tor2_kl;
 
                                                 cmn = -fn10 * CV;
-                                                CEtors7 = cmn * sin_jkl * tan_ijk_i;
-                                                CEtors8 = cmn * sin_ijk * tan_jkl_i;
+                                                if ( control->reaxff_smooth >= REAXFF_SMOOTH_TAPER_2020 )
+                                                {
+                                                    /* d (s1 s2)^3 / d cos1 = -3 s1 s2^3 cos1 */
+                                                    CEtors7 = 3.0 * cmn * sin_ijk * sin3_jkl * cos_ijk;
+                                                    CEtors8 = 3.0 * cmn * sin3_ijk * sin_jkl * cos_jkl;
+                                                }
+                                                else
+                                                {
+                                                    CEtors7 = cmn * sin_jkl * tan_ijk_i;
+                                                    CEtors8 = cmn * sin_ijk * tan_jkl_i;
+                                                }
 
-                                                CEtors9 = fn10 * sin_ijk * sin_jkl
+                                                CEtors9 = fn10 * hs
                                                     * (0.5 * fbp->V1 - 2.0 * fbp->V2 * exp_tor1 * cos_omega
                                                             + 1.5 * fbp->V3 * (cos2omega + 2.0 * SQR(cos_omega)));
 //                                                CEtors7 = cmn * sin_jkl * cos_ijk;
@@ -410,7 +447,6 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
                                                 fn12 = exp_cot2_ij * exp_cot2_jk * exp_cot2_kl;
                                                 e_con = fbp->p_cot1 * fn12
                                                     * (1.0 + (SQR(cos_omega) - 1.0) * sin_ijk * sin_jkl);
-                                                data->my_en[E_CON] += e_con;
 
                                                 Cconj = -2.0 * fn12 * fbp->p_cot1 * p_cot2
                                                     * (1.0 + (SQR(cos_omega) - 1.0) * sin_ijk * sin_jkl);
@@ -430,6 +466,38 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
                                                 CEconj6 = 2.0 * fbp->p_cot1 * fn12
                                                     * cos_omega * sin_ijk * sin_jkl;
                                                 /* end 4-body conjugation energy */
+
+                                                /* smooth variants: torsion and conjugation
+                                                 * terms times S(BO_ij) S(BO_jk) S(BO_kl),
+                                                 * S rising from thb_cut to 4 thb_cut */
+                                                if ( control->reaxff_smooth > 0 )
+                                                {
+                                                    S_kl = Smooth_BO_Taper( bo_kl->BO, control->thb_cut, &dS_kl );
+                                                    T = S_ij * S_jk * S_kl;
+                                                    e_sum = e_tor + e_con;
+                                                    e_tor *= T;
+                                                    e_con *= T;
+                                                    CEtors2 *= T;
+                                                    CEtors3 *= T;
+                                                    CEtors4 *= T;
+                                                    CEtors5 *= T;
+                                                    CEtors6 *= T;
+                                                    CEtors7 *= T;
+                                                    CEtors8 *= T;
+                                                    CEtors9 *= T;
+                                                    CEconj1 *= T;
+                                                    CEconj2 *= T;
+                                                    CEconj3 *= T;
+                                                    CEconj4 *= T;
+                                                    CEconj5 *= T;
+                                                    CEconj6 *= T;
+                                                    CEtors4 += e_sum * dS_ij * S_jk * S_kl;
+                                                    CEtors5 += e_sum * S_ij * dS_jk * S_kl;
+                                                    CEtors6 += e_sum * S_ij * S_jk * dS_kl;
+                                                }
+
+                                                data->my_en[E_TOR] += e_tor;
+                                                data->my_en[E_CON] += e_con;
 
                                                 /* forces */
                                                 bo_jk->Cdbopi += CEtors2;

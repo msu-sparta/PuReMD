@@ -42,9 +42,11 @@
   #include "reax_vector.h"
 #endif
 
+#include "smooth.h"
+
 
 static void Compute_Polarization_Energy( reax_system const * const system,
-        simulation_data * const data )
+        control_params const * const control, simulation_data * const data )
 {
     int i, type_i;
     real q;
@@ -58,6 +60,12 @@ static void Compute_Polarization_Energy( reax_system const * const system,
 
         data->my_en[E_POL] += KCALpMOL_to_EV * (system->reax_param.sbp[type_i].chi * q
                 + (system->reax_param.sbp[type_i].eta / 2.0) * SQR(q));
+    }
+
+    /* smooth variants: report the energy that the dynamics conserve (see smooth.h) */
+    if ( control->reaxff_smooth > 0 )
+    {
+        data->my_en[E_POL] *= SMOOTH_EPOL_SCALE;
     }
 }
 
@@ -266,7 +274,7 @@ void vdW_Coulomb_Energy( reax_system const * const system,
 
     if ( control->polarization_energy_enabled == TRUE )
     {
-        Compute_Polarization_Energy( system, data );
+        Compute_Polarization_Energy( system, control, data );
     }
 }
 
@@ -384,7 +392,7 @@ void Tabulated_vdW_Coulomb_Energy( reax_system const * const system,
 
     if ( control->polarization_energy_enabled == TRUE )
     {
-        Compute_Polarization_Energy( system, data );
+        Compute_Polarization_Energy( system, control, data );
     }
 }
 

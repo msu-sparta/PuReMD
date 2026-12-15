@@ -297,7 +297,7 @@ GPU_GLOBAL void k_bond_order_part1( reax_atom const * const my_atoms,
 GPU_GLOBAL void k_bond_order_part2( reax_atom const * const my_atoms, real const * const gp_l,
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         real * const total_bond_order, real const * const Deltap, real const * const Deltap_boc,
-        reax_list bond_list, int num_atom_types, int N )
+        reax_list bond_list, int num_atom_types, int N, int smooth )
 {
     int i, j, pj, type_i, type_j;
     int start_i, end_i, tbp_ij;
@@ -453,18 +453,23 @@ GPU_GLOBAL void k_bond_order_part2( reax_atom const * const my_atoms, real const
                 BL.C4dbopi2[pj] = BL.BO_pi2[pj] * A3_ji;
             }
 
-            /* neglect weak bonds */
-            if ( BL.BO[pj] < 1.0e-10 ) {
-                BL.BO[pj] = 0.0;
-            }
-            if ( BL.BO_s[pj] < 1.0e-10 ) {
+            if ( smooth == 0 ) {
+                /* neglect weak bonds */
+                if ( BL.BO[pj] < 1.0e-10 ) {
+                    BL.BO[pj] = 0.0;
+                }
+                if ( BL.BO_s[pj] < 1.0e-10 ) {
+                    BL.BO_s[pj] = 0.0;
+                }
+                if ( BL.BO_pi[pj] < 1.0e-10 ) {
+                    BL.BO_pi[pj] = 0.0;
+                }
+                if ( BL.BO_pi2[pj] < 1.0e-10 ) {
+                    BL.BO_pi2[pj] = 0.0;
+                }
+            } else if ( BL.BO_s[pj] < 0.0 ) {
+                /* smooth variants: no thresholds; sigma part kept non-negative */
                 BL.BO_s[pj] = 0.0;
-            }
-            if ( BL.BO_pi[pj] < 1.0e-10 ) {
-                BL.BO_pi[pj] = 0.0;
-            }
-            if ( BL.BO_pi2[pj] < 1.0e-10 ) {
-                BL.BO_pi2[pj] = 0.0;
             }
 
             /* now keeps total_BO */
@@ -505,7 +510,7 @@ GPU_GLOBAL void k_bond_order_exp( real const * const Deltap, real const * const 
 GPU_GLOBAL void k_bond_order_part2_pre( reax_atom const * const my_atoms, real const * const gp_l, 
         single_body_parameters const * const sbp, two_body_parameters const * const tbp, 
         real * const total_bond_order, real const * const Deltap, real const * const Deltap_boc,
-        reax_list bond_list, int num_atom_types, int N, real const * const ex )
+        reax_list bond_list, int num_atom_types, int N, real const * const ex, int smooth )
 {
     extern __shared__ cub::WarpReduce<double>::TempStorage temp2[];
     int i, j, pj, type_i, type_j, thread_id, warp_id, lane_id, itr;
@@ -669,18 +674,23 @@ GPU_GLOBAL void k_bond_order_part2_pre( reax_atom const * const my_atoms, real c
                     BL.C4dbopi2[pj] = BL.BO_pi2[pj] * A3_ji;
                 }
 
-                /* neglect weak bonds */
-                if ( BL.BO[pj] < 1.0e-10 ) {
-                    BL.BO[pj] = 0.0;
-                }
-                if ( BL.BO_s[pj] < 1.0e-10 ) {
+                if ( smooth == 0 ) {
+                    /* neglect weak bonds */
+                    if ( BL.BO[pj] < 1.0e-10 ) {
+                        BL.BO[pj] = 0.0;
+                    }
+                    if ( BL.BO_s[pj] < 1.0e-10 ) {
+                        BL.BO_s[pj] = 0.0;
+                    }
+                    if ( BL.BO_pi[pj] < 1.0e-10 ) {
+                        BL.BO_pi[pj] = 0.0;
+                    }
+                    if ( BL.BO_pi2[pj] < 1.0e-10 ) {
+                        BL.BO_pi2[pj] = 0.0;
+                    }
+                } else if ( BL.BO_s[pj] < 0.0 ) {
+                    /* smooth variants: no thresholds; sigma part kept non-negative */
                     BL.BO_s[pj] = 0.0;
-                }
-                if ( BL.BO_pi[pj] < 1.0e-10 ) {
-                    BL.BO_pi[pj] = 0.0;
-                }
-                if ( BL.BO_pi2[pj] < 1.0e-10 ) {
-                    BL.BO_pi2[pj] = 0.0;
                 }
 
                 /* now keeps total_BO */
@@ -717,7 +727,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
         real * const total_bond_order, real const * const Deltap, real const * const Deltap_boc,
         reax_list bond_list, int num_atom_types, int N, real const * const ex,
         vdw_atom const * const ap, bo_pp const * const bpp,
-        int n, int trim, int const * const hop, int const * const stamp_built )
+        int n, int trim, int const * const hop, int const * const stamp_built, int smooth )
 {
     extern __shared__ cub::WarpReduce<double>::TempStorage temp2[];
     int i, j, pj, type_i, type_j, thread_id, warp_id, lane_id, itr;
@@ -888,18 +898,23 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
                     BL.C4dbopi2[pj] = BL.BO_pi2[pj] * A3_ji;
                 }
 
-                /* neglect weak bonds */
-                if ( BL.BO[pj] < 1.0e-10 ) {
-                    BL.BO[pj] = 0.0;
-                }
-                if ( BL.BO_s[pj] < 1.0e-10 ) {
+                if ( smooth == 0 ) {
+                    /* neglect weak bonds */
+                    if ( BL.BO[pj] < 1.0e-10 ) {
+                        BL.BO[pj] = 0.0;
+                    }
+                    if ( BL.BO_s[pj] < 1.0e-10 ) {
+                        BL.BO_s[pj] = 0.0;
+                    }
+                    if ( BL.BO_pi[pj] < 1.0e-10 ) {
+                        BL.BO_pi[pj] = 0.0;
+                    }
+                    if ( BL.BO_pi2[pj] < 1.0e-10 ) {
+                        BL.BO_pi2[pj] = 0.0;
+                    }
+                } else if ( BL.BO_s[pj] < 0.0 ) {
+                    /* smooth variants: no thresholds; sigma part kept non-negative */
                     BL.BO_s[pj] = 0.0;
-                }
-                if ( BL.BO_pi[pj] < 1.0e-10 ) {
-                    BL.BO_pi[pj] = 0.0;
-                }
-                if ( BL.BO_pi2[pj] < 1.0e-10 ) {
-                    BL.BO_pi2[pj] = 0.0;
                 }
 
                 /* now keeps total_BO */
@@ -967,7 +982,7 @@ GPU_GLOBAL void k_bond_order_part4( reax_atom const * const my_atoms,
         real * const Delta, real * const Delta_lp, real * const Delta_lp_temp,
         real * const Delta_e, real * const Delta_boc, real * const dDelta_lp,
         real * const dDelta_lp_temp, real * const nlp, real * const nlp_temp,
-        real * const Clp, real * const vlpex, int N )
+        real * const Clp, real * const vlpex, int N, int smooth )
 {
     int i, type_i;
     real explp1;
@@ -988,11 +1003,19 @@ GPU_GLOBAL void k_bond_order_part4( reax_atom const * const my_atoms,
     Delta_e[i] = total_bond_order[i] - sbp[type_i].valency_e;
     Delta_boc[i] = total_bond_order[i] - sbp[type_i].valency_boc;
 
-    vlpex[i] = Delta_e[i] - 2.0 * (int)(Delta_e[i] / 2.0);
-    explp1 = EXP(-p_lp1 * SQR(2.0 + vlpex[i]));
-    nlp[i] = explp1 - (int)(Delta_e[i] / 2.0);
+    if ( smooth >= REAXFF_SMOOTH_TAPER_2020 ) {
+        /* smooth lone pair count (Furman and Wales 2020); the valence angle
+         * term uses nlp where vlpex < 0, here where Delta_e < 0 */
+        vlpex[i] = Delta_e[i];
+        nlp[i] = Smooth_Lone_Pairs( Delta_e[i], &explp1 );
+        Clp[i] = -explp1;
+    } else {
+        vlpex[i] = Delta_e[i] - 2.0 * (int)(Delta_e[i] / 2.0);
+        explp1 = EXP(-p_lp1 * SQR(2.0 + vlpex[i]));
+        nlp[i] = explp1 - (int)(Delta_e[i] / 2.0);
+        Clp[i] = 2.0 * p_lp1 * explp1 * (2.0 + vlpex[i]);
+    }
     Delta_lp[i] = sbp[type_i].nlp_opt - nlp[i];
-    Clp[i] = 2.0 * p_lp1 * explp1 * (2.0 + vlpex[i]);
     /* Adri uses different dDelta_lp values than the ones in notes... */
     dDelta_lp[i] = Clp[i];
 //    dDelta_lp[i] = Clp[i] + (0.5 - Clp[i]) * ((FABS(Delta_e[i] / 2.0
@@ -1458,7 +1481,7 @@ void GPU_Compute_Bond_Orders( reax_system const * const system,
               *(lists[BONDS]), system->reax_param.num_atom_types, system->N, d_bo_ex,
               d_vdw_pack, d_bo_pp, system->n,
               (gpu_ghost_trim_now != 0 && gpu_bond_hop_dev != NULL) ? 1 : 0,
-              gpu_bond_hop_dev, gpu_bond_stamp_dev );
+              gpu_bond_hop_dev, gpu_bond_stamp_dev, control->reaxff_smooth );
         cudaCheckError( );
     } else {
         /* records not packed again since the last call: the same terms from the atom array */
@@ -1468,7 +1491,8 @@ void GPU_Compute_Bond_Orders( reax_system const * const system,
             ( system->d_my_atoms, system->reax_param.gp.d_l, system->reax_param.d_sbp, 
               system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
               workspace->d_workspace->Deltap, workspace->d_workspace->Deltap_boc,
-              *(lists[BONDS]), system->reax_param.num_atom_types, system->N, d_bo_ex );
+              *(lists[BONDS]), system->reax_param.num_atom_types, system->N, d_bo_ex,
+              control->reaxff_smooth );
         cudaCheckError( );
     }
 
@@ -1486,7 +1510,7 @@ void GPU_Compute_Bond_Orders( reax_system const * const system,
           workspace->d_workspace->dDelta_lp, workspace->d_workspace->dDelta_lp_temp,
           workspace->d_workspace->nlp, workspace->d_workspace->nlp_temp,
           workspace->d_workspace->Clp, workspace->d_workspace->vlpex,
-         system->N );
+          system->N, control->reaxff_smooth );
     cudaCheckError( );
 
     cudaEventRecord( control->gpu_stream_events[SE_BOND_ORDER_DONE], control->gpu_streams[0] );

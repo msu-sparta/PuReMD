@@ -93,6 +93,7 @@ void Read_Control_File( const char * const control_file, control_params * const 
     control->bg_cut = 0.3;
     control->thb_cut = 0.001;
     control->hbond_cut = 0.0;
+    control->reaxff_smooth = 0;
 
     control->tabulate = 0;
 
@@ -390,6 +391,16 @@ void Read_Control_File( const char * const control_file, control_params * const 
             {
                 val = sstrtod( tmp[1], __FILE__, __LINE__ );
                 control->hbond_cut = val;
+            }
+            else if ( strncmp(tmp[0], "reaxff_smooth", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                if ( ival < 0 || ival > 2 )
+                {
+                    fprintf( stderr, "[ERROR] invalid control file value for reaxff_smooth (0, 1 or 2). Terminating...\n" );
+                    MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+                }
+                control->reaxff_smooth = ival;
             }
             else if ( strncmp(tmp[0], "ghost_cutoff", MAX_LINE) == 0 )
             {

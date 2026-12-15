@@ -163,7 +163,7 @@ GPU_GLOBAL void k_bonds( reax_atom const * const my_atoms, real const * const gp
 GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS) k_bonds_opt( reax_atom const * const my_atoms, real const * const gp_l, 
         single_body_parameters const * const sbp, two_body_parameters const * const tbp, 
         real const * const total_bond_order, real const * const Delta, real * const CdDelta,
-        reax_list bond_list, int n, int num_atom_types, real *e_bond_g )
+        reax_list bond_list, int n, int num_atom_types, real *e_bond_g, int smooth )
 {
     extern __shared__ cub::WarpReduce<double>::TempStorage temp_d[];
     int i, j, pj, orig_id_i, thread_id, warp_id, lane_id, itr;
@@ -217,6 +217,12 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS) k_bonds_opt( reax_at
                 exp_be12 = EXP( twbp->p_be1 * ( 1.0 - pow_BOs_be2 ) );
                 CEbo = -twbp->De_s * exp_be12
                     * (1.0 - twbp->p_be1 * twbp->p_be2 * pow_BOs_be2);
+                if ( smooth > 0 && BL.BO_s[pj] <= 0.0 )
+                {
+                    /* smooth variants: sigma part clipped at zero (bond orders),
+                     * so no sigma energy and no sigma force */
+                    CEbo = 0.0;
+                }
 
                 /* calculate bond energy */
                 e_bond_ += -twbp->De_s * BL.BO_s[pj] * exp_be12
@@ -356,7 +362,7 @@ void GPU_Compute_Bonds( reax_system const * const system,
 #else
           spad
 #endif
-        );
+          , control->reaxff_smooth );
     cudaCheckError( );
 
 #if !defined(GPU_ATOMIC_EV)

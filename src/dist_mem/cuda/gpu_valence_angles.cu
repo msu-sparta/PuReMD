@@ -28,6 +28,7 @@
 
 #include "../index_utils.h"
 #include "../vector.h"
+#include "../smooth.h"
 
 #include <cub/util_ptx.cuh>
 #include <cub/warp/warp_scan.cuh>
@@ -1044,7 +1045,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_LIST) k_valence_angles_
         int const * const thb_total, real * const vj, real * const acc56,
         int * const rec_cnt, int * const rec_j, int * const rec_pi, int * const rec_pk,
         real * const rec_theta, rec_layout rec_lay,
-        vdw_atom const * const ap )
+        vdw_atom const * const ap, int smooth )
 {
     /* three-body list too small (deferred size check): do nothing,
      * all ranks compute the step again with a larger list (Repeat_Step) */
@@ -1180,7 +1181,12 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_LIST) k_valence_angles_
         SBO = SBOp + (1.0 - prod_SBO) * (-Delta_boc_j - p_val8 * vlpadj);
         dSBO1 = -8.0 * prod_SBO * ( Delta_boc_j + p_val8 * vlpadj );
 
-        if ( SBO <= 0.0 )
+        if ( smooth >= REAXFF_SMOOTH_TAPER_2020 )
+        {
+            /* fifth order switch of the 2020 paper */
+            SBO2 = Smooth_SBO2( SBO, &CSBO2 );
+        }
+        else if ( SBO <= 0.0 )
         {
             SBO2 = 0.0;
             CSBO2 = 0.0;
@@ -1344,7 +1350,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_LIST) k_valence_angles_
 
                             /* Fortran ReaxFF code hard-codes the constant below
                              * as of 2019-02-27, so use that for now */
-                            if ( j < n && BL.BO[pi] * BL.BO[pk] >= 0.00001 )
+                            if ( j < n && (smooth > 0 || BL.BO[pi] * BL.BO[pk] >= 0.00001) )
                             {
                                 energy = 1;
                             }
@@ -1407,7 +1413,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_PAIRS) k_valence_angles
         real const * const vj, real * const acc56, int const * const rec_cnt,
         int const * const rec_j, int const * const rec_pi, int const * const rec_pk,
         real const * const rec_theta, rec_layout rec_lay, int nthreads,
-        vdw_atom const * const ap, int f_soa, int upd )
+        vdw_atom const * const ap, int f_soa, int upd, int smooth )
 {
 #define BL (bond_list.bond_list_gpu)
     const rec_range rr = rec_thread_range( rec_lay, rec_cnt, nthreads );
@@ -1631,6 +1637,29 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_PAIRS) k_valence_angles
             C5 += CEval5;
             C6 += CEval6;
             C8 += CEval8;
+        }
+
+        if ( any == 1 && smooth > 0 )
+        {
+            /* smooth variants: the angle, penalty and coalition terms times
+             * S(BO_ij) S(BO_jk), S rising from thb_cut to 4 thb_cut (2019 paper) */
+            real dS_ij, dS_jk;
+            const real S_ij = Smooth_BO_Taper( BL.BO[pi], thb_cut, &dS_ij );
+            const real S_jk = Smooth_BO_Taper( BL.BO[pk], thb_cut, &dS_jk );
+            const real T = S_ij * S_jk;
+            const real e_sum = e_ang_ + e_pen_ + e_coa_;
+
+            Cdbo_ij = Cdbo_ij * T + e_sum * dS_ij * S_jk;
+            Cdbo_jk = Cdbo_jk * T + e_sum * S_ij * dS_jk;
+            CdDelta_i *= T;
+            CdDelta_j *= T;
+            CdDelta_k *= T;
+            C5 *= T;
+            C6 *= T;
+            C8 *= T;
+            e_ang_ *= T;
+            e_pen_ *= T;
+            e_coa_ *= T;
         }
 
         if ( any == 1 )
@@ -3024,7 +3053,8 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
                       system->reax_param.num_atom_types,
                       spad, &spad[system->N], &spad[2 * system->N],
                       system->d_total_thbodies, d_val_vj, d_val_acc, d_val_cnt,
-                      d_val_rec_j, d_val_rec_pi, d_val_rec_pk, d_val_rec_theta, val_lay, val_ap );
+                      d_val_rec_j, d_val_rec_pi, d_val_rec_pk, d_val_rec_theta, val_lay, val_ap,
+                      control->reaxff_smooth );
                 cudaCheckError( );
 
                 k_valence_angles_pairs <<< blocks_rec, control->gpu_block_size,
@@ -3040,7 +3070,8 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
                       d_val_vj, d_val_acc, d_val_cnt, d_val_rec_j, d_val_rec_pi, d_val_rec_pk,
                       d_val_rec_theta, val_lay, nthreads, val_ap,
                       GPU_BONDED_F_STRIDE( control, system ),
-                      (GPU_BONDED_E_EVERY_STEP) ? TRUE : update_energy );
+                      (GPU_BONDED_E_EVERY_STEP) ? TRUE : update_energy,
+                      control->reaxff_smooth );
                 cudaCheckError( );
 
                 k_valence_angles_sbo <<< control->blocks_n, control->gpu_block_size,
