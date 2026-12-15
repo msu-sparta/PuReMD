@@ -31,6 +31,7 @@
 
 #include "../index_utils.h"
 #include "../vector.h"
+#include "../smooth.h"
 
 #include <hipcub/warp/warp_reduce.hpp>
 
@@ -108,7 +109,7 @@ static vdw_pp *d_vdw_pp = NULL;
 
 
 GPU_GLOBAL void k_compute_polarization_energy( reax_atom const * const my_atoms, 
-        single_body_parameters const * const sbp, int n, real * const e_pol_g )
+        single_body_parameters const * const sbp, int n, real * const e_pol_g, real scale )
 {
     int i, type_i;
 
@@ -121,10 +122,10 @@ GPU_GLOBAL void k_compute_polarization_energy( reax_atom const * const my_atoms,
     type_i = my_atoms[i].type;
 
 #if defined(GPU_ATOMIC_EV)
-    atomicAdd( (double *) e_pol_g, (double) (KCALpMOL_to_EV * (sbp[type_i].chi
+    atomicAdd( (double *) e_pol_g, (double) (scale * KCALpMOL_to_EV * (sbp[type_i].chi
                     * my_atoms[i].q + (sbp[type_i].eta / 2.0) * SQR(my_atoms[i].q))) );
 #else
-    e_pol_g[i] = KCALpMOL_to_EV * (sbp[type_i].chi * my_atoms[i].q
+    e_pol_g[i] = scale * KCALpMOL_to_EV * (sbp[type_i].chi * my_atoms[i].q
             + (sbp[type_i].eta / 2.0) * SQR(my_atoms[i].q));
 #endif
 }
@@ -1877,11 +1878,12 @@ static void GPU_Compute_Polarization_Energy( reax_system const * const system,
                                   0, control->gpu_streams[5] >>>
         ( system->d_my_atoms, system->reax_param.d_sbp, system->n,
 #if defined(GPU_ATOMIC_EV)
-          &data->d_my_en[E_POL]
+          &data->d_my_en[E_POL],
 #else
-          spad
+          spad,
 #endif
-        );
+          /* smooth variants: the energy that the dynamics conserve (smooth.h) */
+          (control->reaxff_smooth > 0) ? SMOOTH_EPOL_SCALE : 1.0 );
     hipCheckError( );
 
 #if !defined(GPU_ATOMIC_EV)

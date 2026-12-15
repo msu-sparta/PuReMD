@@ -32,6 +32,7 @@
 
 #include "../index_utils.h"
 #include "../vector.h"
+#include "../smooth.h"
 
 #include <hipcub/warp/warp_reduce.hpp>
 #include <cstdlib>
@@ -215,7 +216,7 @@ GPU_GLOBAL void k_hydrogen_bonds_part1_opt( reax_atom const * const my_atoms,
         hbond_parameters const * const hbp,
         rvec * const f, reax_list far_nbr_list,
         reax_list bond_list, reax_list hbond_list, int n, 
-        int num_atom_types, real * const e_hb_g )
+        int num_atom_types, real * const e_hb_g, real hb_rcut, int smooth )
 {
     extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_d[];
     int i, j, k, pi, pk, thread_id, warp_id, lane_id, itr;
@@ -315,12 +316,27 @@ GPU_GLOBAL void k_hydrogen_bonds_part1_opt( reax_atom const * const my_atoms,
                                     + r_jk / hbp[hbp_ijk].r0_hb - 2.0 ) );
 
                         e_hb = hbp[hbp_ijk].p_hb1 * (1.0 - exp_hb2) * exp_hb3 * sin_xhz4;
-                        e_hb_ += e_hb;
 
                         CEhb1 = hbp[hbp_ijk].p_hb1 * hbp[hbp_ijk].p_hb2 * exp_hb2 * exp_hb3 * sin_xhz4;
                         CEhb2 = -0.5 * hbp[hbp_ijk].p_hb1 * (1.0 - exp_hb2) * exp_hb3 * cos_xhz1;
                         CEhb3 = hbp[hbp_ijk].p_hb3 * e_hb * (hbp[hbp_ijk].r0_hb / SQR( r_jk )
                                 + -1.0 / hbp[hbp_ijk].r0_hb);
+
+                        /* smooth variants: times S(BO_ij), rising from 0.01 to 0.04, and
+                         * S(r_jk), falling from 0.9 hb_rcut to hb_rcut (2019 paper) */
+                        if ( smooth > 0 )
+                        {
+                            real dS_bo, dS_r;
+                            const real S_bo = Smooth_BO_Taper( bo_pi, HB_THRESHOLD, &dS_bo );
+                            const real S_r = Smooth_R_Taper( r_jk, hb_rcut, &dS_r );
+
+                            CEhb1 = CEhb1 * S_bo * S_r + e_hb * dS_bo * S_r;
+                            CEhb2 *= S_bo * S_r;
+                            CEhb3 = CEhb3 * S_bo * S_r + e_hb * S_bo * dS_r;
+                            e_hb *= S_bo * S_r;
+                        }
+
+                        e_hb_ += e_hb;
 
                         /* dbo term and force on atom i, summed over the warp below */
                         cdbo += CEhb1;
@@ -429,7 +445,8 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_HB2) k_hydrogen_bonds_part1
         hbond_parameters const * const hbp,
         rvec * const f, reax_list far_nbr_list,
         reax_list bond_list, reax_list hbond_list, int n,
-        int num_atom_types, real * const e_hb_g, vdw_atom const * const ap )
+        int num_atom_types, real * const e_hb_g, vdw_atom const * const ap,
+        real hb_rcut, int smooth )
 {
     extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_d[];
     int i, j, k, b, nb, pi, pk, thread_id, warp_id, lane_id, itr, any;
@@ -579,11 +596,26 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_HB2) k_hydrogen_bonds_part1
                             sin_xhz4 = SQR( 0.5 * cos_xhz1 );
 
                             e_hb = p_hb1 * (1.0 - B[b].exp_hb2) * exp_hb3 * sin_xhz4;
-                            e_hb_ += e_hb;
 
                             CEhb1 = p_hb1 * p_hb2 * B[b].exp_hb2 * exp_hb3 * sin_xhz4;
                             CEhb2 = -0.5 * p_hb1 * (1.0 - B[b].exp_hb2) * exp_hb3 * cos_xhz1;
                             CEhb3 = p_hb3 * e_hb * (r0_hb / SQR( r_jk ) + -1.0 / r0_hb);
+
+                            /* smooth variants: times S(BO_ij), rising from 0.01 to 0.04, and
+                             * S(r_jk), falling from 0.9 hb_rcut to hb_rcut (2019 paper) */
+                            if ( smooth > 0 )
+                            {
+                                real dS_bo, dS_r;
+                                const real S_bo = Smooth_BO_Taper( BL.BO[B[b].pi], HB_THRESHOLD, &dS_bo );
+                                const real S_r = Smooth_R_Taper( r_jk, hb_rcut, &dS_r );
+
+                                CEhb1 = CEhb1 * S_bo * S_r + e_hb * dS_bo * S_r;
+                                CEhb2 *= S_bo * S_r;
+                                CEhb3 = CEhb3 * S_bo * S_r + e_hb * S_bo * dS_r;
+                                e_hb *= S_bo * S_r;
+                            }
+
+                            e_hb_ += e_hb;
 
                             B[b].cdbo += CEhb1;
                             rvec_ScaledAdd( B[b].f_i, CEhb2, dcos_theta_di );
@@ -1084,7 +1116,7 @@ void GPU_Compute_Hydrogen_Bonds( reax_system const * const system,
 #else
                   spad
 #endif
-                  , d_vdw_pack );
+                  , d_vdw_pack, MIN( control->nonb_cut, control->hbond_cut ), control->reaxff_smooth );
         }
         else
         {
@@ -1104,6 +1136,7 @@ void GPU_Compute_Hydrogen_Bonds( reax_system const * const system,
 #else
                   spad
 #endif
+                  , MIN( control->nonb_cut, control->hbond_cut ), control->reaxff_smooth
                 );
         }
     }

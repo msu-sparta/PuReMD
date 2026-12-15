@@ -32,6 +32,7 @@
 
 #include "../index_utils.h"
 #include "../vector.h"
+#include "../smooth.h"
 
 #include <hipcub/warp/warp_reduce.hpp>
 #include <cstdlib>
@@ -988,7 +989,8 @@ GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
         real thb_cut, const reax_list bond_list, const reax_list thb_list,
         int n, int num_atom_types, real * const e_tor_g, real * const e_con_g,
         int const * const thb_total, int * const rec_cnt, int * const rec_j,
-        int * const rec_pk, int * const rec_pi, int * const rec_pl, rec_layout rec_lay )
+        int * const rec_pk, int * const rec_pi, int * const rec_pl, rec_layout rec_lay,
+        int smooth )
 {
 #define BL (bond_list.bond_list_gpu)
 #define TBL (thb_list.three_body_list_gpu)
@@ -1105,7 +1107,7 @@ GPU_GLOBAL void k_torsion_angles_list( reax_atom const * const my_atoms,
                     if ( i != l
                             && fbph[ index_fbp(type_i, type_j, o_type_k, type_l, num_atom_types) ].cnt > 0
                             && BL.BO[plk] > thb_cut
-                            && BL.BO[pij] * BL.BO[o_pk] * BL.BO[plk] > thb_cut )
+                            && (smooth > 0 || BL.BO[pij] * BL.BO[o_pk] * BL.BO[plk] > thb_cut) )
                     {
                         hit = 1;
                     }
@@ -1145,7 +1147,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_TORQ) k_torsion_angles_quad
         int num_atom_types, real * const e_tor_g, real * const e_con_g,
         int const * const rec_cnt, int const * const rec_j, int const * const rec_pk,
         int const * const rec_pi, int const * const rec_pl, rec_layout rec_lay, int nthreads,
-        int f_soa, int upd )
+        int f_soa, int upd, int smooth )
 {
 #define BL (bond_list.bond_list_gpu)
 #define TBL (thb_list.three_body_list_gpu)
@@ -1262,51 +1264,105 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_TORQ) k_torsion_angles_quad
                 + fbp->V2 * exp_tor1 * (1.0 - cos2omega)
                 + fbp->V3 * (1.0 + cos3omega) );
 
-        const real e_tor_ = fn10 * sin_ijk * sin_jkl * CV;
+        /* 2020 paper: the product of the bending sines enters to the third power */
+        real hs, s3_ijk, s3_jkl;
+        if ( smooth >= REAXFF_SMOOTH_TAPER_2020 )
+        {
+            s3_ijk = sin_ijk * sin_ijk * sin_ijk;
+            s3_jkl = sin_jkl * sin_jkl * sin_jkl;
+            hs = s3_ijk * s3_jkl;
+        }
+        else
+        {
+            s3_ijk = 0.0;
+            s3_jkl = 0.0;
+            hs = sin_ijk * sin_jkl;
+        }
+
+        real e_tor_ = fn10 * hs * CV;
 
         const real dfn11 = (-p_tor3 * exp_tor3_DjDk
                 + (p_tor3 * exp_tor3_DjDk - p_tor4 * exp_tor4_DjDk)
                 * (2.0 + exp_tor3_DjDk) * exp_tor34_inv) * exp_tor34_inv;
 
-        const real CEtors1 = sin_ijk * sin_jkl * CV;
+        const real CEtors1 = hs * CV;
 
-        const real CEtors2 = -fn10 * 2.0 * fbp->p_tor1 * fbp->V2 * exp_tor1
+        real CEtors2 = -fn10 * 2.0 * fbp->p_tor1 * fbp->V2 * exp_tor1
             * (2.0 - BL.BO_pi[pk] - f11_DjDk)
-            * (1.0 - SQR(cos_omega)) * sin_ijk * sin_jkl;
-        const real CEtors3 = CEtors2 * dfn11;
+            * (1.0 - SQR(cos_omega)) * hs;
+        real CEtors3 = CEtors2 * dfn11;
 
-        const real CEtors4 = CEtors1 * p_tor2 * exp_tor2_ij
+        real CEtors4 = CEtors1 * p_tor2 * exp_tor2_ij
             * (1.0 - exp_tor2_jk) * (1.0 - exp_tor2_kl);
-        const real CEtors5 = CEtors1 * p_tor2 * (1.0 - exp_tor2_ij)
+        real CEtors5 = CEtors1 * p_tor2 * (1.0 - exp_tor2_ij)
             * exp_tor2_jk * (1.0 - exp_tor2_kl);
-        const real CEtors6 = CEtors1 * p_tor2 * (1.0 - exp_tor2_ij)
+        real CEtors6 = CEtors1 * p_tor2 * (1.0 - exp_tor2_ij)
             * (1.0 - exp_tor2_jk) * exp_tor2_kl;
 
         const real cmn = -fn10 * CV;
-        const real CEtors7 = cmn * sin_jkl * tan_ijk_i;
-        const real CEtors8 = cmn * sin_ijk * tan_jkl_i;
-        const real CEtors9 = fn10 * sin_ijk * sin_jkl
+        real CEtors7, CEtors8;
+        if ( smooth >= REAXFF_SMOOTH_TAPER_2020 )
+        {
+            /* d (s1 s2)^3 / d cos1 = -3 s1 s2^3 cos1 */
+            CEtors7 = 3.0 * cmn * sin_ijk * s3_jkl * cos_ijk;
+            CEtors8 = 3.0 * cmn * s3_ijk * sin_jkl * cos_jkl;
+        }
+        else
+        {
+            CEtors7 = cmn * sin_jkl * tan_ijk_i;
+            CEtors8 = cmn * sin_ijk * tan_jkl_i;
+        }
+        real CEtors9 = fn10 * hs
             * (0.5 * fbp->V1 - 2.0 * fbp->V2 * exp_tor1 * cos_omega
                     + 1.5 * fbp->V3 * (cos2omega + 2.0 * SQR(cos_omega)));
 
         /* 4-body conjugation energy */
         const real fn12 = exp_cot2_ij * exp_cot2_jk * exp_cot2_kl;
-        const real e_con_ = fbp->p_cot1 * fn12
+        real e_con_ = fbp->p_cot1 * fn12
             * (1.0 + (SQR(cos_omega) - 1.0) * sin_ijk * sin_jkl);
 
         const real Cconj = -2.0 * fn12 * fbp->p_cot1 * p_cot2
             * (1.0 + (SQR(cos_omega) - 1.0) * sin_ijk * sin_jkl);
 
-        const real CEconj1 = Cconj * (BOA_ij - 1.5);
-        const real CEconj2 = Cconj * (BOA_jk - 1.5);
-        const real CEconj3 = Cconj * (BOA_kl - 1.5);
+        real CEconj1 = Cconj * (BOA_ij - 1.5);
+        real CEconj2 = Cconj * (BOA_jk - 1.5);
+        real CEconj3 = Cconj * (BOA_kl - 1.5);
 
-        const real CEconj4 = -fbp->p_cot1 * fn12
+        real CEconj4 = -fbp->p_cot1 * fn12
             * (SQR(cos_omega) - 1.0) * sin_jkl * tan_ijk_i;
-        const real CEconj5 = -fbp->p_cot1 * fn12
+        real CEconj5 = -fbp->p_cot1 * fn12
             * (SQR(cos_omega) - 1.0) * sin_ijk * tan_jkl_i;
-        const real CEconj6 = 2.0 * fbp->p_cot1 * fn12
+        real CEconj6 = 2.0 * fbp->p_cot1 * fn12
             * cos_omega * sin_ijk * sin_jkl;
+
+        /* smooth variants: torsion and conjugation terms times
+         * S(BO_ij) S(BO_jk) S(BO_kl), S rising from thb_cut to 4 thb_cut */
+        if ( smooth > 0 )
+        {
+            real dS_ij, dS_jk, dS_kl;
+            const real S_ij = Smooth_BO_Taper( BL.BO[pij], thb_cut, &dS_ij );
+            const real S_jk = Smooth_BO_Taper( BL.BO[pk], thb_cut, &dS_jk );
+            const real S_kl = Smooth_BO_Taper( BL.BO[plk], thb_cut, &dS_kl );
+            const real T = S_ij * S_jk * S_kl;
+            const real e_sum = e_tor_ + e_con_;
+
+            e_tor_ *= T;
+            e_con_ *= T;
+            CEtors2 *= T;
+            CEtors3 *= T;
+            CEtors4 = CEtors4 * T + e_sum * dS_ij * S_jk * S_kl;
+            CEtors5 = CEtors5 * T + e_sum * S_ij * dS_jk * S_kl;
+            CEtors6 = CEtors6 * T + e_sum * S_ij * S_jk * dS_kl;
+            CEtors7 *= T;
+            CEtors8 *= T;
+            CEtors9 *= T;
+            CEconj1 *= T;
+            CEconj2 *= T;
+            CEconj3 *= T;
+            CEconj4 *= T;
+            CEconj5 *= T;
+            CEconj6 *= T;
+        }
 
         /* forces */
         rvec_MakeZero( f_i );
@@ -1918,7 +1974,7 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
                       control->thb_cut, *(lists[BONDS]), *(lists[THREE_BODIES]),
                       system->n, system->reax_param.num_atom_types, spad, &spad[system->n],
                       system->d_total_thbodies, d_tor_cnt, d_tor_rec_j, d_tor_rec_pk,
-                      d_tor_rec_pi, d_tor_rec_pl, lay );
+                      d_tor_rec_pi, d_tor_rec_pl, lay, control->reaxff_smooth );
                 hipCheckError( );
 
                 if ( pass == 0 )
@@ -1942,7 +1998,7 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
                   system->reax_param.num_atom_types, spad, &spad[system->n],
                   d_tor_cnt, d_tor_rec_j, d_tor_rec_pk, d_tor_rec_pi, d_tor_rec_pl,
                   tor_lay, nthreads, GPU_BONDED_F_STRIDE( control, system ),
-                  (GPU_BONDED_E_EVERY_STEP) ? TRUE : update_energy );
+                  (GPU_BONDED_E_EVERY_STEP) ? TRUE : update_energy, control->reaxff_smooth );
             hipCheckError( );
 
             sHipMemcpyAsync( tor_cnt_pinned, d_tor_cnt, sizeof(int) * GPU_REC_CNT_INTS,

@@ -679,7 +679,8 @@ void GPU_Compute_Atom_Energy( reax_system const * const system,
 //                        0, control->gpu_streams[0] >>>
 //        ( system->d_my_atoms, system->reax_param.gp.d_l,
 //          system->reax_param.d_sbp, system->reax_param.d_tbp, workspace->d_workspace->Delta,
-//          workspace->d_workspace->Delta_lp_temp, workspace->d_workspace->dDelta_lp,
+//          workspace->d_workspace->Delta_lp_temp,
+//          (control->reaxff_smooth > 0) ? workspace->d_workspace->dDelta_lp_temp : workspace->d_workspace->dDelta_lp,
 //#if defined(GPU_STREAM_SINGLE_ACCUM)
 //          workspace->d_workspace->CdDelta,
 //#else
@@ -699,7 +700,9 @@ void GPU_Compute_Atom_Energy( reax_system const * const system,
                             control->gpu_streams[0] >>>
         ( system->d_my_atoms, system->reax_param.gp.d_l,
           system->reax_param.d_sbp, system->reax_param.d_tbp, workspace->d_workspace->Delta,
-          workspace->d_workspace->Delta_lp_temp, workspace->d_workspace->dDelta_lp,
+          workspace->d_workspace->Delta_lp_temp,
+          /* smooth variants: derivative that matches Delta_lp_temp (see multi_body.c) */
+          (control->reaxff_smooth > 0) ? workspace->d_workspace->dDelta_lp_temp : workspace->d_workspace->dDelta_lp,
 #if defined(GPU_STREAM_SINGLE_ACCUM)
           workspace->d_workspace->CdDelta,
 #else
