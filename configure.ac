@@ -3,7 +3,7 @@
 
 AC_PREREQ([2.69])
 
-AC_INIT([PuReMD], [1.0], [ohearnku@msu.edu hma@msu.edu])
+AC_INIT([PuReMD], [3.3.18], [ohearnku@msu.edu hma@msu.edu])
 # Do not allow AC_PROG_CC to set CFLAGS (this line must be after AC_INIT but before AC_PROG_CC)
 save_CFLAGS="${CFLAGS}"
 : ${CFLAGS=""}
@@ -32,11 +32,11 @@ AC_DEFUN([AC_PROG_PDFLATEX],
 
 AC_ARG_ENABLE([serial],
 	      [AS_HELP_STRING([--enable-serial],
-			      [enable serial support @<:@default: no@:>@])],
+			      [enable serial support @<:@default: yes@:>@])],
 	      [pack_serial_enabled=${enableval}], [pack_serial_enabled=yes])
 AC_ARG_ENABLE([openmp],
 	      [AS_HELP_STRING([--enable-openmp],
-			      [enable OpenMP support @<:@default: yes@:>@])],
+			      [enable OpenMP support @<:@default: no@:>@])],
 	      [pack_openmp_enabled=${enableval}], [pack_openmp_enabled=no])
 AC_ARG_ENABLE([mpi],
 	      [AS_HELP_STRING([--enable-mpi],
