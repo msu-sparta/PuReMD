@@ -1835,8 +1835,7 @@ void GPU_Compute_Torsion_Angles( reax_system const * const system,
             &workspace->d_workspace->scratch_size[3], s, __FILE__, __LINE__ );
 
     spad = (real *) workspace->d_workspace->scratch[3];
-    update_energy = (out_control->energy_update_freq > 0
-            && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE;
+    update_energy = IS_ENERGY_STEP( out_control, data );
 #endif
 
     if ( control->virial == 0 )

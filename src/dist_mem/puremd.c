@@ -124,11 +124,7 @@ static void GPU_Post_Evolve( reax_system * const system, control_params * const 
      * center of mass just above changes the velocities after that, so the output
      * of all three ensembles comes from the sum here. */
     if ( (control->ensemble == NVE || control->ensemble == bNVT || control->ensemble == nhNVT)
-            && ((out_control->energy_update_freq > 0
-                    && (data->step - data->prev_steps) % out_control->energy_update_freq == 0)
-                || (out_control->write_steps > 0
-                    && ((data->step - data->prev_steps) % out_control->write_steps == 0
-                        || data->step % out_control->write_steps == 0))
+            && (IS_ENERGY_STEP( out_control, data ) == TRUE
                 || (out_control->restart_freq > 0
                     && (data->step - data->prev_steps) % out_control->restart_freq == 0)
                 || data->step >= control->nsteps) )
@@ -138,10 +134,8 @@ static void GPU_Post_Evolve( reax_system * const system, control_params * const 
                 data, mpi_data->comm_mesh3D );
     }
 
-    if ( (out_control->energy_update_freq > 0
-                && (data->step - data->prev_steps) % out_control->energy_update_freq == 0)
-            || (out_control->write_steps > 0
-                && data->step % out_control->write_steps == 0) )
+    /* the steps on which the energies are printed or written with a trajectory frame */
+    if ( IS_ENERGY_STEP( out_control, data ) == TRUE )
     {
         Compute_Total_Energy( system, control, data, MPI_COMM_WORLD );
     }
@@ -183,10 +177,8 @@ static void Post_Evolve( reax_system * const system, control_params * const cont
         Compute_Kinetic_Energy( system, data, mpi_data->comm_mesh3D );
     }
 
-    if ( (out_control->energy_update_freq > 0
-                && (data->step - data->prev_steps) % out_control->energy_update_freq == 0)
-            || (out_control->write_steps > 0
-                && data->step % out_control->write_steps == 0) )
+    /* the steps on which the energies are printed or written with a trajectory frame */
+    if ( IS_ENERGY_STEP( out_control, data ) == TRUE )
     {
         Compute_Total_Energy( system, control, data, MPI_COMM_WORLD );
     }

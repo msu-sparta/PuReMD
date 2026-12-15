@@ -1036,8 +1036,7 @@ void GPU_Compute_Hydrogen_Bonds( reax_system const * const system,
             (sizeof(real) * 3 + sizeof(rvec)) * system->N + sizeof(rvec) * control->blocks_N,
             __FILE__, __LINE__ );
     spad = (real *) workspace->d_workspace->scratch[2];
-    update_energy = (out_control->energy_update_freq > 0
-            && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE;
+    update_energy = IS_ENERGY_STEP( out_control, data );
 #endif
 
     hipStreamWaitEvent( control->gpu_streams[2], control->gpu_stream_events[SE_BOND_ORDER_DONE], 0 );

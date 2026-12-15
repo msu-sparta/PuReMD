@@ -4051,6 +4051,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
 }
 
 
+/* Not called any more: GPU_Compute_Forces runs GPU_Init_Forces in every step (see the
+ * note there). Kept for reference until the cleanup of the unused paths. */
 int GPU_Init_Forces_No_Charges( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace,
         reax_list ** const lists, output_controls * const out_control ) 
@@ -4727,6 +4729,8 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
 {
     int charge_flag, ret, first_pass, est_done;
     static int init_forces_done = FALSE, nonbonded_forces_part1_done = FALSE;
+    /* the charges of this step are solved and the step is being computed again */
+    static int charges_kept = FALSE;
     hipEvent_t forces_done;
 #if defined(LOG_PERFORMANCE)
     float time_elapsed, time_elapsed2, time_elapsed3;
@@ -4757,7 +4761,7 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
         }
 
         if ( first_pass == TRUE ) {
-            const int ec = (charge_flag == TRUE) ? est_first_need[0] : FALSE;
+            const int ec = est_first_need[0];
             const int eb = est_first_need[1];
             const int eh = est_first_need[2];
 
@@ -4779,13 +4783,15 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
             }
         }
 
-        if ( charge_flag == TRUE ) {
-            ret = GPU_Init_Forces( system, control, data,
-                    workspace, lists, out_control );
-        } else {
-            ret = GPU_Init_Forces_No_Charges( system, control, data,
-                    workspace, lists, out_control );
-        }
+        /* The setup with the charge matrix runs in every step, also in the steps
+         * between two charge solves (charge_freq > 1), which skip only the solve
+         * below. This setup keeps the pair candidates, the distances and the other
+         * lists derived from the neighbor list current; the setup without the charge
+         * matrix (GPU_Init_Forces_No_Charges, no longer called) does not: after a new
+         * neighbor list it read displacement vectors that the list builder no longer
+         * writes, and the next charge step found its derived lists out of date. */
+        ret = GPU_Init_Forces( system, control, data,
+                workspace, lists, out_control );
 
         if ( ret == SUCCESS ) {
             init_forces_done = TRUE;
@@ -4830,7 +4836,12 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
         /* step 152, compare mode: the pass with full rows keeps the charges of the pass
          * with trimmed rows (same positions, same charge matrix), so that the two passes
          * differ in the bond rows only */
-        if ( charge_flag == TRUE && !(gpu_ghost_trim >= 2 && ghost_trim_pass == 1) ) {
+        /* A step that is computed again (Repeat_Step below) keeps the charges of its
+         * first pass: positions and charge matrix are the same. A second solve would
+         * also store its solution a second time in the history of earlier solutions,
+         * from which the solver extrapolates its starting guess in the next steps. */
+        if ( charge_flag == TRUE && charges_kept == FALSE
+                && !(gpu_ghost_trim >= 2 && ghost_trim_pass == 1) ) {
             GPU_Compute_Charges( system, control, data,
                     workspace, out_control, mpi_data, control->gpu_streams[5] );
         }
@@ -4859,6 +4870,7 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
             hipStreamSynchronize( control->gpu_streams[0] );
             init_forces_done = FALSE;
             nonbonded_forces_part1_done = FALSE;
+            charges_kept = TRUE;
 
             return FAILURE;
         }
@@ -5017,6 +5029,7 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
 
         init_forces_done = FALSE;
         nonbonded_forces_part1_done = FALSE;
+        charges_kept = FALSE;
     }
 
     return ret;

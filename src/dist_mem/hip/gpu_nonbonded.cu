@@ -1904,8 +1904,7 @@ void GPU_Compute_NonBonded_Forces_Part1( reax_system const * const system,
     rvec *spad_rvec;
 
     if ( control->tabulate <= 0 ) {
-        update_energy = (out_control->energy_update_freq > 0
-                && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE;
+        update_energy = IS_ENERGY_STEP( out_control, data );
 #endif
 
 #if defined(LOG_PERFORMANCE)
@@ -2054,8 +2053,7 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
     hipEventRecord( control->gpu_time_events[TE_COULOMB_START], control->gpu_streams[5] );
 #endif
 
-    update_energy = (out_control->energy_update_freq > 0
-            && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE;
+    update_energy = IS_ENERGY_STEP( out_control, data );
     gpu_f_vdw_clmb_soa = 0;
 
 #if defined(GPU_ATOMIC_EV)

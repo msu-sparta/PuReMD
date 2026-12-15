@@ -632,8 +632,7 @@ void GPU_Compute_Atom_Energy( reax_system const * const system,
             sizeof(real) * 3 * system->n, __FILE__, __LINE__ );
 
     spad = (real *) workspace->d_workspace->scratch[0];
-    update_energy = (out_control->energy_update_freq > 0
-            && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE;
+    update_energy = IS_ENERGY_STEP( out_control, data );
 #endif
 
 //    k_atom_energy_part1 <<< control->blocks_n, control->gpu_block_size,

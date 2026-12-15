@@ -2905,8 +2905,7 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
     thbody = (int *) workspace->d_workspace->scratch[3];
 #if !defined(GPU_ATOMIC_EV)
     spad = (real *) workspace->d_workspace->scratch[3];
-    update_energy = (out_control->energy_update_freq > 0
-            && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE;
+    update_energy = IS_ENERGY_STEP( out_control, data );
 #endif
 
     hipStreamWaitEvent( control->gpu_streams[3], control->gpu_stream_events[SE_BOND_ORDER_DONE], 0 );

@@ -1724,6 +1724,17 @@ struct control_params
     int fsai_every;
     /* current decision for the step in progress when reneighbor_disp is set */
     int renbr_now;
+/* does the step in progress need the potential energy terms? They are printed on
+ * energy output steps and with every trajectory frame. Both are counted from the
+ * first step of the run (prev_steps: the step number of the restart file), as the
+ * output routines count them. The GPU kernels sum the energy terms only on these
+ * steps; every part of the code asks through this macro, so that the kernels and
+ * the output cannot disagree after a restart. */
+#define IS_ENERGY_STEP(oc, d) ((((oc)->energy_update_freq > 0 \
+                && ((d)->step - (d)->prev_steps) % (oc)->energy_update_freq == 0) \
+            || ((oc)->write_steps > 0 \
+                && ((d)->step - (d)->prev_steps) % (oc)->write_steps == 0)) ? TRUE : FALSE)
+
 /* is the step in progress a reneighboring step? NVE, Berendsen NVT and Nose-Hoover
  * NVT share one step routine on the GPU, which reneighbors by displacement when
  * reneighbor_disp is set; the NPT step routine reneighbors at a fixed interval */

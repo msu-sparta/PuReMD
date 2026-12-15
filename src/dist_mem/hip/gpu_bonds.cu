@@ -317,8 +317,7 @@ void GPU_Compute_Bonds( reax_system const * const system,
             sizeof(real) * system->n, __FILE__, __LINE__ );
 
     spad = (real *) workspace->d_workspace->scratch[1];
-    update_energy = (out_control->energy_update_freq > 0
-            && data->step % out_control->energy_update_freq == 0) ? TRUE : FALSE;
+    update_energy = IS_ENERGY_STEP( out_control, data );
 #endif
 
     hipStreamWaitEvent( control->gpu_streams[1], control->gpu_stream_events[SE_BOND_ORDER_DONE], 0 );
