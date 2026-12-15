@@ -877,6 +877,23 @@ by its unique extension:
     vander Waals   Coulomb   Polarization
   \end{verbatim}
 
+  Note on the constants of the electrostatic terms. As in the original
+  ReaxFF program and in LAMMPS, the charge equilibration uses 14.40 (eV \AA{})
+  for the Coulomb term, the polarization (charge) energy is converted with
+  23.02 kcal/mol per eV, and the Coulomb energy and its forces use
+  332.0638 kcal \AA{}/mol. Since $14.40 \times 23.02 = 331.488$, the charges
+  minimize an energy whose Coulomb term is 0.17\% smaller than the printed one.
+  The forces are still the exact derivative of an energy, namely of
+  \[
+    E_{\mathrm{Total}} + c \, E_{\mathrm{Polarization}}, \qquad
+    c = \frac{332.0638}{14.40 \times 23.02} - 1 = 0.001737,
+  \]
+  and this is the quantity that a constant energy (NVE) simulation conserves.
+  The printed total energy differs from it by $c \, E_{\mathrm{Polarization}}$,
+  so it follows the small fluctuations of the polarization energy. The
+  constants are kept as they are: the force fields were fitted with them, and
+  the printed energies stay comparable with those of the other ReaxFF programs.
+
 \item{\textbf{.log}} is intended for performance tracking purposes. 
   It displays the total time per step and what parts of code take 
     up how much time to compute.
