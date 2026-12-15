@@ -5,83 +5,139 @@
  <img src="https://github.com/msu-sparta/PuReMD/actions/workflows/build_test_mpi.yml/badge.svg?branch=main">
 </p>
 
-[Introduction](https://github.com/MSU-SParTA/PuReMD#introduction) |
-[Documentation](https://github.com/MSU-SParTA/PuReMD/doc) |
-[Wiki](https://github.com/MSU-SParTA/PuReMD/wikis/home)
+[Introduction](#introduction) |
+[Build](#build) |
+[Run](#run) |
+[Documentation](#documentation) |
+[Versions](#versions) |
+[Publications](#selected-publications)
 
 # Introduction
 
-This repository contains the development version of the **Pu**ReMD **Re**active
-**M**olecular **D**ynamics (PuReMD) project.  PuReMD is an open-source, highly
-performant, range-limited atomic-level molecular dynamics code which implements
-the reactive force field (ReaxFF) method coupled with a global atomic charge
-model for accurate electrostatics.  Supported dynamic charge models include
-charge equilibration (QEq), electronegativity equilization (EE), and
-atom-condensed Kohn-Sham approximated to second order (ACKS2).
+This repository contains the **Pu**ReMD **Re**active **M**olecular **D**ynamics
+(PuReMD) project.  PuReMD is an open-source, highly performant, range-limited
+atomic-level molecular dynamics code which implements the reactive force field
+(ReaxFF) method coupled with a global atomic charge model for accurate
+electrostatics.
 
-# Build Instructions
+The programs and the hardware they run on:
 
-## User
+| Program | Hardware | Configure options |
+| --- | --- | --- |
+| `puremd` | one CPU core | `--enable-serial=yes` |
+| `puremd-openmp` | the CPU cores of one node (OpenMP) | `--enable-serial=no --enable-openmp=yes` |
+| `puremd-mpi` | CPUs of one or more nodes (MPI) | `--enable-serial=no --enable-mpi=yes` |
+| `puremd-mpi-cuda` | one or more NVIDIA GPUs (MPI and CUDA) | `--enable-serial=no --enable-mpi-cuda=yes` |
+| `puremd-mpi-hip` | one or more AMD GPUs (MPI and HIP) | `--enable-serial=no --enable-mpi-hip=yes` |
 
-To build, the following software dependencies are required:
+The GPU programs compute all forces, the charges and the time integration on the
+GPU, for one GPU and for several GPUs on one or more nodes. They have been tested
+on NVIDIA A100 and H200 and on AMD MI300A.
 
-- GNU make
-- C compiler with support for the c11 standard or newer and optionally OpenMP v4.0+ (shared-memory code)
-- C++ compiler with support for the c++14 standard or newer (CUDA, MPI+CUDA versions)
-- Message Passing Interface (MPI) v2+ compliant implementation (MPI, MPI+X versions)
-- CUDA v6.0+ (CUDA, MPI+CUDA versions)
-- RocM v5.0+ (HIP, MPI+HIP versions)
+What each code supports:
+
+| | Shared memory (`puremd`, `puremd-openmp`) | Distributed memory, CPU (`puremd-mpi`) | Distributed memory, GPU (`puremd-mpi-cuda`, `puremd-mpi-hip`) |
+| --- | --- | --- | --- |
+| Charge models | QEq, EE, ACKS2 | QEq, EE, ACKS2 | QEq |
+| Ensembles | NVE, NVT (Berendsen, Nose-Hoover), NPT | NVE, NVT (Berendsen, Nose-Hoover), NPT | NVE, NVT (Berendsen, Nose-Hoover) |
+
+QEq is charge equilibration, EE electronegativity equalization, and ACKS2 the
+atom-condensed Kohn-Sham model approximated to second order.
+
+# Build
+
+## Requirements
+
+- git, GNU make
+- Autoconf v2.69 or newer, Automake v1.15 or newer, libtool v2.2 or newer
+- C compiler with support for the C11 standard, and OpenMP v4.0+ for `puremd-openmp`
 - zlib v1.2.x or newer
+- MPI library (`puremd-mpi` and the GPU programs)
+- `puremd-mpi-cuda`: C++14 compiler and the CUDA toolkit v11.0 or newer (tested with v12)
+- `puremd-mpi-hip`: ROCm v6.2 or newer with hipCUB (tested with v7.0)
 
-```bash
-# Download latest release tarball
-tar -xvf puremd-1.0.tar.gz
-cd puremd-1.0
-./configure
-make
-```
+## Instructions
 
-By default, the shared memory version with OpenMP support will be built. For other build targets,
-run ./configure --help and consult the documentation. An example of building the MPI+CUDA version
-is given below.
-
-```bash
-./configure --enable-serial=no --enable-mpi-cuda=yes
-```
-
-## Developer
-
-To build, the following versions of software are required:
-
-- git
-- Autoconf v2.69 or newer
-- Automake v1.15 or newer
-- libtool v2.2 or newer
-- GNU make
-- C compiler with support for the c11 standard or newer and optionally OpenMP v4.0+ (shared-memory code)
-- C++ compiler with support for the c++14 standard or newer (CUDA, MPI+CUDA versions)
-- MPI v2+ compliant library (MPI, MPI+CUDA versions)
-- CUDA v6.0+ (CUDA, MPI+CUDA versions)
--- Older CUDA versions (prior to v11.0) require downloading NVIDIA CUB manually (provided as a git submodule)
-- RocM v5.4+ (HIP, MPI+HIP versions)
-- zlib v1.2.x or newer
-
-Instructions:
 ```bash
 git clone https://github.com/msu-sparta/PuReMD.git
 cd PuReMD
-git submodule init
-git submodule update
 autoreconf -ivf
-./configure
-make
+./configure --enable-serial=no --enable-mpi-cuda=yes
+make -j
 ```
 
-To build tarball releases after configuring a specific build target, run the following:
+Use the configure options of the table above for the other programs. Without
+options the serial program is built. The program is written to `bin/`.
+`./configure --help` lists all options.
+
+If CUDA or ROCm is not in a standard place, add `--with-cuda=<path>` or
+`--with-hip=<path>`. The GPU architecture and other compiler flags are passed with
+`NVCCFLAGS` (CUDA) and `HIPCCFLAGS` (HIP):
 
 ```bash
-make dist
+# NVIDIA A100 (sm_90 for H200)
+./configure --enable-serial=no --enable-mpi-cuda=yes NVCCFLAGS="-O3 -arch=sm_80"
+# AMD MI300A
+./configure --enable-serial=no --enable-mpi-hip=yes --with-hip=$ROCM_PATH \
+    HIPCCFLAGS="-O3 --offload-arch=gfx942 -munsafe-fp-atomics"
 ```
+
+[HIP_PORT.md](HIP_PORT.md) explains the flags of the AMD build and shows the build on a
+Cray system.
+
+# Run
+
+Every program takes a geometry file, a force field file and a control file. For
+example, for 78,480 atoms of water on four GPUs:
+
+```bash
+cd data/benchmarks/water
+mpirun -np 4 ../../../bin/puremd-mpi-cuda water_78480.res ffield.water water_78480.control
+```
+
+- Use one MPI rank per GPU. By default a rank can use every GPU that it sees on its
+  node; `gpus_per_node` in the control file sets the number.
+- `proc_by_dim 0 0 0` in the control file lets PuReMD choose how the simulation box
+  is divided among the ranks.
+- The exchange between GPUs is chosen at the start from what the MPI library and the
+  GPU report: device memory is passed to MPI where that works, and host memory is
+  used otherwise. The manual lists the environment variables that change this.
+- The energies are written to `<simulation_name>.out` and `<simulation_name>.pot`, and
+  the time per step to `<simulation_name>.log`.
+
+The input files of the benchmark systems (300 to 340,800 atoms) are in
+`data/benchmarks`. Four of them, with 56,800 to 96,512 atoms, come with a restart
+file at 300 K and a control file that is ready to run; see
+[data/benchmarks/README.md](data/benchmarks/README.md).
+
+# Documentation
+
+- The manual describes the input files, all control file keywords with their defaults,
+  the GPU settings and the output files: [doc/src/manual.tex](doc/src/manual.tex).
+  To build the PDF, run `pdflatex manual.tex` twice in `doc/src`.
+- [HIP_PORT.md](HIP_PORT.md): how the HIP sources are generated from the CUDA sources,
+  and the AMD build.
+- [data/benchmarks/README.md](data/benchmarks/README.md): benchmark systems and how to
+  run them.
+- [ChangeLog](ChangeLog): changes of each version.
+
+# Versions
+
+The first two numbers of a version name a development step, the third counts the
+changes within it. The last commit of each step has a tag.
+
+| Version | Content |
+| --- | --- |
+| 3.3 | Corrections after a review of the whole code: thermostats, safe defaults, error checks |
+| 3.2 | Faster exchange between GPUs, on one and on several nodes |
+| 3.1 | AMD MI300A; the same tuned code for NVIDIA and AMD GPUs |
+| 3.0 | First multi-GPU version: exchange between GPUs and charge solver across GPUs |
+| 2.0 | Optimized single-GPU code; HIP sources generated from the CUDA sources |
+| 1.0 | Serial, OpenMP, MPI, MPI+CUDA and MPI+HIP codes (release candidate `v1.0-rc1`) |
+
+Control files of earlier versions: since version 3.3, `t_mass` is the coupling time in
+femtoseconds for the Nose-Hoover thermostat as well. It used to be the inverse of the
+thermostat mass, so a value such as 0.166 must be replaced (see the manual).
 
 # Selected Publications
 
@@ -98,4 +154,8 @@ Distributed-Memory Versions:
 
 Applications and Integrations:
 - ReaxFF force field optimization with gradients using JAX, [DOI: 10.1021/acs.jctc.2c00363](https://doi.org/10.1021/acs.jctc.2c00363)
-- Embedded QM/MM calcuations in Amber (Amber/ReaxFF in AmberTools), [DOI: 10.1021/acs.jpclett.2c01279](https://doi.org/10.1021/acs.jpclett.2c01279)
+- Embedded QM/MM calculations in Amber (Amber/ReaxFF in AmberTools), [DOI: 10.1021/acs.jpclett.2c01279](https://doi.org/10.1021/acs.jpclett.2c01279)
+
+# License
+
+GNU General Public License, see [COPYING](COPYING).

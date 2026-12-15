@@ -1,4 +1,50 @@
-2015-present: Complete rewrite and rebrand as the PuReMD Reactive Molecular Dynamics (PuReMD) code.
+3.3 (December 2026): Corrections after a review of the distributed-memory code and its GPU versions.
+- The Nose-Hoover thermostat works (it had no effect before). t_mass is now the coupling
+  time in fs, for both thermostats. Values such as 0.166 in older control files must be
+  replaced.
+- One step routine for NVE, Berendsen NVT and Nose-Hoover NVT on GPUs, so NVT runs use
+  the multi-GPU exchange as well.
+- Safe defaults: all visible GPUs are used if gpus_per_node is not set, the tolerance of
+  the charge solver is 3e-7, and tabulate_long_range is ignored with a warning because the
+  table gave wrong energies.
+- NPT on GPUs and MPI-IO trajectories, which did not work, are reported at the start: an NPT
+  run on GPUs stops, and the trajectory is written by the first MPI rank.
+- Bonds and angles in the trajectory files of GPU runs.
+- All ranks repeat a step together when an internal list was too small, and all ranks stop
+  when one rank finds an error.
+- Correct energies after a restart and with charge_freq > 1 on GPUs.
+- Shared-memory code: bond and hydrogen bond lists check for overflow.
+- Four benchmark systems of 56,800 to 96,512 atoms with restart files at 300 K.
+- README and manual updated.
+
+3.2 (December 2026): Multi-GPU communication.
+- Direct exchange between neighboring GPUs, also across nodes; exchange through shared
+  memory for ranks of a node if the GPU shares its memory with the host.
+- The way of the exchange is chosen at the start from what the MPI library and the GPU
+  report, or by timing on request (PUREMD_MGPU_AUTO=1).
+- Fewer exchanges per charge solve, and reneighboring on the GPU with smaller messages.
+- No work on atoms of other ranks whose results no force uses.
+
+3.1 (December 2026): AMD GPUs.
+- The HIP version runs on AMD MI300A (ROCm 7.0), from the same source and with the same
+  defaults as the CUDA version.
+- Faster kernels for short lists, atomic additions and the preconditioner.
+- Lists that start small and grow when they are full.
+- Corrections: missing forces at the boundary of the simulation box, removal of the
+  center-of-mass velocity, writes past a full list.
+
+3.0 (December 2026): First multi-GPU version.
+- Exchange between GPUs on the device.
+- Preconditioner of the charge solver (FSAI) across ranks, and variants of the CG solver
+  with fewer global sums.
+- Automatic process grid (proc_by_dim 0 0 0) that follows the atom positions.
+
+2.0 (November 2026): Optimized single-GPU code.
+- Optimized kernels, neighbor and interaction lists, and charge solver with a factorized
+  sparse approximate inverse (FSAI) preconditioner.
+- HIP sources are generated from the CUDA sources (tools/cuda2hip).
+
+2015-2025 (versions up to 1.0): Complete rewrite and rebrand as the PuReMD Reactive Molecular Dynamics (PuReMD) code.
 - Added OpenMP code.
 - Added optimized solvers for fluctuating charge models.
 - Added fluctuating charge models (electronegativity equalization [EE],
