@@ -32,7 +32,7 @@ The programs and the hardware they run on:
 
 The GPU programs compute all forces, the charges and the time integration on the
 GPU, for one GPU and for several GPUs on one or more nodes. They have been tested
-on NVIDIA A100 and H200 and on AMD MI300A.
+on NVIDIA V100, A100 and H200 and on AMD MI300A.
 
 What each code supports:
 
@@ -75,7 +75,7 @@ If CUDA or ROCm is not in a standard place, add `--with-cuda=<path>` or
 `NVCCFLAGS` (CUDA) and `HIPCCFLAGS` (HIP):
 
 ```bash
-# NVIDIA A100 (sm_90 for H200)
+# NVIDIA A100 (sm_70 for V100, sm_90 for H200)
 ./configure --enable-serial=no --enable-mpi-cuda=yes NVCCFLAGS="-O3 -arch=sm_80"
 # AMD MI300A
 ./configure --enable-serial=no --enable-mpi-hip=yes --with-hip=$ROCM_PATH \
@@ -128,10 +128,10 @@ changes within it. The last commit of each step has a tag.
 
 | Version | Content |
 | --- | --- |
-| 3.3 | Corrections after a review of the whole code: thermostats, safe defaults, error checks |
+| 3.3 | Comprehensive code review with fixes for thermostats, safe defaults, and error checks |
 | 3.2 | Faster exchange between GPUs, on one and on several nodes |
-| 3.1 | AMD MI300A; the same tuned code for NVIDIA and AMD GPUs |
-| 3.0 | First multi-GPU version: exchange between GPUs and charge solver across GPUs |
+| 3.1 | The same tuned code for NVIDIA (V100, A100, H200) and AMD GPUs (AMD MI300A) |
+| 3.0 | Optimized multi-GPU version |
 | 2.0 | Optimized single-GPU code; HIP sources generated from the CUDA sources |
 | 1.0 | Serial, OpenMP, MPI, MPI+CUDA and MPI+HIP codes (release candidate `v1.0-rc1`) |
 

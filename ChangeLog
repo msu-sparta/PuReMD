@@ -1,4 +1,4 @@
-3.3 (December 2026): Corrections after a review of the distributed-memory code and its GPU versions.
+3.3 (December 2026): Comprehensive code review with fixes for thermostats, safe defaults, and error checks.
 - The Nose-Hoover thermostat works (it had no effect before). t_mass is now the coupling
   time in fs, for both thermostats. Values such as 0.166 in older control files must be
   replaced.
@@ -25,7 +25,7 @@
 - Fewer exchanges per charge solve, and reneighboring on the GPU with smaller messages.
 - No work on atoms of other ranks whose results no force uses.
 
-3.1 (December 2026): AMD GPUs.
+3.1 (December 2026): The same tuned code for NVIDIA (V100, A100, H200) and AMD GPUs (AMD MI300A).
 - The HIP version runs on AMD MI300A (ROCm 7.0), from the same source and with the same
   defaults as the CUDA version.
 - Faster kernels for short lists, atomic additions and the preconditioner.
@@ -33,7 +33,7 @@
 - Corrections: missing forces at the boundary of the simulation box, removal of the
   center-of-mass velocity, writes past a full list.
 
-3.0 (December 2026): First multi-GPU version.
+3.0 (December 2026): Optimized multi-GPU version.
 - Exchange between GPUs on the device.
 - Preconditioner of the charge solver (FSAI) across ranks, and variants of the CG solver
   with fewer global sums.
