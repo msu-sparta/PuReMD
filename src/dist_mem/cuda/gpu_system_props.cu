@@ -492,27 +492,46 @@ GPU_GLOBAL void k_atom_velocities_random( single_body_parameters const * const s
 }
 
 
-GPU_GLOBAL void k_compute_pressure( reax_atom const * const my_atoms,
-        simulation_box const * const big_box, rvec * const int_press, int n )
+/* Diagonal of the virial of the forces of this rank: sum over its native and ghost
+ * atoms of x_i f_i (f is the gradient of the energy), before the forces on the ghost
+ * atoms are added to their owners. Every interaction term that a rank evaluates
+ * uses the positions of its own copies of the atoms (ghost atoms at their periodic
+ * images) and applies its whole gradient to these copies, so the sum over the ranks
+ * is the virial of the system, and the image offsets of the neighbor and bond lists
+ * are not needed (LAMMPS computes the virial of ReaxFF the same way,
+ * virial_fdotr_compute). One block of GPU_BLOCK_SIZE threads sums its atoms. */
+GPU_GLOBAL void k_compute_virial( reax_atom const * const my_atoms, rvec const * const f,
+        rvec * const virial, int N )
 {
-    rvec tx;
+    extern __shared__ cub::BlockReduce<double, GPU_BLOCK_SIZE>::TempStorage temp_block[];
+    rvec w;
     int i;
 
     i = blockIdx.x * blockDim.x + threadIdx.x;
 
-    if ( i >= n )
+    if ( i < N )
     {
-        return;
+        w[0] = my_atoms[i].x[0] * f[i][0];
+        w[1] = my_atoms[i].x[1] * f[i][1];
+        w[2] = my_atoms[i].x[2] * f[i][2];
+    }
+    else
+    {
+        rvec_MakeZero( w );
     }
 
-    reax_atom const * const p_atom = &my_atoms[i];
-    rvec_MakeZero( int_press[i] );
+    w[0] = cub::BlockReduce<double, GPU_BLOCK_SIZE>(*temp_block).Sum(w[0]);
+    __syncthreads( );
+    w[1] = cub::BlockReduce<double, GPU_BLOCK_SIZE>(*temp_block).Sum(w[1]);
+    __syncthreads( );
+    w[2] = cub::BlockReduce<double, GPU_BLOCK_SIZE>(*temp_block).Sum(w[2]);
 
-    /* transform x into unit box coordinates, store in tx */
-    Transform_to_UnitBox( p_atom->x, big_box, 1, tx );
-
-    /* this atom's contribution to internal pressure */
-    rvec_Multiply( int_press[i], p_atom->f, tx );
+    if ( threadIdx.x == 0 )
+    {
+        atomicAdd( (double *) &virial[0][0], (double) w[0] );
+        atomicAdd( (double *) &virial[0][1], (double) w[1] );
+        atomicAdd( (double *) &virial[0][2], (double) w[2] );
+    }
 }
 
 
@@ -882,8 +901,38 @@ extern "C" void GPU_Compute_Center_of_Mass( reax_system * const system,
 }
 
 
-/* IMPORTANT: This function assumes that current kinetic energy
- * the system is already computed
+/* NPT: the virial of the forces of this rank (see k_compute_virial), on stream 0. Call
+ * after all forces of the step are in workspace->d_workspace->f (native and ghost
+ * atoms) and before the forces on the ghost atoms are added to their owners. */
+void GPU_Compute_Virial( reax_system const * const system,
+        control_params const * const control, storage * const workspace,
+        simulation_data * const data )
+{
+    int blocks;
+
+    blocks = (system->N + GPU_BLOCK_SIZE - 1) / GPU_BLOCK_SIZE;
+
+    sCudaMemsetAsync( data->d_my_virial, 0, sizeof(rvec),
+            control->gpu_streams[0], __FILE__, __LINE__ );
+
+    if ( blocks > 0 )
+    {
+        k_compute_virial <<< blocks, GPU_BLOCK_SIZE,
+                         sizeof(cub::BlockReduce<double, GPU_BLOCK_SIZE>::TempStorage),
+                         control->gpu_streams[0] >>>
+            ( system->d_my_atoms, workspace->d_workspace->f, data->d_my_virial,
+              system->N );
+        cudaCheckError( );
+    }
+}
+
+
+/* Pressure of the step from the kinetic energy (computed before) and the virial of
+ * the forces (GPU_Compute_Virial), in GPa, per direction and averaged. The kinetic
+ * part is isotropic and the result is stored in the form of the CPU program
+ * (Compute_Pressure in ../system_props.c): int_press holds the virial divided by the
+ * box lengths, ext_press (the CPU program's sum over the image offsets of the
+ * interactions) is zero, as the virial of all atoms needs no such term.
  *
  * IMPORTANT: In Klein's paper, it is stated that a dU/dV term needs
  *  to be added when there are long-range interactions or long-range
@@ -892,44 +941,27 @@ extern "C" void GPU_Compute_Center_of_Mass( reax_system * const system,
  */
 void GPU_Compute_Pressure( reax_system * const system,
         control_params const * const control,
-        storage * const workspace, simulation_data * const  data,
+        storage * const workspace, simulation_data * const data,
         mpi_datatypes * const mpi_data )
 {
-    int ret;
-    rvec *spad_rvec, int_press;
-    simulation_box *big_box;
-    
-    big_box = &system->big_box;
+    int d, ret;
+    rvec my_virial;
+    simulation_box * const big_box = &system->big_box;
 
-    /* 0: both int and ext, 1: ext only, 2: int only */
-    if ( control->press_mode == 0 || control->press_mode == 2 )
+    sCudaMemcpyAsync( my_virial, data->d_my_virial, sizeof(rvec),
+            cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+    cudaStreamSynchronize( control->gpu_streams[0] );
+
+    ret = MPI_Allreduce( my_virial, data->int_press,
+            3, MPI_DOUBLE, MPI_SUM, mpi_data->comm_mesh3D );
+    Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+    for ( d = 0; d < 3; ++d )
     {
-        sCudaCheckMalloc( &workspace->d_workspace->scratch[0],
-                &workspace->d_workspace->scratch_size[0],
-                sizeof(rvec) * (system->n + 1), __FILE__, __LINE__ );
-        spad_rvec = (rvec *) workspace->d_workspace->scratch[0];
-
-        k_compute_pressure <<< control->blocks_n, control->gpu_block_size,
-                           0, control->gpu_streams[0] >>>
-            ( system->d_my_atoms, system->d_big_box, spad_rvec,
-              system->n );
-
-        GPU_Reduction_Sum( spad_rvec, &spad_rvec[system->n], system->n,
-                0, control->gpu_streams[0] );
-
-        sCudaMemcpyAsync( &int_press, &spad_rvec[system->n],
-                sizeof(rvec), cudaMemcpyDeviceToHost, control->gpu_streams[0],
-                __FILE__, __LINE__ );
-        cudaStreamSynchronize( control->gpu_streams[0] );
+        data->int_press[d] /= big_box->box_norms[d];
     }
-
-    /* sum up internal and external pressure */
-    ret = MPI_Allreduce( int_press, data->int_press,
-            3, MPI_DOUBLE, MPI_SUM, mpi_data->comm_mesh3D );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
-    ret = MPI_Allreduce( data->my_ext_press, data->ext_press,
-            3, MPI_DOUBLE, MPI_SUM, mpi_data->comm_mesh3D );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
+    rvec_MakeZero( data->my_ext_press );
+    rvec_MakeZero( data->ext_press );
 
     /* kinetic contribution */
     data->kin_press = 2.0 * (E_CONV * data->sys_en[E_KIN])
@@ -937,16 +969,13 @@ void GPU_Compute_Pressure( reax_system * const system,
 
     /* Calculate total pressure in each direction */
     data->tot_press[0] = data->kin_press -
-        (( data->int_press[0] + data->ext_press[0] ) /
-         ( big_box->box_norms[1] * big_box->box_norms[2] * P_CONV ));
+        (data->int_press[0] / (big_box->box_norms[1] * big_box->box_norms[2] * P_CONV));
 
     data->tot_press[1] = data->kin_press -
-        (( data->int_press[1] + data->ext_press[1] ) /
-         ( big_box->box_norms[0] * big_box->box_norms[2] * P_CONV ));
+        (data->int_press[1] / (big_box->box_norms[0] * big_box->box_norms[2] * P_CONV));
 
     data->tot_press[2] = data->kin_press -
-        (( data->int_press[2] + data->ext_press[2] ) /
-         ( big_box->box_norms[0] * big_box->box_norms[1] * P_CONV ));
+        (data->int_press[2] / (big_box->box_norms[0] * big_box->box_norms[1] * P_CONV));
 
     /* Average pressure for the whole box */
     data->iso_bar.P =

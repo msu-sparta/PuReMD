@@ -7,7 +7,7 @@
 
 ! ---- Run ----
 simulation_name          water_78480_nve    ! output files: <name>.out energies, .pot energy terms, .log time per step
-ensemble_type            0                  ! 0 NVE, 1 Berendsen NVT, 2 Nose-Hoover NVT (NPT only in the CPU program)
+ensemble_type            0                  ! 0 NVE, 1 Berendsen NVT, 2 Nose-Hoover NVT, 3 and 4 NPT (see the manual)
 nsteps                   500000             ! 125 ps
 dt                       0.25               ! fs; 0.1 or less for hot, reacting systems
 geo_format               4                  ! 0 .geo, 1 PDB, 2 BGF, 3 ASCII restart, 4 binary restart (positions and velocities)

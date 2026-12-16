@@ -694,194 +694,6 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_HB2) k_hydrogen_bonds_part1
 }
 
 
-/* one thread per atom implementation */
-GPU_GLOBAL void k_hydrogen_bonds_virial_part1( reax_atom const * const my_atoms,
-        single_body_parameters const * const sbp,
-        hbond_parameters const * const hbp, rvec * const f, reax_list far_nbr_list,
-        reax_list bond_list, reax_list hbond_list, int n, 
-        int num_atom_types, real * const e_hb_g, rvec * const ext_press_g )
-{
-    int i, j, k, pi, pk;
-    int type_i, type_j, type_k;
-    int start_j, end_j, hb_start_j, hb_end_j;
-    int *hblist, hblist_size;
-    int itr, top;
-    int nbr_jk, hbp_ijk;
-    ivec rel_jk;
-    real r_ij, r_jk, theta, cos_theta, sin_xhz4, cos_xhz1, sin_theta2;
-    real e_hb, e_hb_, exp_hb2, exp_hb3, CEhb1, CEhb2, CEhb3;
-    rvec dcos_theta_di, dcos_theta_dj, dcos_theta_dk;
-    rvec dvec_jk, temp, ext_press_l, f_j;
-#define BL (bond_list.bond_list_gpu)
-
-    j = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( j >= n )
-    {
-        return;
-    }
-
-    e_hb_ = 0.0;
-    rvec_MakeZero( ext_press_l );
-    rvec_MakeZero( f_j );
-
-    /* discover the Hydrogen bonds between i-j-k triplets.
-     * here j is H atom and there has to be some bond between i and j.
-     * Hydrogen bond is between j and k.
-     * so in this function i->X, j->H, k->Z when we map 
-     * variables onto the ones in the handout. */
-
-    /* j must be a hydrogen atom */
-    if ( sbp[ my_atoms[j].type ].p_hbond == H_ATOM )
-    {
-        hblist = NULL;
-        hblist_size = 0;
-        type_j = my_atoms[j].type;
-        start_j = Start_Index( j, &bond_list );
-        end_j = End_Index( j, &bond_list );
-        hb_start_j = Start_Index( my_atoms[j].Hindex, &hbond_list );
-        hb_end_j = End_Index( my_atoms[j].Hindex, &hbond_list );
-        top = 0;
-
-        if ( Num_Entries( j, &bond_list ) > hblist_size )
-        {
-            hblist_size = Num_Entries( j, &bond_list );
-            hblist = (int *) malloc( sizeof(int) * hblist_size );
-        }
-
-        /* search bonded atoms i to atom j (hydrogen atom) for potential hydrogen bonding */
-        for ( pi = start_j; pi < end_j; ++pi )
-        {
-            i = BL.nbr[pi];
-            type_i = my_atoms[i].type;
-
-            if ( sbp[type_i].p_hbond == H_BONDING_ATOM
-                    && BL.BO[pi] >= HB_THRESHOLD )
-            {
-                hblist[top] = pi;
-                ++top;
-            }
-        }
-
-        /* for each hbond of atom j */
-        for ( pk = hb_start_j; pk < hb_end_j; ++pk )
-        {
-            k = hbond_list.hbond_list.nbr[pk];
-            type_k = my_atoms[k].type;
-            nbr_jk = hbond_list.hbond_list.ptr[pk];
-            r_jk = far_nbr_list.far_nbr_list.d[nbr_jk];
-
-            rvec_Scale( dvec_jk, hbond_list.hbond_list.scl[pk],
-                    far_nbr_list.far_nbr_list.dvec[nbr_jk] );
-
-            /* find matching hbond to atoms j and k */
-            for ( itr = 0; itr < top; ++itr )
-            {
-                pi = hblist[itr];
-                i = BL.nbr[pi];
-
-                if ( my_atoms[i].orig_id != my_atoms[k].orig_id
-                        && hbp[ index_hbp(my_atoms[i].type, type_j, type_k, num_atom_types) ].is_valid == TRUE )
-                {
-                    type_i = my_atoms[i].type;
-                    r_ij = BL.d[pi];
-                    hbp_ijk = index_hbp(type_i, type_j, type_k, num_atom_types);
-
-                    Calculate_Theta( BL.dvec[pi], r_ij, dvec_jk, r_jk,
-                            &theta, &cos_theta );
-
-                    /* the derivative of cos(theta) */
-                    Calculate_dCos_Theta( BL.dvec[pi], r_ij, dvec_jk, r_jk,
-                            &dcos_theta_di, &dcos_theta_dj, &dcos_theta_dk );
-
-                    /* hydrogen bond energy */
-                    sin_theta2 = SIN( theta / 2.0 );
-                    sin_xhz4 = SQR( sin_theta2 );
-                    sin_xhz4 *= sin_xhz4;
-                    cos_xhz1 = ( 1.0 - cos_theta );
-                    exp_hb2 = EXP( -1.0 * hbp[hbp_ijk].p_hb2 * BL.BO[pi] );
-                    exp_hb3 = EXP( -1.0 * hbp[hbp_ijk].p_hb3 * ( hbp[hbp_ijk].r0_hb / r_jk
-                                + r_jk / hbp[hbp_ijk].r0_hb - 2.0 ) );
-
-                    e_hb = hbp[hbp_ijk].p_hb1 * (1.0 - exp_hb2) * exp_hb3 * sin_xhz4;
-                    e_hb_ += e_hb;
-
-                    CEhb1 = hbp[hbp_ijk].p_hb1 * hbp[hbp_ijk].p_hb2 * exp_hb2 * exp_hb3 * sin_xhz4;
-                    CEhb2 = -0.5 * hbp[hbp_ijk].p_hb1 * (1.0 - exp_hb2) * exp_hb3 * cos_xhz1;
-                    CEhb3 = hbp[hbp_ijk].p_hb3 * e_hb * (hbp[hbp_ijk].r0_hb / SQR( r_jk )
-                            + -1.0 / hbp[hbp_ijk].r0_hb);
-
-                    /* hydrogen bond forces */
-                    /* dbo term */
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-                    atomicAdd( &BL.Cdbo[pi], CEhb1 );
-#else
-                    BL.Cdbo_hbonds[pi] += CEhb1;
-#endif
-
-                    /* for pressure coupling, terms that are not related to bond order
-                     * derivatives are added directly into pressure vector/tensor */
-                    /* dcos terms */
-                    rvec_Scale( temp, CEhb2, dcos_theta_di );
-#if defined(GPU_KERNEL_ATOMIC)
-                    atomic_rvecAdd( f[i], temp );
-#else
-                    rvec_Add( BL.f_hb[pi], temp );
-#endif
-                    rvec_iMultiply( temp, BL.rel_box[pi], temp );
-                    rvec_Add( ext_press_l, temp );
-
-                    rvec_ScaledAdd( f_j, CEhb2, dcos_theta_dj );
-
-                    ivec_Scale( rel_jk, hbond_list.hbond_list.scl[pk],
-                            far_nbr_list.far_nbr_list.rel_box[nbr_jk] );
-                    rvec_Scale( temp, CEhb2, dcos_theta_dk );
-//#if defined(GPU_KERNEL_ATOMIC)
-                    atomic_rvecAdd( f[k], temp );
-//#else
-//                    rvec_Add( hbond_list.hbond_list.f_hb[pk], temp );
-//#endif
-                    rvec_iMultiply( temp, rel_jk, temp );
-                    rvec_Add( ext_press_l, temp );
-
-                    /* dr terms */
-                    rvec_ScaledAdd( f_j, -1.0 * CEhb3 / r_jk, dvec_jk ); 
-
-                    rvec_Scale( temp, CEhb3 / r_jk, dvec_jk );
-//#if defined(GPU_KERNEL_ATOMIC)
-                    atomic_rvecAdd( f[k], temp );
-//#else
-//                    rvec_Add( hbond_list.hbond_list.f_hb[pk], temp );
-//#endif
-                    rvec_iMultiply( temp, rel_jk, temp );
-                    rvec_Add( ext_press_l, temp );
-                }
-            }
-        }
-
-        if ( hblist != NULL )
-        {
-            free( hblist );
-        }
-    }
-
-#if defined(GPU_KERNEL_ATOMIC) || defined(GPU_STREAM_SINGLE_ACCUM)
-    atomic_rvecAdd( f[j], f_j );
-#else
-    rvec_Add( f[j], f_j );
-#endif
-#if defined(GPU_ATOMIC_EV)
-    atomicAdd( (double *) e_hb_g, (double) e_hb_ );
-    atomic_rvecAdd( *ext_press_g, ext_press_l );
-#else
-    e_hb_g[j] = e_hb_;
-    rvec_Copy( ext_press_g[j], ext_press_l );
-#endif
-
-#undef BL
-}
-
-
 #if !defined(GPU_KERNEL_ATOMIC)
 /* Accumulate forces stored in the bond list
  * using a one thread per atom implementation */
@@ -1046,7 +858,6 @@ void GPU_Compute_Hydrogen_Bonds( reax_system const * const system,
 #if !defined(GPU_ATOMIC_EV)
     int update_energy;
     real *spad;
-    rvec *rvec_spad;
 #endif
 
 #if defined(LOG_PERFORMANCE)
@@ -1056,11 +867,6 @@ void GPU_Compute_Hydrogen_Bonds( reax_system const * const system,
 #if defined(GPU_ATOMIC_EV)
     sCudaMemsetAsync( &data->d_my_en[E_HB], 0, sizeof(real),
             control->gpu_streams[2], __FILE__, __LINE__ );
-    if ( control->virial == 1 )
-    {
-        sCudaMemsetAsync( &data->d_my_ext_press, 0, sizeof(rvec),
-                control->gpu_streams[2], __FILE__, __LINE__ );
-    }
 #else
     sCudaCheckMalloc( &workspace->d_workspace->scratch[2],
             &workspace->d_workspace->scratch_size[2],
@@ -1072,8 +878,6 @@ void GPU_Compute_Hydrogen_Bonds( reax_system const * const system,
 
     cudaStreamWaitEvent( control->gpu_streams[2], control->gpu_stream_events[SE_BOND_ORDER_DONE], 0 );
 
-    if ( control->virial == 0 )
-    {
 //        k_hydrogen_bonds_part1 <<< control->blocks_n, control->gpu_block_size, 0, control->gpu_streams[2] >>>
 //                ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_hbp,
 //#if defined(GPU_STREAM_SINGLE_ACCUM)
@@ -1089,74 +893,54 @@ void GPU_Compute_Hydrogen_Bonds( reax_system const * const system,
 //                  spad
 //#endif
 //                );
-        
-        /* hydrogen bond kernel on the compact records (steps 56, 61); the
-         * atom-array kernel below serves calls where the records were not
-         * packed again since the last call */
-        if ( d_vdw_pack != NULL && gpu_vdw_pack_gen != hb_pack_gen_seen )
-        {
-            /* the records were packed in this step (GPU_Init_Forces, stream 0) */
-            hb_pack_gen_seen = gpu_vdw_pack_gen;
-            cudaStreamWaitEvent( control->gpu_streams[2], pack_ev, 0 );
-
-        k_hydrogen_bonds_part1_pack2 <<< control->blocks_warp_n, control->gpu_block_size,
-                                   sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                   control->gpu_streams[2] >>>
-                ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_hbp,
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-                  workspace->d_workspace->f,
-#else
-                  workspace->d_workspace->f_hb,
-#endif
-                  *(lists[FAR_NBRS]), *(lists[BONDS]), *(lists[HBONDS]),
-                  system->n, system->reax_param.num_atom_types,
-#if defined(GPU_ATOMIC_EV)
-                  &data->d_my_en[E_HB]
-#else
-                  spad
-#endif
-                  , d_vdw_pack, MIN( control->nonb_cut, control->hbond_cut ), control->reaxff_smooth );
-        }
-        else
-        {
-        k_hydrogen_bonds_part1_opt <<< control->blocks_warp_n, control->gpu_block_size,
-                                   sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                   control->gpu_streams[2] >>>
-                ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_hbp,
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-                  workspace->d_workspace->f,
-#else
-                  workspace->d_workspace->f_hb,
-#endif
-                  *(lists[FAR_NBRS]), *(lists[BONDS]), *(lists[HBONDS]),
-                  system->n, system->reax_param.num_atom_types,
-#if defined(GPU_ATOMIC_EV)
-                  &data->d_my_en[E_HB]
-#else
-                  spad
-#endif
-                  , MIN( control->nonb_cut, control->hbond_cut ), control->reaxff_smooth
-                );
-        }
-    }
-    else if ( control->virial == 1 )
+    
+    /* hydrogen bond kernel on the compact records (steps 56, 61); the
+     * atom-array kernel below serves calls where the records were not
+     * packed again since the last call */
+    if ( d_vdw_pack != NULL && gpu_vdw_pack_gen != hb_pack_gen_seen )
     {
-        k_hydrogen_bonds_virial_part1 <<< control->blocks_n, control->gpu_block_size,
-                                      0, control->gpu_streams[2] >>>
-                ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_hbp,
+        /* the records were packed in this step (GPU_Init_Forces, stream 0) */
+        hb_pack_gen_seen = gpu_vdw_pack_gen;
+        cudaStreamWaitEvent( control->gpu_streams[2], pack_ev, 0 );
+
+    k_hydrogen_bonds_part1_pack2 <<< control->blocks_warp_n, control->gpu_block_size,
+                               sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                               control->gpu_streams[2] >>>
+            ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_hbp,
 #if defined(GPU_STREAM_SINGLE_ACCUM)
-                  workspace->d_workspace->f,
+              workspace->d_workspace->f,
 #else
-                  workspace->d_workspace->f_hb,
+              workspace->d_workspace->f_hb,
 #endif
-                  *(lists[FAR_NBRS]), *(lists[BONDS]), *(lists[HBONDS]),
-                  system->n, system->reax_param.num_atom_types,
+              *(lists[FAR_NBRS]), *(lists[BONDS]), *(lists[HBONDS]),
+              system->n, system->reax_param.num_atom_types,
 #if defined(GPU_ATOMIC_EV)
-                  &data->d_my_en[E_HB], &data->d_my_ext_press
+              &data->d_my_en[E_HB]
 #else
-                  spad, (rvec *) (&spad[system->n])
+              spad
 #endif
-                );
+              , d_vdw_pack, MIN( control->nonb_cut, control->hbond_cut ), control->reaxff_smooth );
+    }
+    else
+    {
+    k_hydrogen_bonds_part1_opt <<< control->blocks_warp_n, control->gpu_block_size,
+                               sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                               control->gpu_streams[2] >>>
+            ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.d_hbp,
+#if defined(GPU_STREAM_SINGLE_ACCUM)
+              workspace->d_workspace->f,
+#else
+              workspace->d_workspace->f_hb,
+#endif
+              *(lists[FAR_NBRS]), *(lists[BONDS]), *(lists[HBONDS]),
+              system->n, system->reax_param.num_atom_types,
+#if defined(GPU_ATOMIC_EV)
+              &data->d_my_en[E_HB]
+#else
+              spad
+#endif
+              , MIN( control->nonb_cut, control->hbond_cut ), control->reaxff_smooth
+            );
     }
     cudaCheckError( );
 
@@ -1164,14 +948,6 @@ void GPU_Compute_Hydrogen_Bonds( reax_system const * const system,
     if ( update_energy == TRUE )
     {
         GPU_Reduction_Sum( spad, &data->d_my_en[E_HB], system->n, 2,
-                control->gpu_streams[2] );
-    }
-
-    if ( control->virial == 1 )
-    {
-        rvec_spad = (rvec *) (&spad[system->n]);
-
-        GPU_Reduction_Sum( rvec_spad, &data->d_my_ext_press, system->n, 2,
                 control->gpu_streams[2] );
     }
 #endif

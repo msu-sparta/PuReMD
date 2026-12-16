@@ -28,6 +28,8 @@
 void GPU_Scale_Velocities_NPT( reax_system * const, control_params const * const,
         real, rvec );
 
+void GPU_Scale_Kinetic_Energy( simulation_data * const, real );
+
 int GPU_Velocity_Verlet_NVE( reax_system*, control_params*,
         simulation_data*, storage*, reax_list**, output_controls*,
         mpi_datatypes* );

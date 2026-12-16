@@ -24,6 +24,8 @@ void GPU_Allocate_System( reax_system * const, control_params const * const );
 
 void GPU_Allocate_Grid( reax_system * const, control_params const * const );
 
+void GPU_Reallocate_Grid( reax_system * const, control_params const * const );
+
 void GPU_Allocate_Simulation_Data( simulation_data * const, cudaStream_t );
 
 void GPU_Allocate_Workspace_Part1( control_params const * const, storage * const, int );

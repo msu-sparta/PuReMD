@@ -5,6 +5,7 @@
 
 #include "gpu_bonds.h"
 #include "gpu_bond_orders.h"
+#include "gpu_box.h"
 #include "gpu_charges.h"
 #include "gpu_copy.h"
 #include "gpu_helpers.h"
@@ -16,6 +17,7 @@
 #include "gpu_reduction.h"
 #include "gpu_reset_tools.h"
 #include "gpu_spar_lin_alg.h"
+#include "gpu_system_props.h"
 #include "gpu_torsion_angles.h"
 #include "gpu_utils.h"
 #include "gpu_valence_angles.h"
@@ -1536,9 +1538,12 @@ GPU_GLOBAL void k_init_bonds_opt( reax_atom * const my_atoms,
 
 
 /* Set the flag if some native atom has moved more than the given distance
- * (squared) since the bond candidates were last collected */
+ * (squared) since the bond candidates were last collected. NPT: box_ref holds the
+ * box lengths at that time (else NULL), and the distance is half the skin less the
+ * change of the box since then (GPU_Box_Margin_Thr2) */
 GPU_GLOBAL void k_bond_cand_check( reax_atom const * const my_atoms,
-        rvec const * const xref, int n, real thr2, int * const flag )
+        rvec const * const xref, int n, real thr2, int * const flag,
+        real const * const box_ref, real skin, real L0, real L1, real L2 )
 {
     int i;
     real dx, dy, dz;
@@ -1547,6 +1552,10 @@ GPU_GLOBAL void k_bond_cand_check( reax_atom const * const my_atoms,
 
     if ( i >= n ) {
         return;
+    }
+
+    if ( box_ref != NULL ) {
+        thr2 = GPU_Box_Margin_Thr2( skin, box_ref, L0, L1, L2 );
     }
 
     dx = my_atoms[i].x[0] - xref[i][0];
@@ -1559,15 +1568,27 @@ GPU_GLOBAL void k_bond_cand_check( reax_atom const * const my_atoms,
 }
 
 
-/* Remember the positions at which the bond candidates were collected */
+/* Remember the positions at which the bond candidates were collected, and for NPT
+ * the box lengths (box_ref, else NULL) */
 GPU_GLOBAL void k_bond_cand_save( reax_atom const * const my_atoms,
-        rvec * const xref, int n, int const * const flag )
+        rvec * const xref, int n, int const * const flag,
+        real * const box_ref, real L0, real L1, real L2 )
 {
     int i;
 
     i = blockIdx.x * blockDim.x + threadIdx.x;
 
-    if ( i >= n || *flag == 0 ) {
+    if ( *flag == 0 ) {
+        return;
+    }
+
+    if ( i == 0 && box_ref != NULL ) {
+        box_ref[0] = L0;
+        box_ref[1] = L1;
+        box_ref[2] = L2;
+    }
+
+    if ( i >= n ) {
         return;
     }
 
@@ -3240,6 +3261,8 @@ static long trim_cmp_en_steps = 0, trim_cmp_nviol = 0;
 static double trim_cmp_max[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 }, trim_cmp_fmax[5] = { 0.0, 0.0, 0.0, 0.0, 0.0 };
 static double trim_cmp_en_max = 0.0;
 rvec *d_bond_xref = NULL;
+/* NPT: box lengths at which the bond candidates were collected (3 reals, device) */
+real *d_bond_box = NULL;
 /* step 47: squared half skin of the bond candidates and the result of the host side
  * displacement check of this step (-1: not checked) */
 real gpu_bond_cand_thr2 = -1.0;
@@ -3418,6 +3441,9 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                     bond_cand_skin = skin_in;
                 }
                 sCudaMalloc( (void **) &d_bond_cand_flag, sizeof(int), __FILE__, __LINE__ );
+                if ( control->ensemble == sNPT || control->ensemble == iNPT ) {
+                    sCudaMalloc( (void **) &d_bond_box, sizeof(real) * 3, __FILE__, __LINE__ );
+                }
 
                 if ( d_bond_rmax == NULL ) {
                     /* largest distance at which the uncorrected bond order of a pair
@@ -3532,7 +3558,9 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                     k_bond_cand_check <<< control->blocks_n, control->gpu_block_size,
                                       0, control->gpu_streams[1] >>>
                         ( system->d_my_atoms, d_bond_xref, system->n,
-                          0.25 * bond_cand_skin * bond_cand_skin, d_bond_cand_flag );
+                          0.25 * bond_cand_skin * bond_cand_skin, d_bond_cand_flag,
+                          d_bond_box, bond_cand_skin, system->big_box.box_norms[0],
+                          system->big_box.box_norms[1], system->big_box.box_norms[2] );
                     cudaCheckError( );
                 }
             }
@@ -3562,7 +3590,9 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
 
             k_bond_cand_save <<< control->blocks_n, control->gpu_block_size,
                              0, control->gpu_streams[1] >>>
-                ( system->d_my_atoms, d_bond_xref, system->n, d_bond_cand_flag );
+                ( system->d_my_atoms, d_bond_xref, system->n, d_bond_cand_flag,
+                  d_bond_box, system->big_box.box_norms[0],
+                  system->big_box.box_norms[1], system->big_box.box_norms[2] );
             cudaCheckError( );
             }
 
@@ -4570,6 +4600,12 @@ static void GPU_Compute_Total_Force( reax_system * const system, control_params 
             return;
         }
         Ghost_Trim_Compare( system, control, data, workspace );
+    }
+
+    /* NPT: the virial of the forces of this rank, before the forces on the ghost
+     * atoms are folded back to their owners */
+    if ( control->virial == 1 ) {
+        GPU_Compute_Virial( system, control, workspace, data );
     }
 
     /* single rank, periodic: fold the ghost forces back on the device */

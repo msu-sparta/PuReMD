@@ -350,6 +350,25 @@ void GPU_Allocate_Grid( reax_system * const system,
 }
 
 
+/* NPT: the host grid was set up again for a new box with another number of cells
+ * (Update_Grid): the device arrays of the grid get the new sizes. The contents are
+ * copied by GPU_Copy_Grid_Host_to_Device. */
+void GPU_Reallocate_Grid( reax_system * const system,
+        control_params const * const control )
+{
+    grid * const device = &system->d_my_grid;
+
+    sCudaFree( device->str, __FILE__, __LINE__ );
+    sCudaFree( device->end, __FILE__, __LINE__ );
+    sCudaFree( device->cutoff, __FILE__, __LINE__ );
+    sCudaFree( device->nbrs_x, __FILE__, __LINE__ );
+    sCudaFree( device->nbrs_cp, __FILE__, __LINE__ );
+    sCudaFree( device->rel_box, __FILE__, __LINE__ );
+
+    GPU_Allocate_Grid( system, control );
+}
+
+
 void GPU_Deallocate_Grid_Cell_Atoms( reax_system * const system,
         control_params const * const control )
 {
@@ -478,7 +497,7 @@ void GPU_Allocate_System( reax_system * const system,
 
 void GPU_Allocate_Simulation_Data( simulation_data * const data, cudaStream_t s )
 {
-    sCudaMalloc( (void **) &data->d_my_ext_press,
+    sCudaMalloc( (void **) &data->d_my_virial,
             sizeof(rvec), __FILE__, __LINE__ );
     sCudaMalloc( (void **) &data->d_my_en,
             sizeof(real) * E_N, __FILE__, __LINE__ );

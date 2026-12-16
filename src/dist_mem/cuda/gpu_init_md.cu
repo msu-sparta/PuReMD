@@ -323,18 +323,15 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
     /* gpu_exchange_auto: automatic choice of the exchange settings (gpu_copy.cu) */
     GPU_Halo_Auto_Keyword( control->gpu_exchange_auto );
 
-    /* NPT (ensemble_type 3, 4 and 5) is not supported on GPUs yet. The device copy of
-     * the external pressure is declared as a value and used as a device pointer
-     * (d_my_ext_press in reax_types.h), so an NPT run ended at its first device call
-     * with an error of the GPU runtime (invalid argument in a memset), and the
-     * pressure coupling on the device has never been run or checked against the
-     * host code. The run ends here with a message that says so. */
-    if ( control->ensemble == sNPT || control->ensemble == iNPT || control->ensemble == NPT )
+    /* NPT on GPUs: the Berendsen barostat with an orthogonal box, isotropic
+     * (ensemble_type 4) or with one factor per direction (ensemble_type 3).
+     * Anisotropic NPT (ensemble_type 5, a box that changes its shape) is not
+     * implemented, here as in the CPU program. */
+    if ( control->ensemble == NPT )
     {
         if ( system->my_rank == MASTER_NODE )
         {
-            fprintf( stderr, "[ERROR] ensemble_type = %d (NPT) is not supported on GPUs yet: the pressure coupling of the GPU code has not been validated. Use ensemble_type 0 (NVE), 1 (Berendsen NVT) or 2 (Nose-Hoover NVT). Terminating...\n",
-                    control->ensemble );
+            fprintf( stderr, "[ERROR] ensemble_type = 5 (anisotropic NPT) is not implemented. Use ensemble_type 4 (isotropic NPT) or 3 (semi-isotropic NPT: one box factor per direction). Terminating...\n" );
             fflush( stderr );
         }
 

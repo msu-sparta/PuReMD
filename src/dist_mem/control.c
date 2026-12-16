@@ -65,12 +65,24 @@ static char const * const unused_params_cpu[] =
 };
 
 /* used only by the CPU program: the GPU programs rebuild their preconditioner with
- * the neighbor lists, do not sparsify the charge matrix and stop for NPT */
+ * the neighbor lists, do not sparsify the charge matrix, and compute the pressure from
+ * all forces at once (press_mode selects parts of the CPU program's sum) */
 static char const * const unused_params_gpu[] =
 {
-    "cm_solver_pre_comp_refactor", "cm_domain_sparsity", "pressure", "p_mass",
-    "press_mode", NULL
+    "cm_solver_pre_comp_refactor", "cm_domain_sparsity", "press_mode", NULL
 };
+
+
+/* TRUE if the word is a number (the values of a keyword can be followed by the words
+ * of a comment) */
+static int Is_Number( char const * const word )
+{
+    char *end;
+
+    strtod( word, &end );
+
+    return (end != word && *end == '\0') ? TRUE : FALSE;
+}
 
 
 /* appends name to the list unless it is already in it or the list is full */
@@ -687,33 +699,28 @@ void Read_Control_File( const char * const control_file, control_params * const 
             }
             else if ( strncmp(tmp[0], "pressure", MAX_LINE) == 0 )
             {
-                if ( control->ensemble == iNPT )
+                /* GPa: one value for all three directions, or one per direction
+                 * (sNPT); read in any order relative to ensemble_type */
+                val = sstrtod( tmp[1], __FILE__, __LINE__ );
+                control->P[0] = val;
+                control->P[1] = val;
+                control->P[2] = val;
+                if ( c >= 4 && Is_Number( tmp[2] ) == TRUE && Is_Number( tmp[3] ) == TRUE )
                 {
-                    val = sstrtod( tmp[1], __FILE__, __LINE__ );
-                    control->P[0] = val;
-                    control->P[1] = val;
-                    control->P[2] = val;
-                }
-                else if ( control->ensemble == sNPT )
-                {
-                    control->P[0] = sstrtod( tmp[1], __FILE__, __LINE__ );
                     control->P[1] = sstrtod( tmp[2], __FILE__, __LINE__ );
                     control->P[2] = sstrtod( tmp[3], __FILE__, __LINE__ );
                 }
             }
             else if ( strncmp(tmp[0], "p_mass", MAX_LINE) == 0 )
             {
-                // convert p_mass from fs to ps
-                if ( control->ensemble == iNPT )
+                /* coupling time of the barostat: one value or one per direction
+                 * (sNPT), converted from fs to ps */
+                val = sstrtod( tmp[1], __FILE__, __LINE__ ) * 1.e-3;
+                control->Tau_P[0] = val;
+                control->Tau_P[1] = val;
+                control->Tau_P[2] = val;
+                if ( c >= 4 && Is_Number( tmp[2] ) == TRUE && Is_Number( tmp[3] ) == TRUE )
                 {
-                    val = sstrtod( tmp[1], __FILE__, __LINE__ ) * 1.e-3;
-                    control->Tau_P[0] = val;
-                    control->Tau_P[1] = val;
-                    control->Tau_P[2] = val;
-                }
-                else if ( control->ensemble == sNPT )
-                {
-                    control->Tau_P[0] = sstrtod( tmp[1], __FILE__, __LINE__ ) * 1.e-3;
                     control->Tau_P[1] = sstrtod( tmp[2], __FILE__, __LINE__ ) * 1.e-3;
                     control->Tau_P[2] = sstrtod( tmp[3], __FILE__, __LINE__ ) * 1.e-3;
                 }

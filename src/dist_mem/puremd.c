@@ -119,11 +119,12 @@ static void GPU_Post_Evolve( reax_system * const system, control_params * const 
 
     /* The kinetic energy and temperature are read only on output and restart steps,
      * so they are summed over the atoms only there. An NVE step does not compute
-     * them at all. The two thermostats compute them in every step for their own
-     * use and keep the stored values current, but the removal of the motion of the
-     * center of mass just above changes the velocities after that, so the output
-     * of all three ensembles comes from the sum here. */
-    if ( (control->ensemble == NVE || control->ensemble == bNVT || control->ensemble == nhNVT)
+     * them at all. The thermostats (also those of the NPT ensembles) compute them in
+     * every step for their own use and keep the stored values current, but the
+     * removal of the motion of the center of mass just above changes the velocities
+     * after that, so the output of all ensembles comes from the sum here. */
+    if ( (control->ensemble == NVE || control->ensemble == bNVT || control->ensemble == nhNVT
+                || control->ensemble == sNPT || control->ensemble == iNPT)
             && (IS_ENERGY_STEP( out_control, data ) == TRUE
                 || (out_control->restart_freq > 0
                     && (data->step - data->prev_steps) % out_control->restart_freq == 0)
@@ -321,6 +322,12 @@ int simulate( const void * const handle )
         GPU_Compute_Kinetic_Energy( system, control, workspace,
                 data, mpi_data->comm_mesh3D );
 
+        /* NPT: pressure of step 0, for the output */
+        if ( control->virial == 1 )
+        {
+            GPU_Compute_Pressure( system, control, workspace, data, mpi_data );
+        }
+
         /* force of the Nose-Hoover thermostat at step 0, from the kinetic energy */
         if ( control->ensemble == nhNVT )
         {
@@ -431,6 +438,12 @@ int simulate( const void * const handle )
         }
 
         Compute_Kinetic_Energy( system, data, mpi_data->comm_mesh3D );
+
+        /* NPT: pressure of step 0, for the output */
+        if ( control->virial == 1 )
+        {
+            Compute_Pressure( system, control, data, mpi_data );
+        }
 
         /* force of the Nose-Hoover thermostat at step 0, from the kinetic energy */
         if ( control->ensemble == nhNVT )

@@ -1,3 +1,21 @@
+3.5 (December 2026): NPT on GPUs.
+- Berendsen NPT with an orthogonal box in the GPU programs (CUDA and HIP), for one and for
+  several GPUs: ensemble_type 4 (isotropic, one factor for the three box lengths) and 3 (one
+  factor per direction). Ensemble 5 (anisotropic, the box changes its shape) is not
+  implemented and stops at the start, as in the CPU program.
+- The pressure on GPUs comes from the virial of all forces of a rank, the sum of x f over
+  its atoms and the periodic images it holds, taken before the forces on the images are
+  added to their owners (as LAMMPS for ReaxFF). It needs no image offsets in the lists.
+  In the CPU program the two ways agree to 1e-8 GPa, and with reaxff_smooth 1 they agree
+  with the volume derivative of the energy to 0.01%.
+- NPT runs use the same step routine, force kernels and exchange between GPUs as NVE runs.
+  The old virial kernels of the GPU code, which had never been run, are removed. The
+  neighbor lists are built again when the displacement of an atom plus the change of the
+  box since the last build reaches the buffer, and the grid follows the box.
+- pressure and p_mass take one value (all directions) or three, before or after
+  ensemble_type. sNPT with one p_mass value stopped with an allocation error before.
+- The pressure of step 0 is printed in NPT runs (it was 0).
+
 3.4 (December 2026): Energy conserving ReaxFF variants behind the control keyword reaxff_smooth.
 - reaxff_smooth 0 (default) is canonical ReaxFF, as in 3.3.
 - reaxff_smooth 1: tapered ReaxFF of Furman and Wales (2019). Smooth switches replace the

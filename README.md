@@ -39,7 +39,7 @@ What each code supports:
 | | Shared memory (`puremd`, `puremd-openmp`) | Distributed memory, CPU (`puremd-mpi`) | Distributed memory, GPU (`puremd-mpi-cuda`, `puremd-mpi-hip`) |
 | --- | --- | --- | --- |
 | Charge models | QEq, EE, ACKS2 | QEq, EE, ACKS2 | QEq |
-| Ensembles | NVE, NVT (Berendsen, Nose-Hoover), NPT | NVE, NVT (Berendsen, Nose-Hoover), NPT | NVE, NVT (Berendsen, Nose-Hoover) |
+| Ensembles | NVE, NVT (Berendsen, Nose-Hoover), NPT | NVE, NVT (Berendsen, Nose-Hoover), NPT (Berendsen, isotropic and per direction) | NVE, NVT (Berendsen, Nose-Hoover), NPT (Berendsen, isotropic and per direction) |
 
 QEq is charge equilibration, EE electronegativity equalization, and ACKS2 the
 atom-condensed Kohn-Sham model approximated to second order.

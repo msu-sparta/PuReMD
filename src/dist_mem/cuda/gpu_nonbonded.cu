@@ -266,152 +266,6 @@ GPU_GLOBAL void k_vdW_coulomb_energy_full( reax_atom const * const my_atoms,
 }
 
 
-/* Compute virial terms, energies, and forces due to van der Waals and Coulomb interactions
- * where the far neighbors list is in full format
- *
- * This implementation assigns one thread per atom */
-GPU_GLOBAL void k_vdW_coulomb_energy_virial_full( reax_atom const * const my_atoms,
-        two_body_parameters const * const tbp, real const * const gp_l, int vdw_type,
-        real cutoff, double * const tap_coef, double const * const dtap_coef, rvec * const f,
-        reax_list far_nbr_list, int n, int num_atom_types, 
-        real * const e_vdW_g, real * const e_ele_g, rvec * const ext_press_g )
-{
-    int i, j, pj;
-    int start_i, end_i, orig_i, orig_j, tbp_ij;
-    real self_coef;
-    real powr_vdW1, powgi_vdW1;
-    real r_ij, fn13, exp1, exp2, e_base, de_base;
-    real tap, dtap, dfn13, CEvd, CEclmb;
-    real dr3gamij_1, dr3gamij_3;
-    real e_ele_, e_vdW_, e_core, de_core, e_clb, de_clb;
-    rvec temp, f_i, ext_press_;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= n ) {
-        return;
-    }
-
-    const real p_vdW1 = gp_l[28];
-    const real p_vdW1i = 1.0 / p_vdW1;
-    e_vdW_ = 0.0;
-    e_ele_ = 0.0;
-    rvec_MakeZero( f_i );
-    rvec_MakeZero( ext_press_ );
-
-    start_i = Start_Index( i, &far_nbr_list );
-    end_i = End_Index( i, &far_nbr_list );
-    orig_i = my_atoms[i].orig_id;
-
-    for ( pj = start_i; pj < end_i; ++pj ) {
-        j = far_nbr_list.far_nbr_list.nbr[pj];
-        orig_j = my_atoms[j].orig_id;
-
-        if ( far_nbr_list.far_nbr_list.d[pj] <= cutoff && orig_i < orig_j ) {
-            r_ij = far_nbr_list.far_nbr_list.d[pj];
-            tbp_ij = index_tbp(my_atoms[i].type, my_atoms[j].type, num_atom_types);
-
-            /* i == j: self-interaction from periodic image,
-             * important for supporting small boxes! */
-            self_coef = (orig_i == orig_j) ? 0.5 : 1.0;
-
-            /* Calculate Taper and its derivative */
-            tap = tap_coef[7] * r_ij
-                + tap_coef[6];
-            tap = tap * r_ij + tap_coef[5];
-            tap = tap * r_ij + tap_coef[4];
-            tap = tap * r_ij + tap_coef[3];
-            tap = tap * r_ij + tap_coef[2];
-            tap = tap * r_ij + tap_coef[1];
-            tap = tap * r_ij + tap_coef[0];
-
-            dtap = dtap_coef[6] * r_ij
-                + dtap_coef[5];
-            dtap = dtap * r_ij + dtap_coef[4];
-            dtap = dtap * r_ij + dtap_coef[3];
-            dtap = dtap * r_ij + dtap_coef[2];
-            dtap = dtap * r_ij + dtap_coef[1];
-            dtap = dtap * r_ij + dtap_coef[0];
-
-            /* vdWaals Calculations */
-            if ( vdw_type == 1 || vdw_type == 3 ) {
-                /* shielding */
-                powr_vdW1 = POW( r_ij, p_vdW1 );
-                powgi_vdW1 = POW( 1.0 / tbp[tbp_ij].gamma_w, p_vdW1 );
-
-                fn13 = POW( powr_vdW1 + powgi_vdW1, p_vdW1i );
-                exp1 = EXP( tbp[tbp_ij].alpha * (1.0 - fn13 / tbp[tbp_ij].r_vdW) );
-                exp2 = EXP( 0.5 * tbp[tbp_ij].alpha * (1.0 - fn13 / tbp[tbp_ij].r_vdW) );
-                e_base = tbp[tbp_ij].D * (exp1 - 2.0 * exp2);
-
-                e_vdW_ += self_coef * (e_base * tap);
-
-                dfn13 = POW( r_ij, p_vdW1 - 1.0 )
-                    * POW( powr_vdW1 + powgi_vdW1, p_vdW1i - 1.0 );
-                de_base = (tbp[tbp_ij].D * tbp[tbp_ij].alpha / tbp[tbp_ij].r_vdW) * (exp2 - exp1) * dfn13;
-            }
-            /* no shielding */
-            else {
-                exp1 = EXP( tbp[tbp_ij].alpha * (1.0 - r_ij / tbp[tbp_ij].r_vdW) );
-                exp2 = EXP( 0.5 * tbp[tbp_ij].alpha * (1.0 - r_ij / tbp[tbp_ij].r_vdW) );
-                e_base = tbp[tbp_ij].D * (exp1 - 2.0 * exp2);
-
-                e_vdW_ += self_coef * (e_base * tap);
-
-                de_base = (tbp[tbp_ij].D * tbp[tbp_ij].alpha / tbp[tbp_ij].r_vdW) * (exp2 - exp1);
-            }
-
-            /* calculate inner core repulsion */
-            if ( vdw_type == 2 || vdw_type == 3 ) {
-                e_core = tbp[tbp_ij].ecore * EXP( tbp[tbp_ij].acore * (1.0 - (r_ij / tbp[tbp_ij].rcore)) );
-                e_vdW_ += self_coef * (e_core * tap);
-
-                de_core = -(tbp[tbp_ij].acore / tbp[tbp_ij].rcore) * e_core;
-            } else {
-                e_core = 0.0;
-                de_core = 0.0;
-            }
-
-            CEvd = self_coef * ( (de_base + de_core) * tap
-                    + (e_base + e_core) * dtap );
-
-            /* Coulomb Calculations */
-            dr3gamij_1 = r_ij * r_ij * r_ij + tbp[tbp_ij].gamma;
-            dr3gamij_3 = RCBRT( dr3gamij_1 );
-            e_clb = C_ELE * (my_atoms[i].q * my_atoms[j].q) * dr3gamij_3;
-            e_ele_ += self_coef * (e_clb * tap);
-
-            de_clb = -C_ELE * (my_atoms[i].q * my_atoms[j].q)
-                    * (r_ij * r_ij) / POW( dr3gamij_1, 4.0 / 3.0 );
-            CEclmb = self_coef * (de_clb * tap + e_clb * dtap);
-
-            /* for pressure coupling, terms not related to bond order 
-               derivatives are added directly into pressure vector/tensor */
-            rvec_Scale( temp,
-                    -(CEvd + CEclmb) / r_ij, far_nbr_list.far_nbr_list.dvec[pj] );
-            rvec_Add( f_i, temp );
-            rvec_Scale( temp, -1.0, temp );
-            atomic_rvecAdd( f[j], temp );
-
-            rvec_iMultiply( temp,
-                    far_nbr_list.far_nbr_list.rel_box[pj], temp );
-            rvec_Add( ext_press_, temp );
-        }
-    }
-
-    atomic_rvecAdd( f[i], f_i );
-#if defined(GPU_ATOMIC_EV)
-    atomicAdd( (double *) e_vdW_g, (double) e_vdW_ );
-    atomicAdd( (double *) e_ele_g, (double) e_ele_ );
-    atomic_rvecAdd( *ext_press_g, ext_press_ );
-#else
-    e_vdW_g[i] = e_vdW_;
-    e_ele_g[i] = e_ele_;
-    rvec_Copy( ext_press_g[j], ext_press_ );
-#endif
-}
-
-
 /* Compute energies and forces due to van der Waals and Coulomb interactions
  * where the far neighbors list is in full format
  *
@@ -1593,174 +1447,11 @@ GPU_GLOBAL void k_coulomb_energy_full_opt( reax_atom const * const my_atoms,
 }
 
 
-/* Compute virial terms, energies, and forces due to van der Waals and Coulomb interactions
- * where the far neighbors list is in full format
- *
- * This implementation assigns one warp of threads per atom */
-GPU_GLOBAL void k_vdW_coulomb_energy_virial_full_opt( reax_atom const * const my_atoms,
-        two_body_parameters const * const tbp, real const * const gp_l, int vdw_type,
-        real cutoff, double * const tap_coef, double const * const dtap_coef,
-        rvec * const f, reax_list far_nbr_list, int n, int num_atom_types, 
-        real * const e_vdW_g, real * const e_ele_g, rvec * const ext_press_g )
-{
-    extern __shared__ cub::WarpReduce<double>::TempStorage temp_storage[];
-    int i, j, pj;
-    int start_i, end_i, orig_i, orig_j, tbp_ij;
-    real self_coef;
-    real powr_vdW1, powgi_vdW1;
-    real r_ij, fn13, exp1, exp2, e_base, de_base;
-    real tap, dtap, dfn13, CEvd, CEclmb;
-    real dr3gamij_1, dr3gamij_3;
-    real e_vdW_, e_ele_, e_core, de_core, e_clb, de_clb;
-    rvec temp, f_i, ext_press_;
-    int thread_id, warp_id, lane_id;
-
-    thread_id = blockIdx.x * blockDim.x + threadIdx.x;
-    warp_id = thread_id / warpSize;
-
-    if ( warp_id >= n ) {
-        return;
-    }
-
-    lane_id = thread_id % warpSize; 
-    i = warp_id;
-    const real p_vdW1 = gp_l[28];
-    const real p_vdW1i = 1.0 / p_vdW1;
-    e_vdW_ = 0.0;
-    e_ele_ = 0.0;
-    rvec_MakeZero( f_i );
-    rvec_MakeZero( ext_press_ );
-
-    start_i = Start_Index( i, &far_nbr_list );
-    end_i = End_Index( i, &far_nbr_list );
-    orig_i = my_atoms[i].orig_id;
-
-    pj = start_i + lane_id;
-    while ( pj < end_i ) {
-        j = far_nbr_list.far_nbr_list.nbr[pj];
-        orig_j = my_atoms[j].orig_id;
-
-        if ( far_nbr_list.far_nbr_list.d[pj] <= cutoff && orig_i < orig_j ) {
-            r_ij = far_nbr_list.far_nbr_list.d[pj];
-            tbp_ij = index_tbp(my_atoms[i].type, my_atoms[j].type, num_atom_types);
-
-            /* i == j: self-interaction from periodic image,
-             * important for supporting small boxes! */
-            self_coef = (orig_i == orig_j) ? 0.5 : 1.0;
-
-            /* Calculate Taper and its derivative */
-            tap = tap_coef[7] * r_ij
-                + tap_coef[6];
-            tap = tap * r_ij + tap_coef[5];
-            tap = tap * r_ij + tap_coef[4];
-            tap = tap * r_ij + tap_coef[3];
-            tap = tap * r_ij + tap_coef[2];
-            tap = tap * r_ij + tap_coef[1];
-            tap = tap * r_ij + tap_coef[0];
-
-            dtap = dtap_coef[6] * r_ij
-                + dtap_coef[5];
-            dtap = dtap * r_ij + dtap_coef[4];
-            dtap = dtap * r_ij + dtap_coef[3];
-            dtap = dtap * r_ij + dtap_coef[2];
-            dtap = dtap * r_ij + dtap_coef[1];
-            dtap = dtap * r_ij + dtap_coef[0];
-
-            /* vdWaals Calculations */
-            if ( vdw_type == 1 || vdw_type == 3 ) {
-                /* shielding */
-                powr_vdW1 = POW( r_ij, p_vdW1 );
-                powgi_vdW1 = POW( 1.0 / tbp[tbp_ij].gamma_w, p_vdW1 );
-
-                fn13 = POW( powr_vdW1 + powgi_vdW1, p_vdW1i );
-                exp1 = EXP( tbp[tbp_ij].alpha * (1.0 - fn13 / tbp[tbp_ij].r_vdW) );
-                exp2 = EXP( 0.5 * tbp[tbp_ij].alpha * (1.0 - fn13 / tbp[tbp_ij].r_vdW) );
-                e_base = tbp[tbp_ij].D * (exp1 - 2.0 * exp2);
-
-                e_vdW_ += self_coef * (e_base * tap);
-
-                dfn13 = POW( r_ij, p_vdW1 - 1.0 )
-                    * POW( powr_vdW1 + powgi_vdW1, p_vdW1i - 1.0 );
-                de_base = (tbp[tbp_ij].D * tbp[tbp_ij].alpha / tbp[tbp_ij].r_vdW) * (exp2 - exp1) * dfn13;
-            }
-            /* no shielding */
-            else {
-                exp1 = EXP( tbp[tbp_ij].alpha * (1.0 - r_ij / tbp[tbp_ij].r_vdW) );
-                exp2 = EXP( 0.5 * tbp[tbp_ij].alpha * (1.0 - r_ij / tbp[tbp_ij].r_vdW) );
-                e_base = tbp[tbp_ij].D * (exp1 - 2.0 * exp2);
-
-                e_vdW_ += self_coef * (e_base * tap);
-
-                de_base = (tbp[tbp_ij].D * tbp[tbp_ij].alpha / tbp[tbp_ij].r_vdW) * (exp2 - exp1);
-            }
-
-            /* calculate inner core repulsion */
-            if ( vdw_type == 2 || vdw_type == 3 ) {
-                e_core = tbp[tbp_ij].ecore * EXP( tbp[tbp_ij].acore * (1.0 - (r_ij / tbp[tbp_ij].rcore)) );
-                e_vdW_ += self_coef * (e_core * tap);
-
-                de_core = -(tbp[tbp_ij].acore / tbp[tbp_ij].rcore) * e_core;
-            } else {
-                e_core = 0.0;
-                de_core = 0.0;
-            }
-
-            CEvd = self_coef * ( (de_base + de_core) * tap
-                    + (e_base + e_core) * dtap );
-
-            /* Coulomb Calculations */
-            dr3gamij_1 = r_ij * r_ij * r_ij + tbp[tbp_ij].gamma;
-            dr3gamij_3 = RCBRT( dr3gamij_1 );
-            e_clb = C_ELE * (my_atoms[i].q * my_atoms[j].q) * dr3gamij_3;
-            e_ele_ += self_coef * (e_clb * tap);
-
-            de_clb = -C_ELE * (my_atoms[i].q * my_atoms[j].q)
-                    * (r_ij * r_ij) / POW( dr3gamij_1, 4.0 / 3.0 );
-            CEclmb = self_coef * (de_clb * tap + e_clb * dtap);
-
-            /* for pressure coupling, terms not related to bond order 
-               derivatives are added directly into pressure vector/tensor */
-            rvec_Scale( temp,
-                    -(CEvd + CEclmb) / r_ij, far_nbr_list.far_nbr_list.dvec[pj] );
-            rvec_Add( f_i, temp );
-            rvec_Scale( temp, -1.0, temp );
-            atomic_rvecAdd( f[j], temp );
-
-            rvec_iMultiply( temp,
-                    far_nbr_list.far_nbr_list.rel_box[pj], temp );
-            rvec_Add( ext_press_, temp );
-        }
-
-        pj += warpSize;
-    }
-
-    e_vdW_ = cub::WarpReduce<double>(temp_storage[warp_id]).Sum(e_vdW_);
-    e_ele_ = cub::WarpReduce<double>(temp_storage[warp_id]).Sum(e_ele_);
-    f_i[0] = cub::WarpReduce<double>(temp_storage[warp_id]).Sum(f_i[0]);
-    f_i[1] = cub::WarpReduce<double>(temp_storage[warp_id]).Sum(f_i[1]);
-    f_i[2] = cub::WarpReduce<double>(temp_storage[warp_id]).Sum(f_i[2]);
-
-    /* first thread within a warp writes warp-level sum to global memory */
-    if ( lane_id == 0 ) {
-        atomic_rvecAdd( f[i], f_i );
-#if defined(GPU_ATOMIC_EV)
-        atomicAdd( (double *) e_vdW_g, (double) e_vdW_ );
-        atomicAdd( (double *) e_ele_g, (double) e_ele_ );
-        atomic_rvecAdd( *ext_press_g, ext_press_ );
-#else
-        e_vdW_g[i] = e_vdW_;
-        e_ele_g[i] = e_ele_;
-        rvec_Copy( ext_press_g[j], ext_press_ );
-#endif
-    }
-}
-
-
 /* one thread per atom implementation */
 GPU_GLOBAL void k_vdW_coulomb_energy_tab_full( reax_atom const * const my_atoms, 
-        real cutoff, int virial, rvec * const f, reax_list far_nbr_list, 
+        real cutoff, rvec * const f, reax_list far_nbr_list, 
         LR_lookup_table * const t_LR, int n, int num_atom_types, 
-        real * const e_vdW_g, real * const e_ele_g, rvec * const ext_press_g )
+        real * const e_vdW_g, real * const e_ele_g )
 {
     int i, j, pj, r;
     int type_i, type_j;
@@ -1768,7 +1459,7 @@ GPU_GLOBAL void k_vdW_coulomb_energy_tab_full( reax_atom const * const my_atoms,
     real r_ij, self_coef, base, dif;
     real e_vdW_, e_ele_;
     real CEvd, CEclmb;
-    rvec temp, f_i, ext_press_;
+    rvec temp, f_i;
     LR_lookup_table *t;
 
     i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1780,7 +1471,6 @@ GPU_GLOBAL void k_vdW_coulomb_energy_tab_full( reax_atom const * const my_atoms,
     e_ele_ = 0.0;
     e_vdW_ = 0.0;
     rvec_MakeZero( f_i );
-    rvec_MakeZero( ext_press_ );
 
     type_i = my_atoms[i].type;
     start_i = Start_Index( i, &far_nbr_list );
@@ -1817,26 +1507,11 @@ GPU_GLOBAL void k_vdW_coulomb_energy_tab_full( reax_atom const * const my_atoms,
             CEclmb = (((t->CEclmb[r].d * dif + t->CEclmb[r].c) * dif + t->CEclmb[r].b)
                 * dif + t->CEclmb[r].a) * self_coef * my_atoms[i].q * my_atoms[j].q;
 
-            if ( virial == 0 ) {
-                rvec_Scale( temp,
-                        -(CEvd + CEclmb) / r_ij, far_nbr_list.far_nbr_list.dvec[pj] );
-                rvec_Add( f_i, temp );
-                rvec_Scale( temp, -1.0, temp );
-                atomic_rvecAdd( f[j], temp );
-            }
-            /* NPT, iNPT or sNPT */
-            else {
-                /* for pressure coupling, terms not related to bond order derivatives
-                   are added directly into pressure vector/tensor */
-                rvec_Scale( temp,
-                        -(CEvd + CEclmb) / r_ij, far_nbr_list.far_nbr_list.dvec[pj] );
-                rvec_Add( f_i, temp );
-                rvec_Scale( temp, -1.0, temp );
-                atomic_rvecAdd( f[j], temp );
-
-                rvec_iMultiply( temp, far_nbr_list.far_nbr_list.rel_box[pj], temp );
-                rvec_Add( ext_press_, temp );
-            }
+            rvec_Scale( temp,
+                    -(CEvd + CEclmb) / r_ij, far_nbr_list.far_nbr_list.dvec[pj] );
+            rvec_Add( f_i, temp );
+            rvec_Scale( temp, -1.0, temp );
+            atomic_rvecAdd( f[j], temp );
         }
     }
 
@@ -1844,15 +1519,9 @@ GPU_GLOBAL void k_vdW_coulomb_energy_tab_full( reax_atom const * const my_atoms,
 #if defined(GPU_ATOMIC_EV)
     atomicAdd( (double *) e_vdW_g, (double) e_vdW_ );
     atomicAdd( (double *) e_ele_g, (double) e_ele_ );
-    if ( virial == 1 ) {
-        atomic_rvecAdd( *ext_press_g, ext_press_ );
-    }
 #else
     e_vdW_g[i] = e_vdW_;
     e_ele_g[i] = e_ele_;
-    if ( virial == 1 ) {
-        rvec_Copy( ext_press_g[j], ext_press_ );
-    }
 #endif
 }
 
@@ -1902,7 +1571,6 @@ void GPU_Compute_NonBonded_Forces_Part1( reax_system const * const system,
     int update_energy;
     size_t s;
     real *spad;
-    rvec *spad_rvec;
 
     if ( control->tabulate <= 0 ) {
         update_energy = IS_ENERGY_STEP( out_control, data );
@@ -1915,16 +1583,8 @@ void GPU_Compute_NonBonded_Forces_Part1( reax_system const * const system,
 #if defined(GPU_ATOMIC_EV)
         sCudaMemsetAsync( &data->d_my_en[E_VDW], 0, sizeof(real),
                 control->gpu_streams[4], __FILE__, __LINE__ );
-        if ( control->virial == 1 ) {
-            sCudaMemsetAsync( &data->d_my_ext_press, 0, sizeof(rvec),
-                    control->gpu_streams[4], __FILE__, __LINE__ );
-        }
 #else
-        if ( control->virial == 1 ) {
-            s = (sizeof(real) + sizeof(rvec)) * system->n + sizeof(rvec) * control->blocks_n;
-        } else {
-            s = sizeof(real) * system->n;
-        }
+        s = sizeof(real) * system->n;
         sCudaCheckMalloc( &workspace->d_workspace->scratch[4],
                 &workspace->d_workspace->scratch_size[4],
                 s, __FILE__, __LINE__ );
@@ -1934,82 +1594,60 @@ void GPU_Compute_NonBonded_Forces_Part1( reax_system const * const system,
         cudaStreamWaitEvent( control->gpu_streams[4],
                 control->gpu_stream_events[SE_INIT_DIST_DONE], 0 );
 
-        if ( control->virial == 0 ) {
-            if ( system->reax_param.gp.vdw_type == 1 ) {
-                k_vdW_energy_type1_full_opt <<< control->blocks_warp_n, control->gpu_block_size,
-                                         sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                         control->gpu_streams[4] >>>
-                    ( system->d_my_atoms, system->reax_param.d_tbp,
-                      system->reax_param.gp.d_l, control->nonb_cut,
-                      workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-                      workspace->d_workspace->f,
-#else
-                      workspace->d_workspace->f_vdw,
-#endif
-                      *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types, 
-#if defined(GPU_ATOMIC_EV)
-                      &data->d_my_en[E_VDW]
-#else
-                      spad
-#endif
-                    );
-            } else if ( system->reax_param.gp.vdw_type == 2 ) {
-                k_vdW_energy_type2_full_opt <<< control->blocks_warp_n, control->gpu_block_size,
-                                         sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                         control->gpu_streams[4] >>>
-                    ( system->d_my_atoms, system->reax_param.d_tbp, control->nonb_cut,
-                      workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-                      workspace->d_workspace->f,
-#else
-                      workspace->d_workspace->f_vdw,
-#endif
-                      *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types, 
-#if defined(GPU_ATOMIC_EV)
-                      &data->d_my_en[E_VDW]
-#else
-                      spad
-#endif
-                    );
-            } else if ( system->reax_param.gp.vdw_type == 3 ) {
-                k_vdW_energy_type3_full_opt <<< control->blocks_warp_n, control->gpu_block_size,
-                                         sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                         control->gpu_streams[4] >>>
-                    ( system->d_my_atoms, system->reax_param.d_tbp, 
-                      system->reax_param.gp.d_l, control->nonb_cut,
-                      workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-                      workspace->d_workspace->f,
-#else
-                      workspace->d_workspace->f_vdw,
-#endif
-                      *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types, 
-#if defined(GPU_ATOMIC_EV)
-                      &data->d_my_en[E_VDW]
-#else
-                      spad
-#endif
-                    );
-            }
-        } else if ( control->virial == 1 ) {
-            k_vdW_coulomb_energy_virial_full_opt <<< control->blocks_warp_n, control->gpu_block_size,
-                                                 sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                                 control->gpu_streams[4] >>>
-                ( system->d_my_atoms, system->reax_param.d_tbp, system->reax_param.gp.d_l,
-                  system->reax_param.gp.vdw_type, control->nonb_cut,
+        if ( system->reax_param.gp.vdw_type == 1 ) {
+            k_vdW_energy_type1_full_opt <<< control->blocks_warp_n, control->gpu_block_size,
+                                     sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                                     control->gpu_streams[4] >>>
+                ( system->d_my_atoms, system->reax_param.d_tbp,
+                  system->reax_param.gp.d_l, control->nonb_cut,
                   workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
 #if defined(GPU_STREAM_SINGLE_ACCUM)
                   workspace->d_workspace->f,
 #else
-                  workspace->d_workspace->f_vdw_clmb,
+                  workspace->d_workspace->f_vdw,
 #endif
                   *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types, 
 #if defined(GPU_ATOMIC_EV)
-                  &data->d_my_en[E_VDW], &data->d_my_en[E_ELE],
-                  &data->d_my_ext_press
+                  &data->d_my_en[E_VDW]
 #else
-                  spad, &spad[system->n], (rvec *) (&spad[2 * system->n])
+                  spad
+#endif
+                );
+        } else if ( system->reax_param.gp.vdw_type == 2 ) {
+            k_vdW_energy_type2_full_opt <<< control->blocks_warp_n, control->gpu_block_size,
+                                     sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                                     control->gpu_streams[4] >>>
+                ( system->d_my_atoms, system->reax_param.d_tbp, control->nonb_cut,
+                  workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
+#if defined(GPU_STREAM_SINGLE_ACCUM)
+                  workspace->d_workspace->f,
+#else
+                  workspace->d_workspace->f_vdw,
+#endif
+                  *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types, 
+#if defined(GPU_ATOMIC_EV)
+                  &data->d_my_en[E_VDW]
+#else
+                  spad
+#endif
+                );
+        } else if ( system->reax_param.gp.vdw_type == 3 ) {
+            k_vdW_energy_type3_full_opt <<< control->blocks_warp_n, control->gpu_block_size,
+                                     sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                                     control->gpu_streams[4] >>>
+                ( system->d_my_atoms, system->reax_param.d_tbp, 
+                  system->reax_param.gp.d_l, control->nonb_cut,
+                  workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
+#if defined(GPU_STREAM_SINGLE_ACCUM)
+                  workspace->d_workspace->f,
+#else
+                  workspace->d_workspace->f_vdw,
+#endif
+                  *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types, 
+#if defined(GPU_ATOMIC_EV)
+                  &data->d_my_en[E_VDW]
+#else
+                  spad
 #endif
                 );
         }
@@ -2020,13 +1658,6 @@ void GPU_Compute_NonBonded_Forces_Part1( reax_system const * const system,
             /* reduction for vdw */
             GPU_Reduction_Sum( spad, &data->d_my_en[E_VDW], system->n,
                     4, control->gpu_streams[4] );
-        }
-
-        if ( control->virial == 1 ) {
-            spad_rvec = (rvec *) (&spad[system->n]);
-
-            GPU_Reduction_Sum( spad_rvec, &data->d_my_ext_press,
-                    system->n, 4, control->gpu_streams[4] );
         }
 #endif
 
@@ -2047,7 +1678,6 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
 #if !defined(GPU_ATOMIC_EV)
     size_t s;
     real *spad;
-    rvec *spad_rvec;
 #endif
 
 #if defined(LOG_PERFORMANCE)
@@ -2065,31 +1695,19 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
     sCudaMemsetAsync( &data->d_my_en[E_VDW], 0, sizeof(real),
             control->gpu_streams[5], __FILE__, __LINE__ );
 #endif
-    if ( control->virial == 1 ) {
-        sCudaMemsetAsync( &data->d_my_ext_press, 0, sizeof(rvec),
-                control->gpu_streams[5], __FILE__, __LINE__ );
-    }
 #else
-    if ( control->virial == 1 ) {
 #if defined(FUSED_VDW_COULOMB)
-        s = (sizeof(real) * 2 + sizeof(rvec)) * system->n + sizeof(rvec) * control->blocks_n;
+    s = sizeof(real) * 2 * system->n;
 #else
-        s = (sizeof(real) + sizeof(rvec)) * system->n + sizeof(rvec) * control->blocks_n;
+    s = sizeof(real) * system->n;
 #endif
-    } else {
-#if defined(FUSED_VDW_COULOMB)
-        s = sizeof(real) * 2 * system->n;
-#else
-        s = sizeof(real) * system->n;
-#endif
-    }
     sCudaCheckMalloc( &workspace->d_workspace->scratch[5],
             &workspace->d_workspace->scratch_size[5],
             s, __FILE__, __LINE__ );
     spad = (real *) workspace->d_workspace->scratch[5];
 #endif
 
-    if ( control->tabulate <= 0 && control->virial == 0 ) {
+    if ( control->tabulate <= 0 ) {
 #if defined(FUSED_VDW_COULOMB)
 //           k_vdW_coulomb_energy_full <<< control->blocks_n, control->gpu_block_size,
 //                                     0, control->gpu_streams[5] >>>
@@ -2298,49 +1916,10 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
 #endif
             );
 #endif
-    } else if ( control->tabulate <= 0 && control->virial == 1 ) {
-//            k_vdW_coulomb_energy_virial_full <<< control->blocks_n, control->gpu_block_size,
-//                                             0, control->gpu_streams[5] >>>
-//                ( system->d_my_atoms, system->reax_param.d_tbp, system->reax_param.gp.d_l,
-//                  system->reax_param.gp.vdw_type, control->nonb_cut,
-//                  workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
-//    #if defined(GPU_STREAM_SINGLE_ACCUM)
-//                  workspace->d_workspace->f,
-//    #else
-//                  workspace->d_workspace->f_vdw_clmb,
-//    #endif
-//                  *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types, 
-//    #if defined(GPU_ATOMIC_EV)
-//                  &data->d_my_en[E_VDW], &data->d_my_en[E_ELE],
-//                  &data->d_my_ext_press
-//    #else
-//                  spad, &spad[system->n], (rvec *) (&spad[2 * system->n])
-//    #endif
-//            );
-
-        k_vdW_coulomb_energy_virial_full_opt <<< control->blocks_warp_n, control->gpu_block_size,
-                                             sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                             control->gpu_streams[5] >>>
-            ( system->d_my_atoms, system->reax_param.d_tbp, system->reax_param.gp.d_l,
-              system->reax_param.gp.vdw_type, control->nonb_cut,
-              workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
-#if defined(GPU_STREAM_SINGLE_ACCUM)
-              workspace->d_workspace->f,
-#else
-              workspace->d_workspace->f_vdw_clmb,
-#endif
-              *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types, 
-#if defined(GPU_ATOMIC_EV)
-              &data->d_my_en[E_VDW], &data->d_my_en[E_ELE],
-              &data->d_my_ext_press
-#else
-              spad, &spad[system->n], (rvec *) (&spad[2 * system->n])
-#endif
-            );
     } else if ( control->tabulate > 0 ) {
         k_vdW_coulomb_energy_tab_full <<< control->blocks_n, control->gpu_block_size,
                                       0, control->gpu_streams[5] >>>
-            ( system->d_my_atoms, control->nonb_cut, control->virial,
+            ( system->d_my_atoms, control->nonb_cut,
 #if defined(GPU_STREAM_SINGLE_ACCUM)
               workspace->d_workspace->f,
 #else
@@ -2349,10 +1928,9 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
               *(lists[FAR_NBRS]), workspace->d_workspace->LR, system->n,
               system->reax_param.num_atom_types, 
 #if defined(GPU_ATOMIC_EV)
-              &data->d_my_en[E_VDW], &data->d_my_en[E_ELE],
-              &data->d_my_ext_press
+              &data->d_my_en[E_VDW], &data->d_my_en[E_ELE]
 #else
-              spad, &spad[system->n], (rvec *) (&spad[2 * system->n])
+              spad, &spad[system->n]
 #endif
             );
     }
@@ -2374,17 +1952,6 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
                 spad,
 #endif
                 &data->d_my_en[E_ELE], system->n, 5, control->gpu_streams[5] );
-    }
-
-    if ( control->virial == 1 ) {
-#if defined(FUSED_VDW_COULOMB)
-        spad_rvec = (rvec *) (&spad[2 * system->n]);
-#else
-        spad_rvec = (rvec *) (&spad[system->n]);
-#endif
-
-        GPU_Reduction_Sum( spad_rvec, &data->d_my_ext_press,
-                system->n, 5, control->gpu_streams[5] );
     }
 #endif
 

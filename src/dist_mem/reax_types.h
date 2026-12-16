@@ -1741,11 +1741,11 @@ struct control_params
             || ((oc)->write_steps > 0 \
                 && ((d)->step - (d)->prev_steps) % (oc)->write_steps == 0)) ? TRUE : FALSE)
 
-/* is the step in progress a reneighboring step? NVE, Berendsen NVT and Nose-Hoover
- * NVT share one step routine on the GPU, which reneighbors by displacement when
- * reneighbor_disp is set; the NPT step routine reneighbors at a fixed interval */
-#define IS_RENBR_STEP(c, d) (((c)->reneighbor_disp != 0 && ((c)->ensemble == NVE \
-                || (c)->ensemble == bNVT || (c)->ensemble == nhNVT)) \
+/* is the step in progress a reneighboring step? All ensembles share one step routine
+ * on the GPU, which reneighbors by displacement when reneighbor_disp is set (in NPT
+ * runs with the change of the box since the last list taken into account) and at a
+ * fixed interval otherwise */
+#define IS_RENBR_STEP(c, d) (((c)->reneighbor_disp != 0) \
         ? (c)->renbr_now \
         : ((((d)->step - (d)->prev_steps) % (c)->reneighbor == 0) ? TRUE : FALSE))
     /* far neighbor (Verlet list) interaction cutoff, in Angstroms */
@@ -2140,8 +2140,9 @@ struct simulation_data
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
     /* energies for ReaxFF potential terms and system (partials for this processor) (GPU) */
     real *d_my_en;
-    /**/
-    rvec d_my_ext_press;
+    /* NPT: diagonal of the virial of the forces that this processor computed,
+     * sum of x_i f_i over its native and ghost atoms (GPU) */
+    rvec *d_my_virial;
 #endif
 };
 
