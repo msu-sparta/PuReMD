@@ -22,6 +22,20 @@
 #include "gpu_utils.h"
 
 
+/* Whether the far neighbor list stores the pair distances and distance vectors. With
+ * dist_otf on (the default) the kernels compute the distances from the positions, so
+ * neither is allocated (v3.6.1: vectors, v3.6.2: distances, which only the storage
+ * estimates still read; they compute them now). Set by GPU_Set_Far_List_Storage before
+ * the far list is first made. */
+static int far_store_dist = TRUE;
+
+
+extern "C" void GPU_Set_Far_List_Storage( int store_dist )
+{
+    far_store_dist = store_dist;
+}
+
+
 /* Allocate space for interaction list
  *
  * n: num. of elements to be allocated for list
@@ -53,12 +67,21 @@ extern "C" void GPU_Make_List( int n, int max_intrs, int type,
         case TYP_FAR_NEIGHBOR:
             sHipMalloc( (void **) &l->far_nbr_list.nbr, 
                     sizeof(int) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->far_nbr_list.rel_box, 
-                    sizeof(ivec) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->far_nbr_list.d, 
-                    sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->far_nbr_list.dvec, 
-                    sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
+            /* v3.6.1: no image offsets on GPUs; no kernel reads them (the pressure
+             * of NPT is the sum of x_i f_i over the atoms and their images) */
+            l->far_nbr_list.rel_box = NULL;
+            if ( far_store_dist == TRUE )
+            {
+                sHipMalloc( (void **) &l->far_nbr_list.d, 
+                        sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
+                sHipMalloc( (void **) &l->far_nbr_list.dvec, 
+                        sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
+            }
+            else
+            {
+                l->far_nbr_list.d = NULL;
+                l->far_nbr_list.dvec = NULL;
+            }
             break;
 
         case TYP_BOND:
@@ -68,8 +91,8 @@ extern "C" void GPU_Make_List( int n, int max_intrs, int type,
                     sizeof(int) * l->max_intrs, __FILE__, __LINE__ );
             sHipMalloc( (void **) &l->bond_list_gpu.dbond_index,
                     sizeof(int) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->bond_list_gpu.rel_box,
-                    sizeof(ivec) * l->max_intrs, __FILE__, __LINE__ );
+            /* v3.6.1: no image offsets (see the far list) */
+            l->bond_list_gpu.rel_box = NULL;
             sHipMalloc( (void **) &l->bond_list_gpu.d,
                     sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
             sHipMalloc( (void **) &l->bond_list_gpu.dvec,
@@ -112,8 +135,8 @@ extern "C" void GPU_Make_List( int n, int max_intrs, int type,
                     sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
             sHipMalloc( (void **) &l->bond_list_gpu.dBOp,
                     sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->bond_list_gpu.dln_BOp_s,
-                    sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
+            /* v3.6.1: dln_BOp_s is neither written nor read on GPUs (since step 64) */
+            l->bond_list_gpu.dln_BOp_s = NULL;
             sHipMalloc( (void **) &l->bond_list_gpu.dln_BOp_pi,
                     sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
             sHipMalloc( (void **) &l->bond_list_gpu.dln_BOp_pi2,
@@ -216,16 +239,22 @@ extern "C" void GPU_Delete_List( reax_list * const l )
     {
         case TYP_FAR_NEIGHBOR:
             sHipFree( l->far_nbr_list.nbr, __FILE__, __LINE__ );
-            sHipFree( l->far_nbr_list.rel_box, __FILE__, __LINE__ );
-            sHipFree( l->far_nbr_list.d, __FILE__, __LINE__ );
-            sHipFree( l->far_nbr_list.dvec, __FILE__, __LINE__ );
+            if ( l->far_nbr_list.d != NULL )
+            {
+                sHipFree( l->far_nbr_list.d, __FILE__, __LINE__ );
+                l->far_nbr_list.d = NULL;
+            }
+            if ( l->far_nbr_list.dvec != NULL )
+            {
+                sHipFree( l->far_nbr_list.dvec, __FILE__, __LINE__ );
+                l->far_nbr_list.dvec = NULL;
+            }
             break;
 
         case TYP_BOND:
             sHipFree( l->bond_list_gpu.nbr, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.sym_index, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.dbond_index, __FILE__, __LINE__ );
-            sHipFree( l->bond_list_gpu.rel_box, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.d, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.dvec, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.BO, __FILE__, __LINE__ );
@@ -247,7 +276,6 @@ extern "C" void GPU_Delete_List( reax_list * const l )
             sHipFree( l->bond_list_gpu.C3dbopi2, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.C4dbopi2, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.dBOp, __FILE__, __LINE__ );
-            sHipFree( l->bond_list_gpu.dln_BOp_s, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.dln_BOp_pi, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.dln_BOp_pi2, __FILE__, __LINE__ );
 #if !defined(GPU_KERNEL_ATOMIC)

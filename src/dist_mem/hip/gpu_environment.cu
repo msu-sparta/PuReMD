@@ -111,16 +111,26 @@ static int GPU_Device_Of_Rank( reax_system const * const system,
 }
 
 
-extern "C" void GPU_Setup_Environment( reax_system const * const system,
+/* GPU of this rank, chosen once (GPU_Select_Device) */
+static int gpu_selected_device = -1;
+
+
+/* Choose and set the GPU of this rank. Called right after the control file is read,
+ * before the first pinned host allocation (the atom array, PreAllocate_Space): pinned
+ * memory allocated before a device is set opens a context on the first GPU, so every
+ * rank of a node held a context of about 0.4 GB on GPU 0 besides the one on its own
+ * GPU. GPU_Setup_Environment calls it too, in case it was not called before. */
+extern "C" void GPU_Select_Device( reax_system const * const system,
         control_params * const control )
 {
-    int i, least_priority, greatest_priority, is_stream_priority_supported;
     int deviceCount, dev;
     hipError_t ret;
-#if defined(USE_HIPBLAS)
-    hipblasStatus_t ret_hipblas;
-#endif
-    
+
+    if ( gpu_selected_device >= 0 )
+    {
+        return;
+    }
+
     ret = hipGetDeviceCount( &deviceCount );
 
     if ( ret != hipSuccess || deviceCount < 1 )
@@ -167,6 +177,23 @@ extern "C" void GPU_Setup_Environment( reax_system const * const system,
                 dev );
         MPI_Abort( MPI_COMM_WORLD, CANNOT_INITIALIZE );
     }
+
+    gpu_selected_device = dev;
+}
+
+
+extern "C" void GPU_Setup_Environment( reax_system const * const system,
+        control_params * const control )
+{
+    int i, least_priority, greatest_priority, is_stream_priority_supported;
+    int dev;
+    hipError_t ret;
+#if defined(USE_HIPBLAS)
+    hipblasStatus_t ret_hipblas;
+#endif
+
+    GPU_Select_Device( system, control );
+    dev = gpu_selected_device;
 
     ret = hipDeviceGetAttribute( &is_stream_priority_supported,
             hipDeviceAttributeStreamPrioritiesSupported,

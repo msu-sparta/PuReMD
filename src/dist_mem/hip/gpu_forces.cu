@@ -260,8 +260,12 @@ GPU_GLOBAL void k_init_dist( reax_atom const * const my_atoms,
         d[1] = my_atoms[j].x[1] - x_i[1];
         d[2] = my_atoms[j].x[2] - x_i[2];
 
-        far_nbr_list.far_nbr_list.d[pj] = norm3d( d[0], d[1], d[2] );
-        rvec_Copy( far_nbr_list.far_nbr_list.dvec[pj], d );
+        if ( far_nbr_list.far_nbr_list.d != NULL ) {
+            far_nbr_list.far_nbr_list.d[pj] = norm3d( d[0], d[1], d[2] );
+        }
+        if ( far_nbr_list.far_nbr_list.dvec != NULL ) {
+            rvec_Copy( far_nbr_list.far_nbr_list.dvec[pj], d );
+        }
     }
 }
 
@@ -294,8 +298,12 @@ GPU_GLOBAL void k_init_dist_opt( reax_atom const * const my_atoms,
         d[1] = my_atoms[j].x[1] - x_i[1];
         d[2] = my_atoms[j].x[2] - x_i[2];
 
-        far_nbr_list.far_nbr_list.d[pj] = norm3d( d[0], d[1], d[2] );
-        rvec_Copy( far_nbr_list.far_nbr_list.dvec[pj], d );
+        if ( far_nbr_list.far_nbr_list.d != NULL ) {
+            far_nbr_list.far_nbr_list.d[pj] = norm3d( d[0], d[1], d[2] );
+        }
+        if ( far_nbr_list.far_nbr_list.dvec != NULL ) {
+            rvec_Copy( far_nbr_list.far_nbr_list.dvec[pj], d );
+        }
     }
 }
 
@@ -1359,7 +1367,6 @@ GPU_GLOBAL void k_init_bonds( reax_atom * const my_atoms,
                 GPU_Compute_BOp( bond_list, bo_cut, smooth, i, btop_i,
                         far_nbr_list.far_nbr_list.nbr[pj],
                         C12, C34, C56, BO_s, BO_pi, BO_pi2, BO,
-                        &far_nbr_list.far_nbr_list.rel_box[pj],
                         far_nbr_list.far_nbr_list.d[pj],
                         &far_nbr_list.far_nbr_list.dvec[pj], far_nbr_list.format,
                         &tbp[tbp_ij], dDeltap_self_i, &total_bond_order_i );
@@ -1492,7 +1499,6 @@ GPU_GLOBAL void k_init_bonds_opt( reax_atom * const my_atoms,
             GPU_Compute_BOp( bond_list, bo_cut, smooth, i, btop_i + offset,
                     far_nbr_list.far_nbr_list.nbr[pj],
                     C12, C34, C56, BO_s, BO_pi, BO_pi2, BO,
-                    &far_nbr_list.far_nbr_list.rel_box[pj],
                     far_nbr_list.far_nbr_list.d[pj],
                     &far_nbr_list.far_nbr_list.dvec[pj], far_nbr_list.format,
                     &tbp[tbp_ij], dDeltap_self_i, &total_bond_order_i );
@@ -1753,7 +1759,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
 {
     extern __shared__ hipcub::WarpScan<int>::TempStorage temp21[];
     hipcub::WarpReduce<double>::TempStorage *temp22;
-    int i, j, pj, c, warp_id, lane_id, itr;
+    int i, j, c, warp_id, lane_id, itr;
     int start_i, end_i, tbp_ij;
     int type_i, type_j;
     int btop_i, offset, flag, num_bonds;
@@ -1796,8 +1802,6 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
     }
 
     for ( itr = 0, c = start_i + lane_id; itr < (end_i - start_i + LW_BONDS_CAND - 1) / LW_BONDS_CAND; ++itr ) {
-        /* candidates hold far neighbor list positions, in far list order */
-        pj = (c < end_i) ? cand[c] : 0;
         /* distance and displacement from the positions */
         r_ij = cutoff + 1.0;
         if ( c < end_i ) {
@@ -1857,7 +1861,6 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
             GPU_Compute_BOp( bond_list, bo_cut, smooth, i, btop_i + offset,
                     j,
                     C12, C34, C56, BO_s, BO_pi, BO_pi2, BO,
-                    &far_nbr_list.far_nbr_list.rel_box[pj],
                     r_ij,
                     &dv, far_nbr_list.format,
                     &tbp[tbp_ij], dDeltap_self_i, &total_bond_order_i );
@@ -2316,6 +2319,25 @@ GPU_GLOBAL void k_init_hbonds_cand_pack( reax_atom * const my_atoms,
 }
 
 
+/* v3.6.2: distance of the pair pj of the far neighbor list, in the row of the atom at
+ * x_i. The list stores the distances only when they are not computed on the fly
+ * (dist_otf off); otherwise they come from the current positions (pos), as the distance
+ * refresh kernel (k_init_dist_opt) computed them for these estimates before. */
+GPU_DEVICE static inline real Far_Pair_Dist( reax_list const * const far_nbr_list,
+        rvec const * const pos, real const * const x_i, int pj )
+{
+    int j;
+
+    if ( far_nbr_list->far_nbr_list.d != NULL ) {
+        return far_nbr_list->far_nbr_list.d[pj];
+    }
+
+    j = far_nbr_list->far_nbr_list.nbr[pj];
+
+    return norm3d( pos[j][0] - x_i[0], pos[j][1] - x_i[1], pos[j][2] - x_i[2] );
+}
+
+
 /* Construct the interaction list for bonds */
 GPU_GLOBAL void k_estimate_storages_cm_half( reax_atom const * const my_atoms,
         real cutoff, reax_list far_nbr_list, int cm_n, int cm_n_max,
@@ -2398,10 +2420,11 @@ GPU_GLOBAL void k_estimate_storages_cm_full( real cutoff,
 
 GPU_GLOBAL void k_estimate_storages_cm_full_opt( real cutoff,
         reax_list far_nbr_list, int cm_n, int cm_n_max,
-        int * const cm_entries, int * const max_cm_entries )
+        int * const cm_entries, int * const max_cm_entries, rvec const * const pos )
 {
     extern __shared__ hipcub::WarpReduce<int>::TempStorage temp4[];
     int i, pj, start_i, end_i, lane_id, num_cm_entries;
+    rvec x_i;
 
     i = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
 
@@ -2415,9 +2438,14 @@ GPU_GLOBAL void k_estimate_storages_cm_full_opt( real cutoff,
     if ( i < cm_n ) {
         start_i = Start_Index( i, &far_nbr_list );
         end_i = End_Index( i, &far_nbr_list );
+        if ( pos != NULL ) {
+            rvec_Copy( x_i, pos[i] );
+        } else {
+            rvec_MakeZero( x_i );
+        }
 
         for ( pj = start_i + lane_id; pj < end_i; pj += warpSize ) { 
-            if ( far_nbr_list.far_nbr_list.d[pj] <= cutoff ) {
+            if ( Far_Pair_Dist( &far_nbr_list, pos, x_i, pj ) <= cutoff ) {
                 ++num_cm_entries;
             }
         }
@@ -2523,7 +2551,7 @@ GPU_GLOBAL void k_estimate_storage_bonds_opt( reax_atom const * const my_atoms,
         single_body_parameters const * const sbp, two_body_parameters const * const tbp,
         real cutoff1, real cutoff2, real bo_cut, reax_list far_nbr_list, 
         int num_atom_types, int n, int N, int total_cap,
-        int * const bonds, int * const max_bonds )
+        int * const bonds, int * const max_bonds, rvec const * const pos )
 {
     extern __shared__ hipcub::WarpReduce<int>::TempStorage temp5[];
     int i, j, pj, lane_id; 
@@ -2534,6 +2562,7 @@ GPU_GLOBAL void k_estimate_storage_bonds_opt( reax_atom const * const my_atoms,
     real C12, C34, C56;
     real BO_s, BO_pi, BO_pi2;
     real r_s, r_pi, r_pi_pi;
+    rvec x_i;
 
     i = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
 
@@ -2557,12 +2586,18 @@ GPU_GLOBAL void k_estimate_storage_bonds_opt( reax_atom const * const my_atoms,
         } else {
             cutoff = cutoff2;
         }
+        if ( pos != NULL ) {
+            rvec_Copy( x_i, pos[i] );
+        } else {
+            rvec_MakeZero( x_i );
+        }
 
         for ( pj = start_i + lane_id; pj < end_i; pj += warpSize ) { 
-            if ( far_nbr_list.far_nbr_list.d[pj] <= cutoff ) {
+            r_ij = Far_Pair_Dist( &far_nbr_list, pos, x_i, pj );
+
+            if ( r_ij <= cutoff ) {
                 j = far_nbr_list.far_nbr_list.nbr[pj];
                 type_j = my_atoms[j].type;
-                r_ij = far_nbr_list.far_nbr_list.d[pj];
                 tbp_ij = index_tbp(type_i ,type_j, num_atom_types);
 
                 /* uncorrected bond orders */
@@ -2682,7 +2717,8 @@ GPU_GLOBAL void k_estimate_storage_hbonds( reax_atom const * const my_atoms,
 GPU_GLOBAL void k_estimate_storage_hbonds_opt( reax_atom const * const my_atoms, 
         single_body_parameters const * const sbp, real cutoff1, real cutoff2, real cutoff3,
         reax_list far_nbr_list, int num_atom_types, int n, int N,
-        int total_cap, int * const hbonds, int * const max_hbonds, int trim )
+        int total_cap, int * const hbonds, int * const max_hbonds, int trim,
+        rvec const * const pos )
 {
     extern __shared__ hipcub::WarpReduce<int>::TempStorage temp6[];
     int i, j, pj, lane_id;
@@ -2690,7 +2726,8 @@ GPU_GLOBAL void k_estimate_storage_hbonds_opt( reax_atom const * const my_atoms,
     int type_i, type_j;
     int ihb, jhb;
     int num_hbonds;
-    real cutoff;
+    real cutoff, r_ij;
+    rvec x_i;
 
     i = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
 
@@ -2716,19 +2753,33 @@ GPU_GLOBAL void k_estimate_storage_hbonds_opt( reax_atom const * const my_atoms,
         /* step 152, trim: the rows of the acceptors (toward the hydrogen atoms of this
          * rank) have no reader, the force kernels read the rows of the hydrogen atoms */
         if ( (i < n && ihb == H_ATOM) || (ihb == H_BONDING_ATOM && trim == 0) ) {
+            if ( pos != NULL ) {
+                rvec_Copy( x_i, pos[i] );
+            } else {
+                rvec_MakeZero( x_i );
+            }
+
             for ( pj = start_i + lane_id; pj < end_i; pj += warpSize ) { 
                 j = far_nbr_list.far_nbr_list.nbr[pj];
                 type_j = my_atoms[j].type;
                 jhb = sbp[type_j].p_hbond;
 
+                /* the distance only for the pairs of an H atom and an H bonding atom */
+                if ( (ihb == H_ATOM && jhb == H_BONDING_ATOM)
+                        || (ihb == H_BONDING_ATOM && jhb == H_ATOM) ) {
+                    r_ij = Far_Pair_Dist( &far_nbr_list, pos, x_i, pj );
+                } else {
+                    r_ij = cutoff3 + 1.0;
+                }
+
                 /* atom i: H bonding, ghost
                  * atom j: H atom, native */
                 if ( i >= n && j < n && ihb == H_BONDING_ATOM && jhb == H_ATOM
-                        && far_nbr_list.far_nbr_list.d[pj] <= cutoff1
-                        && far_nbr_list.far_nbr_list.d[pj] <= cutoff3 ) {
+                        && r_ij <= cutoff1
+                        && r_ij <= cutoff3 ) {
                     ++num_hbonds;
-                } else if ( i < n && far_nbr_list.far_nbr_list.d[pj] <= cutoff
-                        && far_nbr_list.far_nbr_list.d[pj] <= cutoff3 ) {
+                } else if ( i < n && r_ij <= cutoff
+                        && r_ij <= cutoff3 ) {
                     /* atom i: H atom, native
                      * atom j: H bonding atom */
                     if ( ihb == H_ATOM && jhb == H_BONDING_ATOM ) {
@@ -3061,14 +3112,29 @@ void GPU_Init_Sparse_Matrix_Indices( reax_system * const system, sparse_matrix *
 }
 
 
+/* v3.6.2: current positions packed for the neighbor kernels (gpu_neighbors.cu) */
+extern "C" rvec const * GPU_Nbr_Pack_Positions( reax_system const * const system,
+        control_params const * const control );
+
+
 void GPU_Estimate_Storages( reax_system * const system, control_params const * const control,
         simulation_data * const data, storage * const workspace, reax_list ** const lists,
         int realloc_cm, int realloc_bonds, int realloc_hbonds, int step )
 {
     int blocks;
+    rvec const *pos;
 #if defined(LOG_PERFORMANCE)
     float time_elapsed;
 #endif
+
+    /* v3.6.2: without stored distances in the far list (dist_otf on) the estimates take
+     * the distances from the current positions, packed on stream 0 */
+    pos = NULL;
+    if ( lists[FAR_NBRS]->far_nbr_list.d == NULL
+            && (realloc_cm == TRUE || realloc_bonds == TRUE || realloc_hbonds == TRUE) ) {
+        pos = GPU_Nbr_Pack_Positions( system, control );
+        hipStreamSynchronize( control->gpu_streams[0] );
+    }
 
     if ( realloc_cm == TRUE ) {
 #if defined(LOG_PERFORMANCE)
@@ -3099,7 +3165,7 @@ void GPU_Estimate_Storages( reax_system * const system, control_params const * c
                                             control->gpu_streams[5] >>>
                 ( control->nonb_cut, *(lists[FAR_NBRS]), workspace->d_workspace->H.n,
                   workspace->d_workspace->H.n_max,
-                  system->d_cm_entries, system->d_max_cm_entries );
+                  system->d_cm_entries, system->d_max_cm_entries, pos );
         }
         hipCheckError( );
 
@@ -3137,7 +3203,7 @@ void GPU_Estimate_Storages( reax_system * const system, control_params const * c
               MIN( control->nonb_cut, control->bond_cut ), control->bond_cut, control->bo_cut,
               *(lists[FAR_NBRS]), system->reax_param.num_atom_types,
               system->n, system->N, system->total_cap,
-              system->d_bonds, system->d_max_bonds );
+              system->d_bonds, system->d_max_bonds, pos );
         hipCheckError( );
 
         GPU_Reduction_Sum( system->d_max_bonds, system->d_total_bonds,
@@ -3175,7 +3241,7 @@ void GPU_Estimate_Storages( reax_system * const system, control_params const * c
               *(lists[FAR_NBRS]), system->reax_param.num_atom_types,
               system->n, system->N, system->total_cap,
               system->d_hbonds, system->d_max_hbonds,
-              (GPU_Ghost_Trim_Mode( control ) == 1) ? 1 : 0 );
+              (GPU_Ghost_Trim_Mode( control ) == 1) ? 1 : 0, pos );
         hipCheckError( );
 
         GPU_Reduction_Sum( system->d_max_hbonds, system->d_total_hbonds,
@@ -4063,15 +4129,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
         bonds_done = FALSE;
         hbonds_done = FALSE;
     } else {
-        if ( renbr == FALSE && Dist_On_The_Fly( control ) == TRUE ) {
-            /* the storage estimates read the distances stored in the far neighbor list */
-            k_init_dist_opt <<< control->blocks_warp_N, control->gpu_block_size,
-                            0, control->gpu_streams[0] >>>
-                ( system->d_my_atoms, *(lists[FAR_NBRS]), system->N );
-            hipCheckError( );
-            hipStreamSynchronize( control->gpu_streams[0] );
-        }
-
+        /* v3.6.2: with dist_otf on, the storage estimates compute the distances from the
+         * positions (the far list stores none), so the distance refresh is gone */
         GPU_Estimate_Storages( system, control, data, workspace, lists,
                workspace->realloc[RE_CM], workspace->realloc[RE_BONDS],
                workspace->realloc[RE_HBONDS], data->step - data->prev_steps );
