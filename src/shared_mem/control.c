@@ -414,6 +414,7 @@ void Read_Control_File( const char * const control_file, control_params * const 
         output_controls * const out_control )
 {
     char *s, **tmp;
+    char const *p;
     uint32_t i;
     int32_t c, ret;
     FILE *fp;
@@ -431,6 +432,13 @@ void Read_Control_File( const char * const control_file, control_params * const 
 
         /* read control parameters file */
         while ( fgets( s, MAX_LINE, fp ) ) {
+            /* comment line: the first character other than a blank is '!' or '#' */
+            for ( p = s; *p == ' ' || *p == '\t'; ++p )
+                ;
+            if ( *p == '!' || *p == '#' ) {
+                continue;
+            }
+
             c = Tokenize( s, &tmp, MAX_LINE );
 
             if ( c > 0 ) {

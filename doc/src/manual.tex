@@ -133,14 +133,35 @@ value (as given in each parameter's description below) will be assumed.
 Each parameter must be specified in a single line, first token should be
 the parameter and the second token should be an appropriate value. 
 Comments regarding a parameter can be included after the value field 
-on the same line.
+on the same line, after a {\tt !} (or a {\tt \#} separated from the value by a
+blank). A line whose first character other than a blank is {\tt !} or {\tt \#} is a
+comment line.
+
+The folder {\tt data/benchmarks} has two starter control files, {\tt starter\_gpu.control}
+for the GPU programs and {\tt starter\_cpu.control} for the CPU program of the
+distributed-memory code. They set up an energy-conserving NVE run of the water benchmark,
+group the parameters by topic with the ones that every run sets first, and explain each
+of them in a comment.
 
 A run stops at the start if the control file has a parameter that the program does
-not know. The distributed-memory programs know all parameters of this manual, and
-ignore those that they do not use. The shared-memory programs do not know
-{\tt reneighbor\_disp}, the parameters that start with {\tt qeq\_fsai} and
-{\tt fsai\_}, {\tt reaxff\_smooth} and those of Section~\ref{sec:gpu_lists}:
-remove them for a shared-memory run.
+not know. The distributed-memory programs know all parameters of this manual. They list
+the parameters of the control file that have no effect in them in one warning at the
+start and ignore them: in all of them {\tt periodic\_boundaries} (the box is always
+periodic), {\tt reposition\_atoms}, {\tt restrict\_bonds}, {\tt cm\_q\_net} (the net
+charge is always 0), {\tt molec\_anal}, {\tt freq\_molec\_anal}, {\tt ignore},
+{\tt dipole\_anal}, {\tt freq\_dipole\_anal}, {\tt diffusion\_coef} and
+{\tt freq\_diffusion\_coef} (the analyses are not called), {\tt pt\_mass},
+{\tt compress}, {\tt traj\_format}, {\tt traj\_compress}, {\tt debug\_level},
+{\tt ghost\_cutoff}, {\tt test\_forces}, {\tt restrict\_type}, and the parameters of
+solvers and preconditioners that this code does not have ({\tt cm\_solver\_restart},
+{\tt cm\_solver\_pre\_comp\_droptol}, {\tt cm\_solver\_pre\_comp\_sweeps},
+{\tt cm\_solver\_pre\_app\_type}, {\tt cm\_solver\_pre\_app\_jacobi\_iters}); in the
+CPU program the parameters of Section~\ref{sec:gpu} and {\tt reneighbor\_disp}; in the
+GPU programs {\tt cm\_solver\_pre\_comp\_refactor}, {\tt cm\_domain\_sparsity} and the
+NPT parameters {\tt pressure}, {\tt p\_mass} and {\tt press\_mode}. The shared-memory
+programs do not know {\tt reneighbor\_disp}, the parameters that start with
+{\tt qeq\_fsai} and {\tt fsai\_}, {\tt reaxff\_smooth}, {\tt gpu\_exchange\_auto} and
+those of Section~\ref{sec:gpu_lists}: remove them for a shared-memory run.
 
 \begin{center}
 \small
@@ -165,7 +186,7 @@ remove them for a shared-memory run.
   \hyperref[sec:freq_molec_anal]{freq\_molec\_anal} & \hyperref[sec:bond_graph_cutoff]{bond\_graph\_cutoff} & \hyperref[sec:ignore]{ignore} \\ \hline
   \hyperref[sec:gpus_per_node]{gpus\_per\_node} & \hyperref[sec:gpu_streams]{gpu\_streams} & \hyperref[sec:gpu_block_size]{gpu\_block\_size} \\ \hline
   \hyperref[sec:qeq_fsai]{qeq\_fsai} & \hyperref[sec:fsai_rcut]{fsai\_rcut} & \hyperref[sec:fsai_k]{fsai\_k} \\ \hline
-  \hyperref[sec:fsai_every]{fsai\_every} & \hyperref[sec:reaxff_smooth]{reaxff\_smooth} &  \\ \hline
+  \hyperref[sec:fsai_every]{fsai\_every} & \hyperref[sec:reaxff_smooth]{reaxff\_smooth} & \hyperref[sec:gpu_exchange_auto]{gpu\_exchange\_auto} \\ \hline
 \end{tabular}
 \end{center}
 
@@ -819,7 +840,8 @@ Defaults: default\_title, 0, 0, 0, 0, 0 (all off)
 \label{sec:shared_extras}
 
 The molecular analysis of this section is available in {\tt puremd} and
-{\tt puremd-openmp} only. {\tt bond\_graph\_cutoff} also selects the bonds
+{\tt puremd-openmp} only; the distributed-memory programs ignore {\tt molec\_anal},
+{\tt freq\_molec\_anal} and {\tt ignore} with a warning. {\tt bond\_graph\_cutoff} also selects the bonds
 that the distributed-memory code writes to trajectory files.
 
 \subsubsection{molec\_anal}
@@ -944,7 +966,22 @@ and a test message arrives intact; otherwise the data goes through host memory. 
 GPU shares its memory with the host (for example AMD MI300A), the ranks of a node
 exchange data through shared memory.
 
-The choice can be changed with environment variables. They must be passed to all ranks
+\subsubsection{gpu\_exchange\_auto}
+\label{sec:gpu_exchange_auto}
+
+\begin{verbatim}
+  gpu_exchange_auto   0
+\end{verbatim}
+1: the settings of the exchange (which memory is passed to MPI, direct or staged exchange,
+shared memory) are chosen by timing them during the first steps of the run, after 100
+steps of warm-up, and checked again every 20,000 steps. 0 (default): they are chosen from
+what MPI and the GPU report, as described above. Every setting gives the same results; 1
+is useful on a new machine or MPI library. It has an effect only with more than one rank.
+The environment variable {\tt PUREMD\_MGPU\_AUTO}, if set, takes precedence.
+
+Default: 0
+
+The choice can also be changed with environment variables. They must be passed to all ranks
 (with Open MPI: {\tt mpirun -x NAME=value}).
 \begin{description}
   \item[{\tt PUREMD\_HALO\_CUDA\_AWARE}] What is passed to MPI: 0 host memory, 1 device
@@ -954,9 +991,8 @@ The choice can be changed with environment variables. They must be passed to all
     neighbors at once; 0: one dimension after the other.
   \item[{\tt PUREMD\_HALO\_SHM}] 1: ranks of a node exchange through shared memory
     (default on GPUs that share their memory with the host); 0: through MPI.
-  \item[{\tt PUREMD\_MGPU\_AUTO}] 1: the settings above are chosen by timing them during
-    the first steps of the run; 0 (default): they are chosen from what MPI and the GPU
-    report. Useful on a new machine.
+  \item[{\tt PUREMD\_MGPU\_AUTO}] 1 or 0: as {\tt gpu\_exchange\_auto} 1 or 0; if set, it
+    takes precedence over the control file.
   \item[{\tt PUREMD\_GPU\_ASSIGN}] 1: the GPU of a rank is its number within the node,
     modulo the number of GPUs; 0: its number in the process grid, modulo the number of
     GPUs. If the variable is not set, the second rule is used unless it loads the GPUs

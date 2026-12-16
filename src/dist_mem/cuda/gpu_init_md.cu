@@ -14,6 +14,7 @@
 
 #include "../box.h"
 #include "../comm_tools.h"
+#include "../control.h"
 #include "../grid.h"
 #include "../init_md.h"
 #include "../io_tools.h"
@@ -315,6 +316,12 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
     {
         fprintf( stderr, SMOOTH_2020_WARNING );
     }
+
+    /* control file parameters that the GPU programs do not use (control.c) */
+    Warn_Unused_Control_Parameters( control, system->my_rank, TRUE );
+
+    /* gpu_exchange_auto: automatic choice of the exchange settings (gpu_copy.cu) */
+    GPU_Halo_Auto_Keyword( control->gpu_exchange_auto );
 
     /* NPT (ensemble_type 3, 4 and 5) is not supported on GPUs yet. The device copy of
      * the external pressure is declared as a value and used as a device pointer

@@ -264,6 +264,12 @@
 #define MAX_STR (1024)
 /* max. num. of characters for a line in files */
 #define MAX_LINE (1024)
+/* length of each list of unused control file parameters (control_params) */
+#define UNUSED_PARAMS_LEN (1024)
+/* which list of unused control file parameters */
+#define UNUSED_PARAMS_ALL (0)
+#define UNUSED_PARAMS_CPU (1)
+#define UNUSED_PARAMS_GPU (2)
 /* max. num. of tokens per line */
 #define MAX_TOKENS (1024)
 /* max. num. of characters per token */
@@ -1767,6 +1773,16 @@ struct control_params
      * (Furman and Wales 2019), 2 = 1 plus the lone pair, SBO2 and torsion
      * functions of Furman and Wales 2020 */
     int reaxff_smooth;
+    /* 1: the exchange settings between GPUs are chosen by timing them in the first
+     * steps (control keyword gpu_exchange_auto; the environment variable
+     * PUREMD_MGPU_AUTO, if set, takes precedence); 0 (default): fixed settings from
+     * what MPI and the GPU report (gpu_copy.cu) */
+    int gpu_exchange_auto;
+    /* control file parameters that were read but have no effect: in any program
+     * (UNUSED_PARAMS_ALL), in the CPU programs (UNUSED_PARAMS_CPU, GPU-only
+     * parameters) and in the GPU programs (UNUSED_PARAMS_GPU); listed in one
+     * warning at the start (Warn_Unused_Control_Parameters, control.c) */
+    char unused_params[3][UNUSED_PARAMS_LEN];
 
     /* flag to control if force computations are tablulated */
     int tabulate;

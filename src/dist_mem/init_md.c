@@ -30,6 +30,7 @@
   #include "allocate.h"
   #include "box.h"
   #include "comm_tools.h"
+  #include "control.h"
   #include "forces.h"
   #include "grid.h"
   #include "integrate.h"
@@ -816,6 +817,7 @@ void Initialize( reax_system * const system, control_params * const control,
     /* before the output files: the trajectory header reports the option */
     Ignore_LR_Lookup_Table( system, control );
     Warn_ReaxFF_Smooth_2020( system, control );
+    Warn_Unused_Control_Parameters( control, system->my_rank, FALSE );
 
     Init_Output_Files( system, control, out_control, mpi_data );
 

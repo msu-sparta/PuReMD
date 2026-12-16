@@ -1,52 +1,42 @@
+! PuReMD benchmark petn_96512: 96,512 atoms, NVE from the 300 K restart state, canonical ReaxFF.
+! The same file serves the GPU programs (puremd-mpi-cuda, puremd-mpi-hip) and the CPU program
+! (puremd-mpi). starter_gpu.control and starter_cpu.control in data/benchmarks explain every
+! parameter; a '!' or '#' starts a comment.
+! Run in this folder with one MPI rank per GPU:
+!   mpirun -np 4 ../../../bin/puremd-mpi-cuda petn_96512.res ffield.petn petn_96512.control
+
+! ---- Run ----
 simulation_name          petn_96512
-ensemble_type            0              ! 0: NVE
+ensemble_type            0                  ! NVE
 nsteps                   5000
-dt                       0.25           ! fs
-proc_by_dim              0 0 0          ! 0 0 0: chosen from the number of MPI ranks
-gpus_per_node            4              ! GPUs on each node (one MPI rank per GPU)
-periodic_boundaries      1
+dt                       0.25               ! fs
+geo_format               4                  ! binary restart file (.res)
 
-random_vel               0              ! zero initial velocities
-temp_init                0.0            ! K
-temp_final               0.0
-reposition_atoms         0
-restrict_bonds           0
-tabulate_long_range      0
-energy_update_freq       10
-remove_CoM_vel           500
+! ---- ReaxFF form and charge tolerance ----
+reaxff_smooth            0                  ! canonical ReaxFF, as published and in LAMMPS (1: energy conserving)
+cm_solver_q_err          3e-7               ! default; 1e-8 with reaxff_smooth 1
 
-reneighbor               20
-vlist_buffer             2.0
-nbrhood_cutoff           5.0
-bond_graph_cutoff        0.3
+! ---- GPUs and MPI ranks ----
+gpus_per_node            4                  ! GPUs per node (GPU programs only)
+proc_by_dim              0 0 0              ! chosen from the number of ranks
+
+! ---- Output ----
+energy_update_freq       10                 ! energies and timings every 10 steps
+write_freq               0                  ! no trajectory
+restart_freq             0                  ! no restart files
+
+! ---- Neighbor lists ----
+vlist_buffer             2.0                ! Angstrom
+reneighbor               20                 ! CPU program; the GPU programs rebuild on displacement
+
+! ---- ReaxFF cutoffs ----
+nbrhood_cutoff           5.0                ! Angstrom
 thb_cutoff               0.001
-hbond_cutoff             7.50
+hbond_cutoff             7.50               ! Angstrom
 
-charge_method                     0     ! QEq
-charge_freq                       1
-cm_q_net                          0.0
-cm_solver_type                    2     ! CG
-cm_solver_max_iters               1000
-cm_solver_restart                 100
-cm_solver_q_err                   3e-7
-cm_domain_sparsity                1.0
-cm_init_guess_extrap1             3
-cm_init_guess_extrap2             2
-cm_solver_pre_comp_type           1     ! Jacobi
-cm_solver_pre_comp_refactor       1000
-cm_solver_pre_comp_droptol        0.0
-cm_solver_pre_comp_sweeps         3
-cm_solver_pre_app_type            1
-cm_solver_pre_app_jacobi_iters    50
-
-geo_format               4              ! 0: custom .geo, 1: pdb, 4: binary restart file (.res)
-write_freq               0
-traj_method              0
-traj_title               petn_96512
-atom_info                1
-atom_forces              0
-atom_velocities          0
-bond_info                0
-angle_info               0
-restart_format           1
-restart_freq             0
+! ---- Charge solver ----
+cm_solver_type           2                  ! CG
+cm_solver_max_iters      1000
+cm_init_guess_extrap1    3
+cm_init_guess_extrap2    2
+cm_solver_pre_comp_type  1                  ! FSAI on GPUs, diagonal on CPUs

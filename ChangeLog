@@ -15,6 +15,15 @@
   heavier than 21 amu (Si, P); canonical ReaxFF uses a lone pair derivative there that its
   energy does not contain.
 - Manual: section reaxff_smooth.
+- Control files: a line that starts with '!' or '#' is a comment. A run lists the
+  parameters of its control file that have no effect in that program (for example
+  periodic_boundaries, reposition_atoms, cm_q_net, the GMRES and ILU parameters, the GPU
+  parameters in the CPU program) in one warning at the start. New keyword
+  gpu_exchange_auto: 1 chooses the exchange settings between GPUs by timing them in the
+  first steps (the environment variable PUREMD_MGPU_AUTO, if set, takes precedence).
+- Starter control files for the GPU programs and the CPU program in data/benchmarks
+  (energy-conserving NVE run, parameters grouped by topic and explained); the control
+  files of the four benchmark systems are regrouped the same way with unchanged settings.
 
 3.3 (December 2026): Comprehensive code review with fixes for thermostats, safe defaults, and error checks.
 - The Nose-Hoover thermostat works (it had no effect before). t_mass is now the coupling

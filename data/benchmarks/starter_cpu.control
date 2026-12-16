@@ -1,0 +1,64 @@
+! PuReMD 3.4 starter control file for the CPU program (puremd-mpi).
+! An energy-conserving NVE run of the water benchmark from its 300 K restart file.
+! Copy it and change the first blocks for your system; the later blocks rarely need changes.
+! A '!' or '#' starts a comment, on a line of its own or after the value.
+! Run from data/benchmarks/water with one MPI rank per core:
+!   mpirun -np 4 ../../../bin/puremd-mpi water_78480.res ffield.water ../starter_cpu.control
+
+! ---- Run ----
+simulation_name          water_78480_nve    ! output files: <name>.out energies, .pot energy terms, .log time per step
+ensemble_type            0                  ! 0 NVE, 1 Berendsen NVT, 2 Nose-Hoover NVT, 3 to 5 NPT (see the manual)
+nsteps                   500000             ! 125 ps
+dt                       0.25               ! fs; 0.1 or less for hot, reacting systems
+geo_format               4                  ! 0 .geo, 1 PDB, 2 BGF, 3 ASCII restart, 4 binary restart (positions and velocities)
+
+! ---- Energy conservation (new in 3.4) ----
+reaxff_smooth            1                  ! 0 canonical ReaxFF (default), 1 tapered ReaxFF (2019), 2 also the 2020 functions (refit force fields only)
+cm_solver_q_err          1e-8               ! charge tolerance: 1e-8 with reaxff_smooth 1 (the default 3e-7 leaves a drift from the solver)
+charge_freq              1                  ! charges every step; larger values break energy conservation
+
+! ---- MPI ranks ----
+proc_by_dim              0 0 0              ! ranks along x, y, z; 0 0 0: chosen from the number of ranks
+
+! ---- Output ----
+energy_update_freq       100                ! energies and timings every N steps
+restart_freq             40000              ! restart file every N steps (here 10 ps); 0: none
+restart_format           1                  ! 1 binary (read with geo_format 4), 0 ASCII (geo_format 3)
+write_freq               0                  ! trajectory frame every N steps; 0: none (contents at the end of this file)
+
+! ---- Neighbor lists ----
+vlist_buffer             2.0                ! Angstrom, added to the nonbonded cutoff for the lists
+reneighbor               20                 ! steps between list builds: no atom may move half of vlist_buffer in that time
+
+! ---- ReaxFF cutoffs (usually unchanged) ----
+nbrhood_cutoff           5.0                ! Angstrom, bonded interactions
+thb_cutoff               0.001              ! bond order cutoff of angles and torsions (tapered 1x to 4x with reaxff_smooth 1)
+hbond_cutoff             7.50               ! Angstrom, hydrogen bonds (tapered 0.9x to 1x with reaxff_smooth 1)
+
+! ---- Starting state ----
+random_vel               0                  ! 0: velocities from the restart file (zero from .geo or PDB); 1: random at temp_init
+temp_init                300.0              ! K, for random velocities and the start of a temperature ramp
+
+! ---- Thermostat (NVT only, ignored in NVE) ----
+temp_final               300.0              ! K, target temperature
+t_mass                   100.0              ! coupling time in fs (Tdamp in LAMMPS; 100 steps or more)
+t_mode                   0                  ! 0 constant target, 1 steps of t_rate every t_freq, 2 linear ramp
+t_rate                   0.0                ! K per t_freq (t_mode 1 and 2)
+t_freq                   1.0                ! ps
+remove_CoM_vel           500                ! remove the center-of-mass motion every N steps
+
+! ---- Charge solver (defaults are good) ----
+cm_solver_type           2                  ! 2 CG, 3 SDM, 4 BiCGStab, 5 pipelined CG, 6 pipelined CR
+cm_solver_max_iters      1000               ! iteration limit per step
+cm_init_guess_extrap1    3                  ! order of the extrapolated initial guess, first linear system
+cm_init_guess_extrap2    2                  ! same, second linear system
+cm_solver_pre_comp_type  1                  ! 1: diagonal; 6: sparse approximate inverse (see the manual); 0: none
+
+! ---- Trajectory (only with write_freq > 0) ----
+traj_title               water_78480_nve    ! title line
+atom_info                1                  ! atom positions
+atom_velocities          0                  ! atom velocities
+atom_forces              0                  ! atom forces
+bond_info                0                  ! bonds
+angle_info               0                  ! angles
+bond_graph_cutoff        0.3                ! bond order above which a bond is written

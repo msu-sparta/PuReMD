@@ -101,7 +101,14 @@ mpirun -np 4 ../../../bin/puremd-mpi-cuda water_78480.res ffield.water water_784
   is divided among the ranks.
 - The exchange between GPUs is chosen at the start from what the MPI library and the
   GPU report: device memory is passed to MPI where that works, and host memory is
-  used otherwise. The manual lists the environment variables that change this.
+  used otherwise. With `gpu_exchange_auto 1` in the control file the settings are
+  chosen by timing them in the first steps instead (useful on a new machine). The
+  manual lists the environment variables that change this.
+- [data/benchmarks/starter_gpu.control](data/benchmarks/starter_gpu.control) and
+  [data/benchmarks/starter_cpu.control](data/benchmarks/starter_cpu.control) are
+  starting points for your own control files: an energy-conserving NVE run with the
+  parameters grouped by topic and each one explained. A `!` or `#` starts a comment.
+  A run lists the parameters of its control file that have no effect in one warning.
 - The energies are written to `<simulation_name>.out` and `<simulation_name>.pot`, and
   the time per step to `<simulation_name>.log`.
 

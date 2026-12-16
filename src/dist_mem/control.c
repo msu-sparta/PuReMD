@@ -35,11 +35,125 @@
 #endif
 
 
+/* Control file parameters that are read but have no effect, so that older control
+ * files still run. A run lists the ones its control file sets in one warning at the
+ * start (Warn_Unused_Control_Parameters).
+ *
+ * No program of the distributed-memory code uses these: the box is always periodic;
+ * the molecular, dipole and diffusion analyses are not called; restraints from PDB
+ * CONECT lines are read but not applied; atoms are not repositioned; the net charge
+ * is always 0; the GMRES solvers and the incomplete factorization preconditioners
+ * do not exist here. */
+static char const * const unused_params_all[] =
+{
+    "periodic_boundaries", "reposition_atoms", "restrict_bonds", "cm_q_net",
+    "ghost_cutoff", "debug_level", "test_forces", "traj_format", "traj_compress",
+    "molec_anal", "molecular_analysis", "freq_molec_anal", "ignore", "restrict_type",
+    "dipole_anal", "freq_dipole_anal", "diffusion_coef", "freq_diffusion_coef",
+    "pt_mass", "compress", "cm_solver_restart", "cm_solver_pre_comp_droptol",
+    "cm_solver_pre_comp_sweeps", "cm_solver_pre_app_type",
+    "cm_solver_pre_app_jacobi_iters", NULL
+};
+
+/* used only by the GPU programs */
+static char const * const unused_params_cpu[] =
+{
+    "gpus_per_node", "gpu_streams", "gpu_block_size", "gpu_exchange_auto",
+    "qeq_fsai", "fsai_rcut", "fsai_k", "fsai_every", "bond_cand", "bond_cand_skin",
+    "vdw_cand", "hbond_cand", "dist_otf", "nonb_single", "cm_single",
+    "reneighbor_disp", NULL
+};
+
+/* used only by the CPU program: the GPU programs rebuild their preconditioner with
+ * the neighbor lists, do not sparsify the charge matrix and stop for NPT */
+static char const * const unused_params_gpu[] =
+{
+    "cm_solver_pre_comp_refactor", "cm_domain_sparsity", "pressure", "p_mass",
+    "press_mode", NULL
+};
+
+
+/* appends name to the list unless it is already in it or the list is full */
+static void Add_Unused_Parameter( char * const list, char const * const name )
+{
+    size_t len, n;
+    char const *w;
+
+    n = strlen( name );
+
+    for ( w = list; *w != '\0'; )
+    {
+        len = strcspn( w, " " );
+        if ( len == n && strncmp( w, name, n ) == 0 )
+        {
+            return;
+        }
+        w += len;
+        while ( *w == ' ' )
+        {
+            ++w;
+        }
+    }
+
+    len = strlen( list );
+    if ( len + n + 2 <= UNUSED_PARAMS_LEN )
+    {
+        if ( len > 0 )
+        {
+            list[len++] = ' ';
+        }
+        memcpy( list + len, name, n + 1 );
+    }
+}
+
+
+static void Note_Unused_Parameter( control_params * const control, char const * const name )
+{
+    int i, k;
+    char const * const * const tables[3] =
+        { unused_params_all, unused_params_cpu, unused_params_gpu };
+
+    for ( k = 0; k < 3; ++k )
+    {
+        for ( i = 0; tables[k][i] != NULL; ++i )
+        {
+            if ( strncmp( name, tables[k][i], MAX_LINE ) == 0 )
+            {
+                Add_Unused_Parameter( control->unused_params[k], name );
+            }
+        }
+    }
+}
+
+
+/* One warning (first rank only) that lists the control file parameters that were
+ * set but have no effect in this program; gpu is TRUE in the GPU programs. */
+void Warn_Unused_Control_Parameters( control_params const * const control,
+        int my_rank, int gpu )
+{
+    char const * const all = control->unused_params[UNUSED_PARAMS_ALL];
+    char const * const prog = control->unused_params[(gpu == TRUE)
+        ? UNUSED_PARAMS_GPU : UNUSED_PARAMS_CPU];
+
+    if ( my_rank != MASTER_NODE || (all[0] == '\0' && prog[0] == '\0') )
+    {
+        return;
+    }
+
+    fprintf( stderr, "[WARNING] control file parameters without effect in this program, ignored:%s%s%s%s%s%s\n",
+            (all[0] != '\0') ? " " : "", all,
+            (all[0] != '\0' && prog[0] != '\0') ? ";" : "",
+            (prog[0] != '\0') ? " " : "", prog,
+            (prog[0] == '\0') ? "" : ((gpu == TRUE) ? " (CPU program only)" : " (GPU programs only)") );
+}
+
+
 void Read_Control_File( const char * const control_file, control_params * const control,
         output_controls * const out_control )
 {
     FILE *fp;
     char *s, **tmp;
+    char const *p;
     int c, i, ival;
     real val;
 
@@ -94,6 +208,11 @@ void Read_Control_File( const char * const control_file, control_params * const 
     control->thb_cut = 0.001;
     control->hbond_cut = 0.0;
     control->reaxff_smooth = 0;
+    control->gpu_exchange_auto = 0;
+    for ( i = 0; i < 3; ++i )
+    {
+        control->unused_params[i][0] = '\0';
+    }
 
     control->tabulate = 0;
 
@@ -169,6 +288,14 @@ void Read_Control_File( const char * const control_file, control_params * const 
     /* read control parameters file */
     while ( fgets( s, MAX_LINE, fp ) )
     {
+        /* comment line: the first character other than a blank is '!' or '#' */
+        for ( p = s; *p == ' ' || *p == '\t'; ++p )
+            ;
+        if ( *p == '!' || *p == '#' )
+        {
+            continue;
+        }
+
         c = Tokenize( s, &tmp, MAX_LINE );
 
         if ( c > 0 )
@@ -401,6 +528,16 @@ void Read_Control_File( const char * const control_file, control_params * const 
                     MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
                 }
                 control->reaxff_smooth = ival;
+            }
+            else if ( strncmp(tmp[0], "gpu_exchange_auto", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                if ( ival < 0 || ival > 1 )
+                {
+                    fprintf( stderr, "[ERROR] invalid control file value for gpu_exchange_auto (0 or 1). Terminating...\n" );
+                    MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+                }
+                control->gpu_exchange_auto = ival;
             }
             else if ( strncmp(tmp[0], "ghost_cutoff", MAX_LINE) == 0 )
             {
@@ -706,6 +843,8 @@ void Read_Control_File( const char * const control_file, control_params * const 
                 fprintf( stderr, "[ERROR] unknown control file parameter (%s)\n", tmp[0] );
                 MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             }
+
+            Note_Unused_Parameter( control, tmp[0] );
         }
     }
 

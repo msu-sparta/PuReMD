@@ -16,8 +16,9 @@ Files of each system:
 - `<system>.res`: binary restart file (`geo_format 4`) with the positions and velocities of the 300 K state
   that the benchmark runs start from. Its step counter is 300000, so a run continues from there.
 - `<system>.data`: the same state as a LAMMPS data file.
-- `<system>.control`: control file for a run from the restart file: NVE, 5,000 steps, energies every 10 steps,
-  charge tolerance 3e-7, no trajectory or restart output.
+- `<system>.control`: control file for a run from the restart file: NVE, canonical ReaxFF, 5,000 steps,
+  energies every 10 steps, charge tolerance 3e-7, no trajectory or restart output. The same file serves the GPU
+  programs and the CPU program; the CPU program says in a warning that it does not use `gpus_per_node`.
 - `.geo` or `.pdb`: the original structure without velocities. To start from it, set `geo_format` to 0 (`.geo`)
   or 1 (`.pdb`) in the control file.
 
@@ -32,6 +33,18 @@ mpirun -np 4 ../../../bin/puremd-mpi-cuda water_78480.res ffield.water water_784
 ```
 
 The program is `puremd-mpi-hip` in the HIP build and `puremd-mpi` in the CPU build.
+
+### Starter control files
+
+`starter_gpu.control` (GPU programs) and `starter_cpu.control` (CPU program) in this folder are starting points
+for control files of your own. They set up an energy-conserving NVE run of `water_78480` (`reaxff_smooth 1`,
+charge tolerance 1e-8, 125 ps, a restart file every 10 ps), list the parameters by topic with the ones that every
+run sets first, and explain each one in a comment. To try one:
+
+```
+cd data/benchmarks/water
+mpirun -np 4 ../../../bin/puremd-mpi-cuda water_78480.res ffield.water ../starter_gpu.control
+```
 
 ### Notes
 

@@ -32,6 +32,8 @@ extern "C" {
 void Read_Control_File( const char * const, control_params * const,
         output_controls * const );
 
+void Warn_Unused_Control_Parameters( control_params const * const, int, int );
+
 #ifdef __cplusplus
 }
 #endif
