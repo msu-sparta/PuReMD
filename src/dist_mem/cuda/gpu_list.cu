@@ -22,10 +22,11 @@
 #include "gpu_utils.h"
 
 
-/* v3.6.1: whether the far neighbor list stores the pair distance vectors. With dist_otf
- * on (the default) the kernels compute the distances from the positions and no kernel
- * reads the stored vectors, so they are not allocated (GPU_Set_Far_List_Storage,
- * called before the far list is first made). */
+/* Whether the far neighbor list stores the pair distances and distance vectors. With
+ * dist_otf on (the default) the kernels compute the distances from the positions, so
+ * neither is allocated (v3.6.1: vectors, v3.6.2: distances, which only the storage
+ * estimates still read; they compute them now). Set by GPU_Set_Far_List_Storage before
+ * the far list is first made. */
 static int far_store_dist = TRUE;
 
 
@@ -69,15 +70,16 @@ extern "C" void GPU_Make_List( int n, int max_intrs, int type,
             /* v3.6.1: no image offsets on GPUs; no kernel reads them (the pressure
              * of NPT is the sum of x_i f_i over the atoms and their images) */
             l->far_nbr_list.rel_box = NULL;
-            sCudaMalloc( (void **) &l->far_nbr_list.d, 
-                    sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
             if ( far_store_dist == TRUE )
             {
+                sCudaMalloc( (void **) &l->far_nbr_list.d, 
+                        sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
                 sCudaMalloc( (void **) &l->far_nbr_list.dvec, 
                         sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
             }
             else
             {
+                l->far_nbr_list.d = NULL;
                 l->far_nbr_list.dvec = NULL;
             }
             break;

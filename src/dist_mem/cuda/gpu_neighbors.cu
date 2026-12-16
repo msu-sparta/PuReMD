@@ -157,9 +157,9 @@ GPU_GLOBAL void k_generate_neighbor_lists_full( reax_atom const * const my_atoms
                     { 
                         /* commit far neighbor to list */
                         far_nbr_list.far_nbr_list.nbr[num_far] = m;
-                        far_nbr_list.far_nbr_list.d[num_far] = SQRT( d );
-                        if ( far_nbr_list.far_nbr_list.dvec != NULL )
+                        if ( far_nbr_list.far_nbr_list.d != NULL )
                         {
+                            far_nbr_list.far_nbr_list.d[num_far] = SQRT( d );
                             rvec_Copy( far_nbr_list.far_nbr_list.dvec[num_far], dvec );
                         }
 
@@ -295,9 +295,9 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_opt( reax_atom const * const my_a
                 { 
                     /* commit far neighbor to list */
                     far_nbr_list.far_nbr_list.nbr[num_far + offset] = m;
-                    far_nbr_list.far_nbr_list.d[num_far + offset] = SQRT( d );
-                    if ( far_nbr_list.far_nbr_list.dvec != NULL )
+                    if ( far_nbr_list.far_nbr_list.d != NULL )
                     {
+                        far_nbr_list.far_nbr_list.d[num_far + offset] = SQRT( d );
                         rvec_Copy( far_nbr_list.far_nbr_list.dvec[num_far + offset], dvec );
                     }
                 }
@@ -718,7 +718,7 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
         rvec const * const pos,
         simulation_box my_ext_box, grid g, reax_list far_nbr_list,
         int n, int N, int * const far_nbrs, int * const max_far_nbrs,
-        int * const realloc, real cutoff2, int write_dvec, real gg2, int * const gg_end )
+        int * const realloc, real cutoff2, int write_dist, real gg2, int * const gg_end )
 {
     int l, m, num_far, my_num_far, lane_id, c0, base, flag, offset, done, scan;
     int cnt, cstart, valid, excl, total, t, t0, src, s_start, s_excl, gi;
@@ -808,9 +808,9 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
             {
                 offset = num_far + LANE_POPC( mask & LANE_LT_MASK( lane_id ) );
                 far_nbr_list.far_nbr_list.nbr[offset] = m;
-                far_nbr_list.far_nbr_list.d[offset] = SQRT( d );
-                if ( write_dvec == TRUE )
+                if ( write_dist == TRUE )
                 {
+                    far_nbr_list.far_nbr_list.d[offset] = SQRT( d );
                     rvec_Copy( far_nbr_list.far_nbr_list.dvec[offset], dvec );
                 }
             }
@@ -977,6 +977,15 @@ static rvec const * Nbr_Pack_Positions( reax_system const * const system,
 }
 
 
+/* v3.6.2: for the storage estimates (gpu_forces.cu), which compute the pair distances
+ * from the positions when the far list stores none */
+extern "C" rvec const * GPU_Nbr_Pack_Positions( reax_system const * const system,
+        control_params const * const control )
+{
+    return Nbr_Pack_Positions( system, control );
+}
+
+
 extern "C" int GPU_Dist_OTF_Active( control_params const * const control );
 /* step 152, PUREMD_GHOST_TRIM (gpu_forces.cu) */
 int GPU_Ghost_Trim_Mode( control_params const * const control );
@@ -984,10 +993,11 @@ real GPU_Ghost_Pair_Cutoff( control_params const * const control );
 extern int *gpu_far_gg_end;
 static size_t far_gg_end_size = 0;
 
-/* The far list dvec is read only by the bonded and nonbonded paths that are off
- * when distances are computed on the fly (dist_otf), where it would be stale
- * between rebuilds anyway; skip the writes then. */
-static int Nbr_Write_Dvec( control_params const * const control )
+/* The far list distances (d, dvec) are read only by the bonded and nonbonded paths
+ * that are off when distances are computed on the fly (dist_otf), where they would be
+ * stale between rebuilds anyway. With dist_otf on, the list stores neither (v3.6.1:
+ * dvec, v3.6.2: d; GPU_Set_Far_List_Storage), so there is nothing to write. */
+static int Nbr_Write_Dist( control_params const * const control )
 {
     return (GPU_Dist_OTF_Active( control ) == TRUE) ? FALSE : TRUE;
 }
@@ -1017,7 +1027,7 @@ extern "C" int GPU_Generate_Neighbor_Lists( reax_system * const system,
 //          &workspace->d_workspace->realloc[RE_FAR_NBRS], SQR( control->bond_cut ) );
     /* flattened neighbor search kernel */
     {
-        const int write_dvec = Nbr_Write_Dvec( control );
+        const int write_dist = Nbr_Write_Dist( control );
         rvec const * const pos = Nbr_Pack_Positions( system, control );
         /* step 152 (PUREMD_GHOST_TRIM): range of the ghost-ghost pairs; compare mode
          * keeps all pairs and marks the end of the pairs within the range */
@@ -1035,7 +1045,7 @@ extern "C" int GPU_Generate_Neighbor_Lists( reax_system * const system,
               *(lists[FAR_NBRS]), system->n, system->N,
               system->d_far_nbrs, system->d_max_far_nbrs,
               &workspace->d_workspace->realloc[RE_FAR_NBRS], SQR( control->bond_cut ),
-              write_dvec, (gg > 0.0) ? SQR( gg ) : -1.0, (gg_cmp == TRUE) ? gpu_far_gg_end : NULL );
+              write_dist, (gg > 0.0) ? SQR( gg ) : -1.0, (gg_cmp == TRUE) ? gpu_far_gg_end : NULL );
     }
     cudaCheckError( );
 
