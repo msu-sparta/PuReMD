@@ -187,7 +187,7 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
     real Cconj, CEconj1, CEconj2, CEconj3;
     real CEconj4, CEconj5, CEconj6;
     real e_tor, e_con;
-    real S_ij, dS_ij, S_jk, dS_jk, S_kl, dS_kl, T, e_sum, hs, sin3_ijk, sin3_jkl;
+    real S_ij, dS_ij, S_jk, dS_jk, S_kl, dS_kl, T, e_sum, hs1, hs2, sin3_ijk, sin3_jkl;
     rvec dvec_li;
     rvec force, ext_press;
     ivec rel_box_jl;
@@ -393,24 +393,28 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
                                                 {
                                                     sin3_ijk = sin_ijk * sin_ijk * sin_ijk;
                                                     sin3_jkl = sin_jkl * sin_jkl * sin_jkl;
-                                                    hs = sin3_ijk * sin3_jkl;
+                                                    hs1 = sin3_ijk;
+                                                    hs2 = sin3_jkl;
                                                 }
                                                 else
                                                 {
-                                                    hs = sin_ijk * sin_jkl;
+                                                    hs1 = sin_ijk;
+                                                    hs2 = sin_jkl;
                                                 }
 
-                                                e_tor = fn10 * hs * CV;
+                                                /* two separate factors: options 0 and 1
+                                                 * keep the v3.3 order of operations */
+                                                e_tor = fn10 * hs1 * hs2 * CV;
 
                                                 dfn11 = (-p_tor3 * exp_tor3_DjDk
                                                         + (p_tor3 * exp_tor3_DjDk - p_tor4 * exp_tor4_DjDk)
                                                         * (2.0 + exp_tor3_DjDk) * exp_tor34_inv) * exp_tor34_inv;
 
-                                                CEtors1 = hs * CV;
+                                                CEtors1 = hs1 * hs2 * CV;
 
                                                 CEtors2 = -fn10 * 2.0 * fbp->p_tor1 * fbp->V2 * exp_tor1
                                                     * (2.0 - bo_jk->BO_pi - f11_DjDk)
-                                                    * (1.0 - SQR(cos_omega)) * hs;
+                                                    * (1.0 - SQR(cos_omega)) * hs1 * hs2;
                                                 CEtors3 = CEtors2 * dfn11;
 
                                                 CEtors4 = CEtors1 * p_tor2 * exp_tor2_ij
@@ -433,7 +437,7 @@ void Torsion_Angles( reax_system * const system, control_params * const control,
                                                     CEtors8 = cmn * sin_ijk * tan_jkl_i;
                                                 }
 
-                                                CEtors9 = fn10 * hs
+                                                CEtors9 = fn10 * hs1 * hs2
                                                     * (0.5 * fbp->V1 - 2.0 * fbp->V2 * exp_tor1 * cos_omega
                                                             + 1.5 * fbp->V3 * (cos2omega + 2.0 * SQR(cos_omega)));
 //                                                CEtors7 = cmn * sin_jkl * cos_ijk;

@@ -1,3 +1,19 @@
+3.4 (December 2026): Energy conserving ReaxFF variants behind the control keyword reaxff_smooth.
+- reaxff_smooth 0 (default) is canonical ReaxFF, as in 3.3.
+- reaxff_smooth 1: tapered ReaxFF of Furman and Wales (2019). Smooth switches replace the
+  hard bond order thresholds of bonds, angles, torsions and hydrogen bonds, and the printed
+  total energy includes the Coulomb constant correction of the polarization energy, so it
+  is the conserved quantity. At 300 K with a charge tolerance of 1e-10, the NVE drift of
+  water, lipid bilayer and silica is 10 to 100 times lower than with canonical ReaxFF, for
+  4 to 5% more time per step.
+- reaxff_smooth 2: also the lone pair, SBO2 and torsion functions of Furman and Wales
+  (2020). They change the potential of force fields fitted to canonical ReaxFF (PETN: +4
+  kcal/mol per atom); a warning is printed at the start.
+- Options 1 and 2 use the exact derivative of the over/under-coordination energy near atoms
+  heavier than 21 amu (Si, P); canonical ReaxFF uses a lone pair derivative there that its
+  energy does not contain.
+- Manual: section reaxff_smooth.
+
 3.3 (December 2026): Comprehensive code review with fixes for thermostats, safe defaults, and error checks.
 - The Nose-Hoover thermostat works (it had no effect before). t_mass is now the coupling
   time in fs, for both thermostats. Values such as 0.166 in older control files must be

@@ -139,8 +139,8 @@ A run stops at the start if the control file has a parameter that the program do
 not know. The distributed-memory programs know all parameters of this manual, and
 ignore those that they do not use. The shared-memory programs do not know
 {\tt reneighbor\_disp}, the parameters that start with {\tt qeq\_fsai} and
-{\tt fsai\_}, and those of Section~\ref{sec:gpu_lists}: remove them for a
-shared-memory run.
+{\tt fsai\_}, {\tt reaxff\_smooth} and those of Section~\ref{sec:gpu_lists}:
+remove them for a shared-memory run.
 
 \begin{center}
 \small
@@ -165,7 +165,7 @@ shared-memory run.
   \hyperref[sec:freq_molec_anal]{freq\_molec\_anal} & \hyperref[sec:bond_graph_cutoff]{bond\_graph\_cutoff} & \hyperref[sec:ignore]{ignore} \\ \hline
   \hyperref[sec:gpus_per_node]{gpus\_per\_node} & \hyperref[sec:gpu_streams]{gpu\_streams} & \hyperref[sec:gpu_block_size]{gpu\_block\_size} \\ \hline
   \hyperref[sec:qeq_fsai]{qeq\_fsai} & \hyperref[sec:fsai_rcut]{fsai\_rcut} & \hyperref[sec:fsai_k]{fsai\_k} \\ \hline
-  \hyperref[sec:fsai_every]{fsai\_every} &  &  \\ \hline
+  \hyperref[sec:fsai_every]{fsai\_every} & \hyperref[sec:reaxff_smooth]{reaxff\_smooth} &  \\ \hline
 \end{tabular}
 \end{center}
 
@@ -374,6 +374,72 @@ performance in simulations where it is known apriori that there are no
 hydrogen bonding interactions).
 
 Defaults: 5.0, 0.001, 0.0 (no hydrogen bonds)
+
+\subsubsection{reaxff\_smooth}
+\label{sec:reaxff_smooth}
+
+\begin{verbatim}
+  reaxff_smooth      0
+\end{verbatim}
+Selects the form of the ReaxFF energy (distributed-memory CPU and GPU programs).
+
+\begin{itemize}
+  \item 0: canonical ReaxFF, as published and as implemented in the original
+    ReaxFF program and in LAMMPS. Several hard thresholds make the energy
+    jump when a bond order crosses them: the bond order products in valence
+    angles ($10^{-5}$) and torsions ({\tt thb\_cutoff}), the X--H bond order
+    of hydrogen bonds (0.01), the {\tt hbond\_cutoff} distance, and the
+    clipping of corrected bond orders below $10^{-10}$. In systems where
+    bonds form and break these jumps make the total energy drift in NVE,
+    and a smaller time step does not reduce that drift.
+  \item 1: tapered ReaxFF of Furman and Wales, J. Phys. Chem. Lett. 10, 7215
+    (2019). A seventh order switch $S$, with zero first to third derivatives
+    at both ends, multiplies the uncorrected bond order (it rises from the
+    bond order cutoff $BO_{\mathrm{cut}}$ of the force field to $4 BO_{\mathrm{cut}}$), the valence angle,
+    penalty and coalition terms ($S(BO_{ij})\,S(BO_{jk})$, from
+    {\tt thb\_cutoff} to 4 {\tt thb\_cutoff}), the torsion and conjugation
+    terms ($S(BO_{ij})\,S(BO_{jk})\,S(BO_{kl})$) and the hydrogen bond term
+    (X--H bond order from 0.01 to 0.04, H--acceptor distance from 0.9 to 1.0
+    times the hydrogen bond cutoff). The hard thresholds listed above are
+    removed. Two force terms become the exact derivative of the energy: the
+    over/under-coordination term uses the derivative of the lone pair
+    correction that its energy uses (zero for atoms heavier than 21 amu,
+    such as Si and P), and a sigma bond order clipped at zero gives no
+    sigma bond force. The printed polarization energy is multiplied by
+    $332.0638 / (14.40 \times 23.02) = 1.001737$ (see Section~\ref{sec:puremd_output}), so the printed
+    total energy is the quantity that NVE conserves.
+  \item 2: as 1, plus the functions of Furman and Wales, J. Chem. Phys. 153,
+    021102 (2020): a smooth lone pair count (parameter $\lambda = 0.8$,
+    switched off between $\Delta_e = -2.3$ and $-1.5$ and between 1.5 and
+    2.3), a fifth order switch for $SBO2$ between 0 and 2, and the torsion
+    energy with $(\sin\theta_{ijk} \sin\theta_{jkl})^3$ in place of
+    $\sin\theta_{ijk} \sin\theta_{jkl}$.
+\end{itemize}
+
+Option 1 changes the energy only where a bond order lies in a tapered range,
+but condensed phase properties can still shift; validate a force field with it
+before production runs. In tests (water, lipid bilayer, silica at 300~K, 10,000
+steps of 0.25~fs) option 1 with {\tt cm\_solver\_q\_err} $10^{-10}$ drifted 10 to
+100 times less than option 0, for 4 to 5\% more time per step;
+$10^{-12}$ gave no further gain, and option 0 did not improve with a tighter
+tolerance. In reacting systems the tapers replace jumps by steep but smooth
+changes, so the remaining drift falls with the square of the time step: hot
+PETN needs 0.1~fs or less.
+
+Option 2 is a different model for force fields fitted to canonical ReaxFF.
+The smooth lone pair count steps at even values of $\Delta_e$, so an oxygen
+with two bonds ($\Delta_e \approx -4$) has 1.5 lone pairs instead of 2, and
+with the $SBO2$ switch the O--N--O equilibrium angle of a nitrate N moves from
+about 121 to 155--159 degrees: the PETN potential energy rises by 4~kcal/mol per
+atom, and a 300~K PETN state heats to over 1,000~K within a few fs. The torsion
+barriers shrink by $(\sin\theta_{ijk} \sin\theta_{jkl})^2$. Use option 2 only
+with a force field fitted with these functions and a start state equilibrated
+with option 2; the program prints a warning at startup. The formulas follow
+Fig.~1 of the 2020 paper and Furman's Fortran code (some printed equations of
+the paper contain misprints). The GPU programs support options 1 and 2 in the
+default build only (see {\tt reax\_types.h}).
+
+Default: 0
 
 \subsubsection{reneighbor}
 \label{sec:reneighbor}

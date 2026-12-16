@@ -128,6 +128,7 @@ changes within it. The last commit of each step has a tag.
 
 | Version | Content |
 | --- | --- |
+| 3.4 | Energy conserving ReaxFF variants behind the control keyword `reaxff_smooth` (tapers of 2019, functions of 2020) |
 | 3.3 | Comprehensive code review with fixes for thermostats, safe defaults, and error checks |
 | 3.2 | Faster exchange between GPUs, on one and on several nodes |
 | 3.1 | The same tuned code for NVIDIA (V100, A100, H200) and AMD GPUs (AMD MI300A) |

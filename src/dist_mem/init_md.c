@@ -56,6 +56,8 @@
   #include "reax_vector.h"
 #endif
 
+#include "smooth.h"
+
 #include <stddef.h>
 
 
@@ -742,6 +744,19 @@ void Init_Lists( reax_system * const system, control_params * const control,
  * ranks) and the temperature rose by tens of K per step, without any
  * message. Until the fault in the table is found, the option is ignored
  * with a warning, as in the GPU builds (GPU_Initialize). */
+/* reaxff_smooth 2 changes the potential of force fields fitted to canonical
+ * ReaxFF (smooth.h) */
+static void Warn_ReaxFF_Smooth_2020( reax_system const * const system,
+        control_params const * const control )
+{
+    if ( control->reaxff_smooth >= REAXFF_SMOOTH_TAPER_2020
+            && system->my_rank == MASTER_NODE )
+    {
+        fprintf( stderr, SMOOTH_2020_WARNING );
+    }
+}
+
+
 static void Ignore_LR_Lookup_Table( reax_system const * const system,
         control_params * const control )
 {
@@ -800,6 +815,7 @@ void Initialize( reax_system * const system, control_params * const control,
 
     /* before the output files: the trajectory header reports the option */
     Ignore_LR_Lookup_Table( system, control );
+    Warn_ReaxFF_Smooth_2020( system, control );
 
     Init_Output_Files( system, control, out_control, mpi_data );
 
@@ -835,6 +851,7 @@ void Initialize( reax_system * const system, control_params * const control,
 
     /* before the output files: the trajectory header reports the option */
     Ignore_LR_Lookup_Table( system, control );
+    Warn_ReaxFF_Smooth_2020( system, control );
 
     Init_Output_Files( system, control, out_control, mpi_data );
 

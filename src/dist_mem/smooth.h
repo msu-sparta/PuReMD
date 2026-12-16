@@ -22,7 +22,20 @@
        clipped at zero gives no sigma bond force.
     2  as 1, plus the functions of Furman and Wales, J. Chem. Phys. 153, 021102 (2020):
        smooth lone pair count, fifth order SBO2 switch and torsion with the cubed
-       product of the bending sines.
+       product of the bending sines.  The formulas follow Fig. 1 of the paper and
+       Furman's Fortran code (github.com/df398/flocky, iLP = 6, iSBO2 = 1): the printed
+       Eqs. 1b, 3a, 3b and 5c contain misprints.  Lone pair parameters are those of
+       Fig. 1 (lambda 0.8, switches -2.3..-1.5 and 1.5..2.3; the Fortran uses 0.95,
+       -2.2..-2.0 and 2.0..2.2); the SBO2 switch runs from 0 to 2 as in the Fortran
+       (the limits -0.2 and 2.2 under Fig. 1 would leave jumps of 0.01 at 0 and 2).
+       These functions change the potential of force fields fitted to canonical
+       ReaxFF: the smooth lone pair count steps at even Delta_e, so a divalent O
+       (Delta_e near -4) has 1.5 lone pairs instead of 2, and with the SBO2 switch the
+       O-N-O equilibrium angle of a nitrate N moves from about 121 to 155-159 degrees
+       (PETN: angle energy +459,000 kcal/mol, potential +4 kcal/mol per atom; silica
+       +0.24, bilayer -0.13, water -0.006 kcal/mol per atom against option 1).  Use
+       option 2 only with a force field fitted with these functions and a start state
+       equilibrated with option 2; with other force fields use option 1.
 
   This program is free software; you can redistribute it and/or
   modify it under the terms of the GNU General Public License as
@@ -58,6 +71,9 @@
 #define SMOOTH_LP_L2 (-1.5)
 #define SMOOTH_LP_R1 (1.5)
 #define SMOOTH_LP_R2 (2.3)
+
+/* printed at startup for reaxff_smooth 2 (MASTER_NODE) */
+#define SMOOTH_2020_WARNING "[WARNING] reaxff_smooth = 2 uses the lone pair, SBO2 and torsion functions of Furman and Wales (2020), which change the potential of force fields fitted to canonical ReaxFF (PETN: +4 kcal/mol per atom). Use it with a force field fitted with these functions and a start state equilibrated with reaxff_smooth 2; with other force fields use reaxff_smooth 1\n"
 
 
 /* Increasing seventh order switch: 0 for x <= xmin, 1 for x >= xmax,

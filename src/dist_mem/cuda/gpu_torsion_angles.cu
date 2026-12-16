@@ -1264,31 +1264,34 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_TORQ) k_torsion_angles_quad
                 + fbp->V3 * (1.0 + cos3omega) );
 
         /* 2020 paper: the product of the bending sines enters to the third power */
-        real hs, s3_ijk, s3_jkl;
+        real hs1, hs2, s3_ijk, s3_jkl;
         if ( smooth >= REAXFF_SMOOTH_TAPER_2020 )
         {
             s3_ijk = sin_ijk * sin_ijk * sin_ijk;
             s3_jkl = sin_jkl * sin_jkl * sin_jkl;
-            hs = s3_ijk * s3_jkl;
+            hs1 = s3_ijk;
+            hs2 = s3_jkl;
         }
         else
         {
             s3_ijk = 0.0;
             s3_jkl = 0.0;
-            hs = sin_ijk * sin_jkl;
+            hs1 = sin_ijk;
+            hs2 = sin_jkl;
         }
 
-        real e_tor_ = fn10 * hs * CV;
+        /* two separate factors: options 0 and 1 keep the v3.3 order of operations */
+        real e_tor_ = fn10 * hs1 * hs2 * CV;
 
         const real dfn11 = (-p_tor3 * exp_tor3_DjDk
                 + (p_tor3 * exp_tor3_DjDk - p_tor4 * exp_tor4_DjDk)
                 * (2.0 + exp_tor3_DjDk) * exp_tor34_inv) * exp_tor34_inv;
 
-        const real CEtors1 = hs * CV;
+        const real CEtors1 = hs1 * hs2 * CV;
 
         real CEtors2 = -fn10 * 2.0 * fbp->p_tor1 * fbp->V2 * exp_tor1
             * (2.0 - BL.BO_pi[pk] - f11_DjDk)
-            * (1.0 - SQR(cos_omega)) * hs;
+            * (1.0 - SQR(cos_omega)) * hs1 * hs2;
         real CEtors3 = CEtors2 * dfn11;
 
         real CEtors4 = CEtors1 * p_tor2 * exp_tor2_ij
@@ -1311,7 +1314,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_TORQ) k_torsion_angles_quad
             CEtors7 = cmn * sin_jkl * tan_ijk_i;
             CEtors8 = cmn * sin_ijk * tan_jkl_i;
         }
-        real CEtors9 = fn10 * hs
+        real CEtors9 = fn10 * hs1 * hs2
             * (0.5 * fbp->V1 - 2.0 * fbp->V2 * exp_tor1 * cos_omega
                     + 1.5 * fbp->V3 * (cos2omega + 2.0 * SQR(cos_omega)));
 

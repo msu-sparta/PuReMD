@@ -20,6 +20,7 @@
 #include "../lookup.h"
 #include "../random.h"
 #include "../reset_tools.h"
+#include "../smooth.h"
 #include "../tool_box.h"
 #include "../vector.h"
 
@@ -305,6 +306,14 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
         }
 
         control->tabulate = 0;
+    }
+
+    /* reaxff_smooth 2 changes the potential of force fields fitted to canonical
+     * ReaxFF (smooth.h) */
+    if ( control->reaxff_smooth >= REAXFF_SMOOTH_TAPER_2020
+            && system->my_rank == MASTER_NODE )
+    {
+        fprintf( stderr, SMOOTH_2020_WARNING );
     }
 
     /* NPT (ensemble_type 3, 4 and 5) is not supported on GPUs yet. The device copy of
