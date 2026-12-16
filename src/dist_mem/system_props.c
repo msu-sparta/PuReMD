@@ -415,8 +415,8 @@ void Compute_Pressure( reax_system* system, control_params *control,
              data->ext_press[0], data->ext_press[1], data->ext_press[2] );
 #endif
 
-    /* kinetic contribution */
-    data->kin_press = 2.0 * (E_CONV * data->sys_en[E_KIN])
+    /* kinetic contribution: 2 E_kin / (3 V), with E_kin already in kcal/mol */
+    data->kin_press = 2.0 * data->sys_en[E_KIN]
         / (3.0 * big_box->V * P_CONV);
 
     /* Calculate total pressure in each direction */

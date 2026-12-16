@@ -15,6 +15,10 @@
 - pressure and p_mass take one value (all directions) or three, before or after
   ensemble_type. sNPT with one p_mass value stopped with an allocation error before.
 - The pressure of step 0 is printed in NPT runs (it was 0).
+- Fix (3.5.3): the kinetic part of the pressure in puremd-mpi (since October 2025) and in
+  the GPU programs was 418.4 times too small (E_CONV applied twice), so the true pressure
+  of NPT runs settled about N k T / V above the target (0.41 GPa for water at 300 K). NPT
+  results of puremd-mpi change with this fix; NVE and NVT runs are not affected.
 
 3.4 (December 2026): Energy conserving ReaxFF variants behind the control keyword reaxff_smooth.
 - reaxff_smooth 0 (default) is canonical ReaxFF, as in 3.3.

@@ -965,8 +965,8 @@ void GPU_Compute_Pressure( reax_system * const system,
     rvec_MakeZero( data->my_ext_press );
     rvec_MakeZero( data->ext_press );
 
-    /* kinetic contribution */
-    data->kin_press = 2.0 * (E_CONV * data->sys_en[E_KIN])
+    /* kinetic contribution: 2 E_kin / (3 V), with E_kin already in kcal/mol */
+    data->kin_press = 2.0 * data->sys_en[E_KIN]
         / (3.0 * big_box->V * P_CONV);
 
     /* Calculate total pressure in each direction */
