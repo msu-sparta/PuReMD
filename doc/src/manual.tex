@@ -15,7 +15,7 @@
   \texttt{ohearnku@msu.edu}
 }
 
-\date{Version 3.3, December 2026}
+\date{Version 3.5, December 2026}
 
 \begin{document}
 
@@ -126,8 +126,8 @@ for Reax force fields, you can see his contact info
 
 Parameters in the control file allow the user to tune various simulation 
 options. Parameter names are case-sensitive and their order is not important 
-(except that {\tt ensemble\_type} needs to precede both {\tt p\_mass} and 
-{\tt pressure}). The table below lists the parameters described in
+(except that in the shared-memory programs {\tt ensemble\_type} needs to precede
+both {\tt p\_mass} and {\tt pressure}). The table below lists the parameters described in
 this manual. If a parameter is missing from the control file, its default 
 value (as given in each parameter's description below) will be assumed.
 Each parameter must be specified in a single line, first token should be
@@ -496,8 +496,9 @@ of steps between two builds.
 
 The GPU programs build the lists again as soon as an atom has moved more than half
 of {\tt vlist\_buffer} since the last build, and do not use {\tt reneighbor}. In
-NPT runs the bound is half of the buffer less the change of the box lengths since
-the last build. With {\tt reneighbor\_disp 0} they build the lists every
+NPT runs the bound is half of what is left of the buffer after the change of the box
+lengths since the last build: the lists are built again when twice the displacement of
+an atom plus the change of the box lengths reaches {\tt vlist\_buffer}. With {\tt reneighbor\_disp 0} they build the lists every
 {\tt reneighbor} steps instead.
 The CPU programs do not check the movement of the atoms: choose {\tt reneighbor} and
 {\tt vlist\_buffer} such that no atom moves more than half of the buffer between two
@@ -740,7 +741,12 @@ are the available pressure coupling ensembles in PuReMD, in the CPU and the GPU
 programs (Section~\ref{sec:ensemble_type}). Berendsen 
 thermostats and barostats are used in both cases~\cite{ref:berendsen}. 
 {\tt pressure} is the desired pressure of the system in GPa and {\tt p\_mass}
-is the coupling time of the barostat in femtoseconds. The suggested value of
+is the coupling time of the barostat in femtoseconds. In the distributed-memory
+programs the barostat changes the volume by the factor $1 + (\Delta t / p_{mass}) (P - P_0)$ with the pressures in GPa,
+which takes the compressibility as 1~GPa$^{-1}$: the pressure therefore relaxes with a
+time of about $\beta \, p_{mass}$, where $\beta$ is the compressibility of the system in
+GPa$^{-1}$ (about $0.45 \, p_{mass}$ for liquid water, much faster for stiff solids).
+The suggested value of
 {\tt p\_mass} is 5000.0 together with a {\tt t\_mass} of 500.0, as NPT methods
 use Berendsen-type thermostats only. Always set {\tt p\_mass} in the control file
 of an NPT simulation.
@@ -748,14 +754,14 @@ of an NPT simulation.
 For the iNPT ensemble, {\tt pressure} parameter expects a single
 floating number (in case there are more, they will simply be ignored) 
 to control pressure. For the sNPT ensemble, {\tt pressure} parameter 
-takes 3 floating point numbers to control pressure on each dimension, or one
-number for all three. Same things apply for {\tt p\_mass} as well. In the
-distributed-memory programs the two parameters may stand before or after
-{\tt ensemble\_type} in the control file.
+takes 3 floating point numbers to control pressure on each dimension. Same
+things apply for {\tt p\_mass} as well. In the distributed-memory programs one
+number for all three directions is also accepted, and the two parameters may stand
+before or after {\tt ensemble\_type} in the control file.
 
 With {\tt reneighbor\_disp 1} the GPU programs build the neighbor lists again
-when the displacement of an atom plus the change of the box since the last build
-reaches the buffer (Section~\ref{sec:reneighbor_disp}).
+when twice the displacement of an atom plus the change of the box lengths since the
+last build reaches {\tt vlist\_buffer} (Section~\ref{sec:reneighbor_disp}).
 
 Default of {\tt pressure}: 0.000101325
 
@@ -1080,6 +1086,8 @@ by its unique extension:
     Step   Total Energy   Potential   Kinetic   
     T (in K)    Volume(in A^3)       P(in GPa)
   \end{verbatim}
+    In the distributed-memory programs P is computed only in NPT runs; in NVE and
+    NVT runs the column shows 0.
 
 \item{\textbf{.pot}} contains detailed information regarding various types of
   energies that comprise the total potential energy:
@@ -1113,7 +1121,16 @@ by its unique extension:
 
   \item{\textbf{.prs}} is output only when pressure coupling is on. 
     It displays detailed information regarding the pressure and 
-    box dimensions as simulation progresses.
+    box dimensions as simulation progresses. In the distributed-memory programs
+    each record has two lines: the step, the internal parts of the virial divided
+    by the box lengths in x, y and z, the external parts in x, y and z, and the
+    kinetic term $2 E_{kin} / (3V)$ in GPa; then the box lengths in~\AA, the
+    pressures in x, y and z in GPa, and the volume in~\AA$^3$. The GPU programs
+    put the whole virial in the internal parts and write 0 for the external parts
+    (Section~\ref{sec:ensemble_type}); the CPU program splits it into the two,
+    with the same sums and pressures. The shared-memory programs write one line
+    per record: the step, the box lengths in~\AA, the pressures in x, y and z and
+    their mean in atm, and the volume in~\AA$^3$.
 
   \item{\textbf{.trj}} is the trajectory file. Atom positions are written 
     into this file at every {\tt write\_freq} steps using the desired format 

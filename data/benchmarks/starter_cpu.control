@@ -7,7 +7,7 @@
 
 ! ---- Run ----
 simulation_name          water_78480_nve    ! output files: <name>.out energies, .pot energy terms, .log time per step
-ensemble_type            0                  ! 0 NVE, 1 Berendsen NVT, 2 Nose-Hoover NVT, 3 to 5 NPT (see the manual)
+ensemble_type            0                  ! 0 NVE, 1 Berendsen NVT, 2 Nose-Hoover NVT, 3 and 4 NPT (see the manual)
 nsteps                   500000             ! 125 ps
 dt                       0.25               ! fs; 0.1 or less for hot, reacting systems
 geo_format               4                  ! 0 .geo, 1 PDB, 2 BGF, 3 ASCII restart, 4 binary restart (positions and velocities)
@@ -39,7 +39,7 @@ hbond_cutoff             7.50               ! Angstrom, hydrogen bonds (tapered 
 random_vel               0                  ! 0: velocities from the restart file (zero from .geo or PDB); 1: random at temp_init
 temp_init                300.0              ! K, for random velocities and the start of a temperature ramp
 
-! ---- Thermostat (NVT only, ignored in NVE) ----
+! ---- Thermostat (NVT and NPT, ignored in NVE) ----
 temp_final               300.0              ! K, target temperature
 t_mass                   100.0              ! coupling time in fs (Tdamp in LAMMPS; 100 steps or more)
 t_mode                   0                  ! 0 constant target, 1 steps of t_rate every t_freq, 2 linear ramp

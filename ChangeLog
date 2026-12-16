@@ -10,15 +10,24 @@
   with the volume derivative of the energy to 0.01%.
 - NPT runs use the same step routine, force kernels and exchange between GPUs as NVE runs.
   The old virial kernels of the GPU code, which had never been run, are removed. The
-  neighbor lists are built again when the displacement of an atom plus the change of the
-  box since the last build reaches the buffer, and the grid follows the box.
-- pressure and p_mass take one value (all directions) or three, before or after
-  ensemble_type. sNPT with one p_mass value stopped with an allocation error before.
+  neighbor lists are built again when twice the displacement of an atom plus the change
+  of the box lengths since the last build reaches vlist_buffer, and the grid follows the box.
+- Distributed-memory programs: pressure and p_mass take one value (all directions) or
+  three, before or after ensemble_type. Before, lines placed before ensemble_type were
+  ignored without a message (the defaults were used), and sNPT with one p_mass value
+  stopped with an allocation error.
 - The pressure of step 0 is printed in NPT runs (it was 0).
 - Fix (3.5.3): the kinetic part of the pressure in puremd-mpi (since October 2025) and in
   the GPU programs was 418.4 times too small (E_CONV applied twice), so the true pressure
   of NPT runs settled about N k T / V above the target (0.41 GPa for water at 300 K). NPT
   results of puremd-mpi change with this fix; NVE and NVT runs are not affected.
+- Manual (3.5.4): the columns of the .prs file; the order of pressure, p_mass and
+  ensemble_type; the effective coupling time of the barostat (it takes the
+  compressibility as 1/GPa); the rebuild rule of NPT runs; the P column of the .out file.
+  README: version 3.5.
+- Known issue, not changed in 3.5: in the shared-memory programs (puremd, puremd-openmp)
+  the kinetic part of the pressure is 10 times too small (system_props.c), and the
+  barostat compares their pressures, which are in atm, with the target in GPa.
 
 3.4 (December 2026): Energy conserving ReaxFF variants behind the control keyword reaxff_smooth.
 - reaxff_smooth 0 (default) is canonical ReaxFF, as in 3.3.
