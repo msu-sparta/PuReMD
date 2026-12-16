@@ -501,7 +501,9 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
  *                              pinned host staging for neighbors on other nodes
  *   PUREMD_HALO_CUDA_AWARE=2   device buffers to MPI for all neighbors
  *   PUREMD_MGPU_AUTO=1         exchange settings chosen by timing in the first steps
- *                              (see the step 153 notes below)
+ *                              (see the step 153 notes below); also the control
+ *                              keyword gpu_exchange_auto 1 (the variable, if set,
+ *                              takes precedence)
  * Defaults (step 156), each replaced by its variable when that is set, decided at the
  * first setup of the ghost region from what MPI and the device report:
  *   buffers      device buffers only where MPI says it takes them and a test message of
@@ -561,7 +563,8 @@ static int halo_ca_dim[3] = { 0, 0, 0 };
 
 /*****************************************************************************
  * mgpu step 153: the exchange settings chosen by timing in the first steps of the run
- * (PUREMD_MGPU_AUTO=1; off by default; never with one rank or with PUREMD_GPU_HALO=0).
+ * (gpu_exchange_auto 1 in the control file or PUREMD_MGPU_AUTO=1, the variable first if
+ * set; off by default; never with one rank or with PUREMD_GPU_HALO=0).
  *
  * Settings chosen (each one only if its variable is not set; a variable that is set
  * fixes that setting and its value is used as given):
@@ -706,6 +709,10 @@ static int ha_rank = 0;
 static MPI_Comm ha_comm = MPI_COMM_NULL;
 
 
+/* value of the control keyword gpu_exchange_auto (GPU_Halo_Auto_Keyword) */
+static int ha_keyword = 0;
+
+
 static int Halo_Env_Int( char const * const name, int dflt, int * const set )
 {
     char const * const e = getenv( name );
@@ -719,16 +726,29 @@ static int Halo_Env_Int( char const * const name, int dflt, int * const set )
 }
 
 
+/* the control keyword gpu_exchange_auto, set by GPU_Initialize before the first
+ * exchange; the environment variable PUREMD_MGPU_AUTO, if set, takes precedence */
+extern "C" void GPU_Halo_Auto_Keyword( int on )
+{
+    ha_keyword = (on != 0) ? 1 : 0;
+}
+
+
 extern "C" int GPU_Halo_Auto( void )
 {
     if ( ha_on < 0 )
     {
-        int nr = 1;
+        int nr = 1, set, req;
 
-        /* only on request, with several ranks and the device exchange (PUREMD_GPU_HALO) */
+        /* only on request (gpu_exchange_auto 1 or PUREMD_MGPU_AUTO=1), with several
+         * ranks and the device exchange (PUREMD_GPU_HALO) */
         MPI_Comm_size( MPI_COMM_WORLD, &nr );
-        ha_on = (Halo_Env_Int( "PUREMD_MGPU_AUTO", 0, NULL ) != 0
-                && Halo_Env_Int( "PUREMD_GPU_HALO", 1, NULL ) != 0 && nr > 1) ? 1 : 0;
+        req = Halo_Env_Int( "PUREMD_MGPU_AUTO", 0, &set );
+        if ( set == FALSE )
+        {
+            req = ha_keyword;
+        }
+        ha_on = (req != 0 && Halo_Env_Int( "PUREMD_GPU_HALO", 1, NULL ) != 0 && nr > 1) ? 1 : 0;
         ha_verbose = Halo_Env_Int( "PUREMD_MGPU_AUTO_VERBOSE", 0, NULL );
         ha_warm = Halo_Env_Int( "PUREMD_MGPU_AUTO_WARM", 100, NULL );
         ha_winlen = Halo_Env_Int( "PUREMD_MGPU_AUTO_WIN", 16, NULL );
@@ -1636,7 +1656,7 @@ static void Halo_Auto_Setup( reax_system const * const system,
             }
             else
             {
-                fprintf( stderr, "[INFO] exchange settings (PUREMD_MGPU_AUTO): %s%s\n",
+                fprintf( stderr, "[INFO] exchange settings (gpu_exchange_auto 1 or PUREMD_MGPU_AUTO=1): %s%s\n",
                         (ha_phase == 3) ? "all given by variables: " : "chosen by timing after the first steps; first guess: ", b );
             }
         }
