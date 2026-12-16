@@ -180,13 +180,9 @@ extern "C" void GPU_Copy_Matrix_Device_to_Host( sparse_matrix * const A,
 extern "C" void GPU_Copy_Simulation_Data_Device_to_Host( control_params const * const control,
         simulation_data * const data )
 {
+    /* the pressure of NPT runs is read by GPU_Compute_Pressure (gpu_system_props.cu) */
     sHipMemcpyAsync( data->my_en, data->d_my_en, sizeof(real) * (E_N - 3),
             hipMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
-    if ( control->virial == 1 )
-    {
-        sHipMemcpyAsync( data->my_ext_press, data->d_my_ext_press, sizeof(rvec), 
-                hipMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
-    }
 
     hipStreamSynchronize( control->gpu_streams[0] );
 }

@@ -200,7 +200,7 @@ static void GPU_Scale_Velocities( reax_system * const system,
 /* the velocities of all atoms were multiplied by lambda: the kinetic energy and
  * the temperature that GPU_Compute_Kinetic_Energy stored follow without a second
  * sum over the atoms */
-static void Scale_Kinetic_Energy( simulation_data * const data, real lambda )
+void GPU_Scale_Kinetic_Energy( simulation_data * const data, real lambda )
 {
     data->my_en[E_KIN] *= SQR( lambda );
     data->sys_en[E_KIN] *= SQR( lambda );
@@ -240,7 +240,7 @@ static void GPU_Thermostat_Berendsen( reax_system * const system,
 
     GPU_Scale_Velocities( system, control, lambda );
 
-    Scale_Kinetic_Energy( data, lambda );
+    GPU_Scale_Kinetic_Energy( data, lambda );
 }
 
 
@@ -298,7 +298,7 @@ static void GPU_Thermostat_Nose_Hoover( reax_system * const system,
     /* v(t + dt), with the factor of the last pass as in the iteration over the atoms */
     GPU_Scale_Velocities( system, control, coef_v );
 
-    Scale_Kinetic_Energy( data, coef_v );
+    GPU_Scale_Kinetic_Energy( data, coef_v );
 }
 
 
@@ -310,6 +310,13 @@ void GPU_Scale_Velocities_NPT( reax_system * const system,
         ( system->d_my_atoms, lambda, mu[0], mu[1], mu[2], system->n );
     hipCheckError( );
 }
+
+
+/* NPT: number of updates of the grid for a new box (GPU_Update_Grid); the device
+ * copies of the cell bounds below are made again after each */
+static int gpu_grid_gen = 0;
+/* gpu_box_gen (gpu_box.cu) when the grid was last set up for the box */
+static int grid_box_gen = 0;
 
 
 #if !defined(GPU_DEVICE_PACK)
@@ -905,6 +912,7 @@ static int GPU_Comm_Atoms_Self( reax_system * const system,
     static rvec *d_cell_lim = NULL;
     static size_t d_cell_lim_size = 0;
     static int cell_lim_total = -1, cell_order_ok = -1;
+    static int cell_lim_gen = -1, cell_order_gen = -1;
     static void *d_temp = NULL;
     static size_t d_temp_size = 0;
     int i, d, p, n, N, m, cap, total, end_bit, cnt_hi, cnt_lo, blocks, bs;
@@ -932,8 +940,9 @@ static int GPU_Comm_Atoms_Self( reax_system * const system,
     bs = control->gpu_block_size;
 
     /* cells must be reordered in index order (Reorder_Grid_Cells) */
-    if ( cell_order_ok == -1 )
+    if ( cell_order_ok == -1 || cell_order_gen != gpu_grid_gen )
     {
+        cell_order_gen = gpu_grid_gen;
         cell_order_ok = TRUE;
         for ( i = 0; i < total; ++i )
         {
@@ -998,8 +1007,8 @@ static int GPU_Comm_Atoms_Self( reax_system * const system,
     run_cnt = run_str + (cap + 1);
     d_err = run_cnt + total;
 
-    /* grid cell bounds (fixed with the box) */
-    if ( cell_lim_total != total )
+    /* grid cell bounds (fixed with the box; new ones after a grid update of NPT) */
+    if ( cell_lim_total != total || cell_lim_gen != gpu_grid_gen )
     {
         sHipCheckMalloc( (void **) &d_cell_lim, &d_cell_lim_size,
                 sizeof(rvec) * 2 * total, __FILE__, __LINE__ );
@@ -1014,6 +1023,7 @@ static int GPU_Comm_Atoms_Self( reax_system * const system,
         hipStreamSynchronize( s );
         sfree( h_cell_lim, __FILE__, __LINE__ );
         cell_lim_total = total;
+        cell_lim_gen = gpu_grid_gen;
     }
 
     hipMemsetAsync( run_cnt, 0, sizeof(int) * (total + 2), s );
@@ -1476,6 +1486,7 @@ static int Renbr_Dev_Build( reax_system * const system,
     static rvec *d_cell_lim = NULL;
     static size_t d_cell_lim_size = 0;
     static int cell_lim_total = -1, cell_order_ok = -1;
+    static int cell_lim_gen = -1, cell_order_gen = -1;
     static void *d_temp = NULL;
     static size_t d_temp_size = 0;
     static reax_atom *d_xfer = NULL, *h_list = NULL;
@@ -1507,8 +1518,9 @@ static int Renbr_Dev_Build( reax_system * const system,
     bs = control->gpu_block_size;
 
     /* cells must be reordered in index order (Reorder_Grid_Cells) */
-    if ( cell_order_ok == -1 )
+    if ( cell_order_ok == -1 || cell_order_gen != gpu_grid_gen )
     {
+        cell_order_gen = gpu_grid_gen;
         cell_order_ok = TRUE;
         for ( i = 0; i < total; ++i )
         {
@@ -1592,8 +1604,8 @@ static int Renbr_Dev_Build( reax_system * const system,
     run_cnt = run_str + (cap + 1);
     d_err = run_cnt + total;
 
-    /* grid cell bounds (fixed with the box) */
-    if ( cell_lim_total != total )
+    /* grid cell bounds (fixed with the box; new ones after a grid update of NPT) */
+    if ( cell_lim_total != total || cell_lim_gen != gpu_grid_gen )
     {
         sHipCheckMalloc( (void **) &d_cell_lim, &d_cell_lim_size,
                 sizeof(rvec) * 2 * total, __FILE__, __LINE__ );
@@ -1608,6 +1620,7 @@ static int Renbr_Dev_Build( reax_system * const system,
         hipStreamSynchronize( s );
         sfree( h_cell_lim, __FILE__, __LINE__ );
         cell_lim_total = total;
+        cell_lim_gen = gpu_grid_gen;
     }
 
     hipMemsetAsync( run_cnt, 0, sizeof(int) * (total + 2), s );
@@ -2166,9 +2179,13 @@ GPU_GLOBAL void k_check_displacement( reax_atom const * const my_atoms,
 
 
 /* both displacement checks of GPU_Displacement_Exceeded in one kernel:
- * flag[0] for xref and thr2, flag[1] for xref_b and thr2_b */
+ * flag[0] for xref and thr2, flag[1] for xref_b and thr2_b. NPT: box_b holds the
+ * box lengths at which the bond candidates were collected (else NULL), and thr2_b
+ * comes from the skin of the bond candidates less the change of the box since then
+ * (GPU_Box_Margin_Thr2) */
 GPU_GLOBAL void k_check_displacement2( reax_atom const * const my_atoms,
         rvec const * const xref, real thr2, rvec const * const xref_b, real thr2_b,
+        real const * const box_b, real skin_b, real L0, real L1, real L2,
         int n, int * const flag )
 {
     int i;
@@ -2178,6 +2195,10 @@ GPU_GLOBAL void k_check_displacement2( reax_atom const * const my_atoms,
 
     if ( i >= n ) {
         return;
+    }
+
+    if ( box_b != NULL ) {
+        thr2_b = GPU_Box_Margin_Thr2( skin_b, box_b, L0, L1, L2 );
     }
 
     d0 = my_atoms[i].x[0] - xref[i][0];
@@ -2202,11 +2223,15 @@ GPU_GLOBAL void k_check_displacement2( reax_atom const * const my_atoms,
 static rvec *d_xref = NULL;
 static int *d_disp_flag = NULL;
 static int xref_cap = 0, xref_n = -1;
+/* NPT: box lengths at the last neighbor list rebuild */
+static rvec xref_box = { 0.0, 0.0, 0.0 };
 /* step 47: the displacement check of the bond candidates (gpu_forces.cu) shares
  * the kernel launch point and the readback of the neighbor list check */
 extern rvec *d_bond_xref;
 extern real gpu_bond_cand_thr2;
 extern int gpu_bond_cand_host_flag;
+/* NPT: box lengths at which the bond candidates were collected (device, gpu_forces.cu) */
+extern real *d_bond_box;
 
 
 static void GPU_Save_Reference_Positions( reax_system const * const system,
@@ -2231,16 +2256,24 @@ static void GPU_Save_Reference_Positions( reax_system const * const system,
     hipCheckError( );
 
     xref_n = system->n;
+    rvec_Copy( xref_box, system->big_box.box_norms );
 }
 
 
 /* returns: TRUE if some native atom has moved more than half the Verlet
- * buffer since the last rebuild (or no reference positions exist yet) */
+ * buffer since the last rebuild (or no reference positions exist yet).
+ *
+ * NPT: the ghost atoms are images of native atoms shifted by box lengths, so a
+ * change dL of the box since the rebuild moves a ghost atom by up to |dL| more than
+ * its native atom (the periodic images in use are at most one box length away
+ * along each direction). The distance of a pair then changes by at most the two
+ * displacements plus |dL|, and the list stays valid while each atom has moved less
+ * than (skin - |dL|) / 2 (as the check of LAMMPS for a changing box). */
 static int GPU_Displacement_Exceeded( reax_system const * const system,
         control_params const * const control )
 {
-    int flag[2], bchk, exceeded, ret;
-    real half_skin;
+    int flag[2], bchk, exceeded, ret, npt;
+    real half_skin, thr2;
 
     /* mgpu fix: with several ranks the rebuild decision must be the same on
      * every rank (a rebuild step exchanges atoms between all ranks), so the
@@ -2263,19 +2296,30 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
 
     flag[0] = 0;
     flag[1] = 0;
+    npt = (control->ensemble == sNPT || control->ensemble == iNPT) ? TRUE : FALSE;
     half_skin = 0.5 * (control->vlist_cut - control->nonb_cut);
+    thr2 = half_skin * half_skin;
+    if ( npt == TRUE ) {
+        /* negative when no margin is left: rebuild */
+        thr2 = GPU_Box_Margin_Thr2( control->vlist_cut - control->nonb_cut, xref_box,
+                system->big_box.box_norms[0], system->big_box.box_norms[1],
+                system->big_box.box_norms[2] );
+    }
     bchk = (d_bond_xref != NULL && gpu_bond_cand_thr2 > 0.0) ? TRUE : FALSE;
 
     hipMemsetAsync( d_disp_flag, 0, sizeof(int) * 2, control->gpu_streams[0] );
     if ( bchk == TRUE ) {
         k_check_displacement2 <<< control->blocks_n, control->gpu_block_size,
                               0, control->gpu_streams[0] >>>
-            ( system->d_my_atoms, d_xref, half_skin * half_skin,
-              d_bond_xref, gpu_bond_cand_thr2, system->n, d_disp_flag );
+            ( system->d_my_atoms, d_xref, thr2,
+              d_bond_xref, gpu_bond_cand_thr2,
+              (npt == TRUE) ? d_bond_box : NULL, 2.0 * SQRT( gpu_bond_cand_thr2 ),
+              system->big_box.box_norms[0], system->big_box.box_norms[1],
+              system->big_box.box_norms[2], system->n, d_disp_flag );
     } else {
         k_check_displacement <<< control->blocks_n, control->gpu_block_size,
                              0, control->gpu_streams[0] >>>
-            ( system->d_my_atoms, d_xref, half_skin * half_skin, system->n, d_disp_flag );
+            ( system->d_my_atoms, d_xref, thr2, system->n, d_disp_flag );
     }
     hipCheckError( );
     hipMemcpyAsync( flag, d_disp_flag, sizeof(int) * 2, hipMemcpyDeviceToHost,
@@ -2284,7 +2328,7 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
 
     gpu_bond_cand_host_flag = (bchk == TRUE) ? ((flag[1] != 0) ? 1 : 0) : -1;
 
-    exceeded = (flag[0] != 0) ? TRUE : FALSE;
+    exceeded = (flag[0] != 0 || thr2 < 0.0) ? TRUE : FALSE;
     if ( control->nprocs > 1 ) {
         /* mgpu step 151: the bond candidates are collected
          * again on every rank in the step in which one rank needs it. Decided per rank,
@@ -2304,6 +2348,32 @@ static int GPU_Displacement_Exceeded( reax_system const * const system,
     }
 
     return exceeded;
+}
+
+
+/* NPT: on a reneighboring step after the box has changed, the grid cells follow the
+ * box (Update_Grid: new cell bounds, or a new grid when the number of cells changes),
+ * before the atoms are exchanged and binned. The device copies of the grid get the
+ * new values, and the caches of the cell bounds of the device exchange are made
+ * again (gpu_grid_gen). All ranks reneighbor in the same steps and have the same
+ * box, so they take this path together (Update_Grid may reduce over the ranks). */
+static void GPU_Update_Grid( reax_system * const system, control_params * const control )
+{
+    int total, max_nbrs;
+    grid * const g = &system->my_grid;
+
+    total = g->total;
+    max_nbrs = g->max_nbrs;
+
+    Update_Grid( system, control, MPI_COMM_WORLD );
+
+    if ( g->total != total || g->max_nbrs != max_nbrs ) {
+        GPU_Reallocate_Grid( system, control );
+    }
+    GPU_Copy_Grid_Host_to_Device( control, g, &system->d_my_grid );
+
+    grid_box_gen = gpu_box_gen;
+    ++gpu_grid_gen;
 }
 
 
@@ -2375,16 +2445,16 @@ static void Evs_Print( reax_system const * const system, control_params const * 
 }
 
 
-/* One step of velocity Verlet for the NVE, Berendsen NVT and Nose-Hoover NVT
- * ensembles (control->ensemble). The three differ only in the update of the
- * velocities: the first half step of the Nose-Hoover integrator has the friction
- * of the thermostat, and the two thermostats act on the velocities at the end of
- * the step. Everything between is shared: the exchange of the atoms and of the
- * ghost positions on the device, reneighboring by displacement, the neighbor
- * list with a size known before it is built, and the forces. (Until Dec 2026
- * the two NVT ensembles had step routines of their own, which moved all atoms
- * through the host in every step and took 1.75 to 2 times the time of an NVE
- * step.) */
+/* One step of velocity Verlet for the NVE, Berendsen NVT, Nose-Hoover NVT and
+ * Berendsen NPT (isotropic and semi-isotropic) ensembles (control->ensemble). They
+ * differ only in the update of the velocities and the box: the first half step of
+ * the Nose-Hoover integrator has the friction of the thermostat, the thermostats act
+ * on the velocities at the end of the step, and the NPT step also scales the box and
+ * the positions there. Everything between is shared: the exchange of the atoms and
+ * of the ghost positions on the device, reneighboring by displacement, the neighbor
+ * list with a size known before it is built, and the forces. (Until Dec 2026 the
+ * other ensembles had step routines of their own, which moved all atoms through
+ * the host in every step and took 1.75 to 2 times the time of an NVE step.) */
 static int GPU_Velocity_Verlet_Step( reax_system *system, control_params *control,
         simulation_data *data, storage *workspace, reax_list **lists,
         output_controls *out_control, mpi_datatypes *mpi_data )
@@ -2425,6 +2495,11 @@ static int GPU_Velocity_Verlet_Step( reax_system *system, control_params *contro
         }
 
         GPU_Reallocate_Part1( system, control, data, workspace, lists, mpi_data );
+
+        /* NPT: the grid follows a changed box before the atoms are binned */
+        if ( renbr == TRUE && grid_box_gen != gpu_box_gen ) {
+            GPU_Update_Grid( system, control );
+        }
 
         /* single rank: refresh the ghost positions or, on rebuild steps,
          * exchange and bin all atoms on the device, and skip the atom round
@@ -2575,6 +2650,14 @@ static int GPU_Velocity_Verlet_Step( reax_system *system, control_params *contro
             GPU_Thermostat_Berendsen( system, control, data, workspace, mpi_data, dt );
         } else if ( control->ensemble == nhNVT ) {
             GPU_Thermostat_Nose_Hoover( system, control, data, workspace, mpi_data, dt );
+        } else if ( control->ensemble == sNPT || control->ensemble == iNPT ) {
+            /* Berendsen barostat and thermostat (as the CPU program): the pressure
+             * from the kinetic energy and the virial of this step, then the box,
+             * the positions and the velocities are scaled (gpu_box.cu) */
+            GPU_Compute_Kinetic_Energy( system, control, workspace,
+                    data, mpi_data->comm_mesh3D );
+            GPU_Compute_Pressure( system, control, workspace, data, mpi_data );
+            GPU_Scale_Box( system, control, workspace, data, mpi_data );
         }
 
         verlet_part1_done = FALSE;
@@ -2626,91 +2709,6 @@ int GPU_Velocity_Verlet_Berendsen_NPT( reax_system* system, control_params* cont
         simulation_data *data, storage *workspace, reax_list **lists,
         output_controls *out_control, mpi_datatypes *mpi_data )
 {
-    int steps, renbr, ret;
-    static int verlet_part1_done = FALSE, gen_nbr_list = FALSE, gpu_copy = FALSE;
-    real dt;
-
-    ret = SUCCESS;
-    dt = control->dt;
-    steps = data->step - data->prev_steps;
-    renbr = steps % control->reneighbor == 0 ? TRUE : FALSE;
-
-    if ( verlet_part1_done == FALSE ) {
-        Velocity_Verlet_Part1( system, control, dt );
-
-        GPU_Reallocate_Part1( system, control, data, workspace, lists, mpi_data );
-
-        if ( renbr == TRUE ) {
-            Update_Grid( system, control, MPI_COMM_WORLD );
-        }
-
-        /* PUREMD_MGPU_AUTO=1: next candidate of the exchange path (see Velocity_Verlet_NVE) */
-        if ( GPU_Halo_Auto_Step( IS_ENERGY_STEP( out_control, data ) ) == TRUE && renbr == FALSE ) {
-            GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
-        }
-
-        GPU_Copy_Atoms_Device_to_Host( system, control );
-        Comm_Atoms( system, control, data, workspace, mpi_data, renbr );
-
-#if defined(GPU_DEVICE_PACK)
-        if ( renbr == TRUE ) {
-            //TODO: remove once Comm_Atoms ported
-            GPU_Copy_MPI_Data_Host_to_Device( control, mpi_data );
-        }
-#else
-        if ( renbr == TRUE ) {
-            GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
-        }
-#endif
-
-        GPU_Init_Block_Sizes( system, control );
-
-        verlet_part1_done = TRUE;
-    }
-
-    GPU_Reallocate_Part2( system, control, data, workspace, lists, mpi_data );
-
-    if ( gpu_copy == FALSE ) {
-        GPU_Copy_Atoms_Host_to_Device( system, control );
-
-        if ( renbr == TRUE ) {
-            GPU_Copy_Grid_Host_to_Device( control, &system->my_grid, &system->d_my_grid );
-        }
-
-        GPU_Reset( system, control, data, workspace, lists, renbr );
-
-        gpu_copy = TRUE;
-    }
-
-    if ( renbr == TRUE && gen_nbr_list == FALSE ) {
-        ret = GPU_Generate_Neighbor_Lists( system, control, data, workspace, lists );
-
-        if ( ret == SUCCESS ) {
-            gen_nbr_list = TRUE;
-        } else {
-            GPU_Estimate_Num_Neighbors( system, control, data );
-        }
-    }
-
-    if ( ret == SUCCESS ) {
-        ret = GPU_Compute_Forces( system, control, data, workspace,
-                lists, out_control, mpi_data );
-    }
-
-    if ( ret == SUCCESS ) {
-        Velocity_Verlet_Part2( system, control, dt );
-
-        GPU_Compute_Kinetic_Energy( system, control,
-                workspace, data, mpi_data->comm_mesh3D );
-        GPU_Compute_Pressure( system, control,
-                workspace, data, mpi_data );
-        GPU_Scale_Box( system, control,
-                workspace, data, mpi_data );
-
-        verlet_part1_done = FALSE;
-        gpu_copy = FALSE;
-        gen_nbr_list = FALSE;
-    }
-
-    return ret;
+    return GPU_Velocity_Verlet_Step( system, control, data, workspace, lists,
+            out_control, mpi_data );
 }

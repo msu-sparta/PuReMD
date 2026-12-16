@@ -79,8 +79,7 @@ GPU_DEVICE static inline void atomic_rvecScaledAdd( rvec ret, real c, rvec v )
  * the atoms of an angle or torsion are bonded and mostly have nearby indices,
  * so the lanes of a warp share a cache line among 8 atoms instead of 2.67.
  * That matters on GPUs that serve atomic adds from memory (seen on AMD MI300A).
- * The kernels of the virial path and of the builds without GPU_KERNEL_ATOMIC
- * keep the array of rvec. */
+ * The builds without GPU_KERNEL_ATOMIC keep the array of rvec. */
 #ifndef GPU_BONDED_F_SOA
   #define GPU_BONDED_F_SOA (1)
 #endif
@@ -90,7 +89,7 @@ GPU_DEVICE static inline void atomic_rvecScaledAdd( rvec ret, real c, rvec v )
 #endif
 /* stride of f_tor in this run: 0 for the array of rvec, else N */
 #define GPU_BONDED_F_STRIDE( control, system ) \
-    (((GPU_BONDED_F_SOA) && (control)->virial == 0) ? (system)->N : 0)
+    ((GPU_BONDED_F_SOA) ? (system)->N : 0)
 /* 1: the angle and torsion kernels add up their energies on every step (as
  * before), 0: only on the steps that report energies */
 #ifndef GPU_BONDED_E_EVERY_STEP

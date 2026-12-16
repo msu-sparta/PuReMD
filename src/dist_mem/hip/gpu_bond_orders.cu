@@ -51,131 +51,6 @@ static int bo_pack_gen_seen = -1;
 #endif
 
 
-GPU_DEVICE void GPU_Add_dBond_to_Forces_NPT( int i, int pj,
-        rvec const * const dDeltap_self, real const * const CdDelta,
-        rvec * const f, reax_list * const bond_list, rvec * const f_i,
-        rvec data_ext_press )
-{
-    int k, j, pk, sym_index;
-    real C1dbo, C2dbo, C3dbo;
-    real C1dbopi, C2dbopi, C3dbopi, C4dbopi;
-    real C1dbopi2, C2dbopi2, C3dbopi2, C4dbopi2;
-    real C1dDelta, C2dDelta, C3dDelta;
-    ivec rel_box;
-    rvec temp, ext_press;
-#define BL (bond_list->bond_list_gpu)
-
-    j = BL.nbr[pj];
-    sym_index = BL.sym_index[pj];
-
-    C1dbo = BL.C1dbo[pj] * (BL.Cdbo[pj] + BL.Cdbo[sym_index]);
-    C2dbo = BL.C2dbo[pj] * (BL.Cdbo[pj] + BL.Cdbo[sym_index]);
-    C3dbo = BL.C3dbo[pj] * (BL.Cdbo[pj] + BL.Cdbo[sym_index]);
-
-    C1dbopi = BL.C1dbopi[pj] * (BL.Cdbopi[pj] + BL.Cdbopi[sym_index]);
-    C2dbopi = BL.C2dbopi[pj] * (BL.Cdbopi[pj] + BL.Cdbopi[sym_index]);
-    C3dbopi = BL.C3dbopi[pj] * (BL.Cdbopi[pj] + BL.Cdbopi[sym_index]);
-    C4dbopi = BL.C4dbopi[pj] * (BL.Cdbopi[pj] + BL.Cdbopi[sym_index]);
-
-    C1dbopi2 = BL.C1dbopi2[pj] * (BL.Cdbopi2[pj] + BL.Cdbopi2[sym_index]);
-    C2dbopi2 = BL.C2dbopi2[pj] * (BL.Cdbopi2[pj] + BL.Cdbopi2[sym_index]);
-    C3dbopi2 = BL.C3dbopi2[pj] * (BL.Cdbopi2[pj] + BL.Cdbopi2[sym_index]);
-    C4dbopi2 = BL.C4dbopi2[pj] * (BL.Cdbopi2[pj] + BL.Cdbopi2[sym_index]);
-
-    C1dDelta = BL.C1dbo[pj] * (CdDelta[i] + CdDelta[j]);
-    C2dDelta = BL.C2dbo[pj] * (CdDelta[i] + CdDelta[j]);
-    C3dDelta = BL.C3dbo[pj] * (CdDelta[i] + CdDelta[j]);
-
-    /************************************
-    * forces related to atom i          *
-    * first neighbors of atom i         *
-    ************************************/
-    for ( pk = Start_Index(i, bond_list); pk < End_Index(i, bond_list); ++pk ) {
-        /* 2nd, dBO; 2nd, dDelta; 3rd, dBOpi; 3rd, dBOpi2 */
-        rvec_Scale( temp, -(C2dbo + C2dDelta + C3dbopi + C3dbopi2), BL.dBOp[pk] );
-
-        /* force */
-#if defined(GPU_KERNEL_ATOMIC)
-        k = BL.nbr[pk];
-        atomic_rvecAdd( f[k], temp );
-#else
-        atomic_rvecAdd( BL.f_bo[pk], temp );
-#endif
-
-        /* pressure */
-        rvec_iMultiply( ext_press, BL.rel_box[pk], temp );
-        rvec_Add( data_ext_press, ext_press );
-    }
-
-    /* then atom i itself */
-    /* 1st, dBO; 1st, dBO; 2nd, dBOpi; 2nd, dBO_pi2 */
-    rvec_Scale( temp, C1dbo + C1dDelta + C2dbopi + C2dbopi2, BL.dBOp[pj] );
-
-    /* 2nd, dBO; 2nd, dBO; 3rd, dBOpi; 3rd, dBO_pi2 */
-    rvec_ScaledAdd( temp, C2dbo + C2dDelta + C3dbopi + C3dbopi2, dDeltap_self[i] );
-
-    /* 1st, dBOpi */
-    rvec_ScaledAdd( temp, C1dbopi, BL.dln_BOp_pi[pj] );
-
-    /* 1st, dBO_pi2 */
-    rvec_ScaledAdd( temp, C1dbopi2, BL.dln_BOp_pi2[pj] );
-
-    /* force */
-    rvec_Add( *f_i, temp );
-    /* ext pressure due to i is dropped, counting force on j will be enough */
-
-    /******************************************************
-     * forces and pressure related to atom j               *
-     * first neighbors of atom j                           *
-     ******************************************************/
-    for ( pk = Start_Index(j, bond_list); pk < End_Index(j, bond_list); ++pk ) {
-        k = BL.nbr[pk];
-
-        /* 3rd, dBO; 3rd, dDelta; 4th, dBOpi; 4th, dBOpi2 */
-        rvec_Scale( temp, -(C3dbo + C3dDelta + C4dbopi + C4dbopi2), BL.dBOp[pk] );
-
-        /* force */
-#if defined(GPU_KERNEL_ATOMIC)
-        atomic_rvecAdd( f[k], temp );
-#else
-        atomic_rvecAdd( BL.f_bo[pk], temp );
-#endif
-
-        /* pressure */
-        if ( k != i ) {
-            ivec_Sum( rel_box, BL.rel_box[pk], BL.rel_box[pj] ); //rel_box(k, i)
-            rvec_iMultiply( ext_press, rel_box, temp );
-            rvec_Add( data_ext_press, ext_press );
-        }
-    }
-
-    /* then atom j itself */
-    /* 1st, dBO; 1st, dBO; 2nd, dBOpi; 2nd, dBOpi2 */
-    rvec_Scale( temp, -(C1dbo + C1dDelta + C2dbopi + C2dbopi2), BL.dBOp[pj] );
-
-    /* 2nd, dBO; 2nd, dBO; 3rd, dBOpi; 3rd, dBOpi2 */
-    rvec_ScaledAdd( temp, C3dbo + C3dDelta + C4dbopi + C4dbopi2, dDeltap_self[j] );
-
-    /* 1st, dBOpi */
-    rvec_ScaledAdd( temp, -C1dbopi, BL.dln_BOp_pi[pj] );
-
-    /* 1st, dBOpi2 */
-    rvec_ScaledAdd( temp, -C1dbopi2, BL.dln_BOp_pi2[pj] );
-
-    /* force */
-#if defined(GPU_KERNEL_ATOMIC)
-    atomic_rvecAdd( f[j], temp );
-#else
-    atomic_rvecAdd( BL.f_bo[pj], temp );
-#endif
-    /* pressure */
-    rvec_iMultiply( ext_press, BL.rel_box[pj], temp );
-    rvec_Add( data_ext_press, ext_press );
-
-#undef BL
-}
-
-
 GPU_DEVICE void GPU_Add_dBond_to_Forces( int i, int pj,
         rvec const * const dDeltap_self, real const * const CdDelta,
         rvec * const f, reax_list * const bond_list, rvec * const f_i )
@@ -1232,35 +1107,6 @@ GPU_GLOBAL void k_total_forces_part1_gather( rvec const * const dDeltap_self,
 }
 
 
-GPU_GLOBAL void k_total_forces_virial_part1( rvec const * const dDeltap_self,
-        real const * const CdDelta, rvec * const f, reax_list bond_list,
-        rvec * const data_ext_press, int N )
-{
-    int i, pj;
-    rvec f_i;
-#define BL (bond_list.bond_list_gpu)
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= N ) {
-        return;
-    }
-
-    rvec_MakeZero( f_i );
-
-    for ( pj = Start_Index( i, &bond_list ); pj < End_Index( i, &bond_list ); ++pj ) {
-        if ( i < BL.nbr[pj] ) {
-            GPU_Add_dBond_to_Forces_NPT( i, pj, dDeltap_self, CdDelta,
-                    f, &bond_list, &f_i, data_ext_press[i] );
-        }
-    }
-
-    atomic_rvecAdd( f[i], f_i );
-
-#undef BL
-}
-
-
 #if !defined(GPU_KERNEL_ATOMIC)
 GPU_GLOBAL void k_total_forces_part1_2( reax_list bond_list, rvec * const f, int N )
 {
@@ -1528,8 +1374,6 @@ void GPU_Total_Forces_Part1( reax_system const * const system,
         control_params const * const control, simulation_data * const data,
         storage * const workspace, reax_list ** const lists )
 {
-    rvec *spad_rvec;
-
 
 #if !defined(GPU_STREAM_SINGLE_ACCUM)
     k_reduction_stream_part1 <<< control->blocks_N, control->gpu_block_size,
@@ -1563,51 +1407,32 @@ void GPU_Total_Forces_Part1( reax_system const * const system,
     hipCheckError( );
 #endif
 
-    if ( control->virial == 0 ) {
 //        k_total_forces_part1 <<< control->blocks_N, control->gpu_block_size,
 //                             0, control->gpu_streams[0] >>>
 //            ( workspace->d_workspace->dDeltap_self, workspace->d_workspace->CdDelta,
 //              *workspace->d_workspace->f, *(lists[BONDS]), system->N );
 //        hipCheckError( );
 
-        const int blocks_g = (system->N * TF1_G + control->gpu_block_size - 1) / control->gpu_block_size;
+    const int blocks_g = (system->N * TF1_G + control->gpu_block_size - 1) / control->gpu_block_size;
 
-        if ( system->N > tf1_s_cap )
+    if ( system->N > tf1_s_cap )
+    {
+        if ( d_tf1_s != NULL )
         {
-            if ( d_tf1_s != NULL )
-            {
-                sHipFree( d_tf1_s, __FILE__, __LINE__ );
-            }
-            tf1_s_cap = MAX( system->N, system->total_cap );
-            sHipMalloc( (void **) &d_tf1_s, sizeof(real) * tf1_s_cap, __FILE__, __LINE__ );
+            sHipFree( d_tf1_s, __FILE__, __LINE__ );
         }
-
-        k_total_forces_part1_s <<< blocks_g, control->gpu_block_size, 0, control->gpu_streams[0] >>>
-            ( workspace->d_workspace->CdDelta, *(lists[BONDS]), d_tf1_s, system->N );
-        hipCheckError( );
-
-        k_total_forces_part1_gather <<< blocks_g, control->gpu_block_size, 0, control->gpu_streams[0] >>>
-            ( workspace->d_workspace->dDeltap_self, workspace->d_workspace->CdDelta,
-              workspace->d_workspace->f, *(lists[BONDS]), d_tf1_s, system->N );
-        hipCheckError( );
-    } else {
-        sHipCheckMalloc( &workspace->d_workspace->scratch[0],
-                &workspace->d_workspace->scratch_size[0],
-                sizeof(rvec) * 2 * system->N, __FILE__, __LINE__ );
-        spad_rvec = (rvec *) workspace->d_workspace->scratch[0];
-        sHipMemsetAsync( spad_rvec, 0, sizeof(rvec) * 2 * system->N,
-                control->gpu_streams[0], __FILE__, __LINE__ );
-        hipStreamSynchronize( control->gpu_streams[0] );
-
-        k_total_forces_virial_part1 <<< control->blocks_N, control->gpu_block_size,
-                                    0, control->gpu_streams[0] >>>
-            ( workspace->d_workspace->dDeltap_self, workspace->d_workspace->CdDelta,
-              workspace->d_workspace->f, *(lists[BONDS]), spad_rvec, system->N );
-        hipCheckError( );
-
-        GPU_Reduction_Sum( spad_rvec, &data->d_my_ext_press,
-                system->N, 0, control->gpu_streams[0] );
+        tf1_s_cap = MAX( system->N, system->total_cap );
+        sHipMalloc( (void **) &d_tf1_s, sizeof(real) * tf1_s_cap, __FILE__, __LINE__ );
     }
+
+    k_total_forces_part1_s <<< blocks_g, control->gpu_block_size, 0, control->gpu_streams[0] >>>
+        ( workspace->d_workspace->CdDelta, *(lists[BONDS]), d_tf1_s, system->N );
+    hipCheckError( );
+
+    k_total_forces_part1_gather <<< blocks_g, control->gpu_block_size, 0, control->gpu_streams[0] >>>
+        ( workspace->d_workspace->dDeltap_self, workspace->d_workspace->CdDelta,
+          workspace->d_workspace->f, *(lists[BONDS]), d_tf1_s, system->N );
+    hipCheckError( );
 
 #if !defined(GPU_KERNEL_ATOMIC)
     /* post processing for the atomic forces */
