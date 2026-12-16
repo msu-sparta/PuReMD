@@ -391,7 +391,7 @@ Selects the form of the ReaxFF energy (distributed-memory CPU and GPU programs).
     of hydrogen bonds (0.01), the {\tt hbond\_cutoff} distance, and the
     clipping of corrected bond orders below $10^{-10}$. In systems where
     bonds form and break these jumps make the total energy drift in NVE,
-    and a smaller time step does not reduce that drift.
+    and a smaller time step hardly reduces that drift.
   \item 1: tapered ReaxFF of Furman and Wales, J. Phys. Chem. Lett. 10, 7215
     (2019). A seventh order switch $S$, with zero first to third derivatives
     at both ends, multiplies the uncorrected bond order (it rises from the
@@ -418,13 +418,19 @@ Selects the form of the ReaxFF energy (distributed-memory CPU and GPU programs).
 
 Option 1 changes the energy only where a bond order lies in a tapered range,
 but condensed phase properties can still shift; validate a force field with it
-before production runs. In tests (water, lipid bilayer, silica at 300~K, 10,000
-steps of 0.25~fs) option 1 with {\tt cm\_solver\_q\_err} $10^{-10}$ drifted 10 to
-100 times less than option 0, for 4 to 5\% more time per step;
-$10^{-12}$ gave no further gain, and option 0 did not improve with a tighter
-tolerance. In reacting systems the tapers replace jumps by steep but smooth
-changes, so the remaining drift falls with the square of the time step: hot
-PETN needs 0.1~fs or less.
+before production runs. For energy conservation use option 1 with
+{\tt cm\_solver\_q\_err} $10^{-8}$. In 125~ps NVE runs (500,000 steps of
+0.25~fs) of water, a lipid bilayer and silica at 300~K on one GPU, option 1 at
+$10^{-8}$ drifted 30 (bilayer) to several hundred (water, silica) times less than
+option 0, for 5 to 13\% more time per step than option 0 at $10^{-6}$;
+$10^{-10}$ and $10^{-12}$ gave no further gain and cost 15 to 65\% more. At the
+default tolerance of $3 \times 10^{-7}$ the error of the charge solver gives
+option 1 a steady drift of its own, in water nearly as large as that of option 0.
+Option 0 did not improve with a tighter tolerance and only a little with a smaller time step
+(0.6 to 0.8 of its drift at 0.15~fs instead of 0.25~fs), while the remaining drift
+of option 1 fell faster than linearly with the time step. In reacting systems
+the tapers replace jumps by steep but smooth changes: hot PETN needs 0.1~fs or
+less.
 
 Option 2 is a different model for force fields fitted to canonical ReaxFF.
 The smooth lone pair count steps at even values of $\Delta_e$, so an oxygen
@@ -551,6 +557,8 @@ that GMRES-based solvers are allowed before performing a restart.
 
 {\tt cm\_solver\_q\_err} sets the solution tolerance for the solver.
 A smaller value gives better energy conservation and needs more iterations.
+With {\tt reaxff\_smooth 1}, $10^{-8}$ removes the drift that comes from the
+solver (Section~\ref{sec:reaxff_smooth}).
 
 {\tt cm\_domain\_sparsity} sets the sparsification ratio of the charge matrix
 used to compute the preconditioner. Specifically, an additional distance-based

@@ -3,9 +3,11 @@
 - reaxff_smooth 1: tapered ReaxFF of Furman and Wales (2019). Smooth switches replace the
   hard bond order thresholds of bonds, angles, torsions and hydrogen bonds, and the printed
   total energy includes the Coulomb constant correction of the polarization energy, so it
-  is the conserved quantity. At 300 K with a charge tolerance of 1e-10, the NVE drift of
-  water, lipid bilayer and silica is 10 to 100 times lower than with canonical ReaxFF, for
-  4 to 5% more time per step.
+  is the conserved quantity. Recommended with a charge tolerance of 1e-8: in 125 ps NVE
+  runs of water, lipid bilayer and silica at 300 K the drift is 30 to several hundred
+  times lower than with canonical ReaxFF, for 5 to 13% more time per step than canonical
+  ReaxFF at 1e-6. At the default 3e-7 the charge solver adds a drift of its own; 1e-10 and
+  1e-12 gave no further gain.
 - reaxff_smooth 2: also the lone pair, SBO2 and torsion functions of Furman and Wales
   (2020). They change the potential of force fields fitted to canonical ReaxFF (PETN: +4
   kcal/mol per atom); a warning is printed at the start.
