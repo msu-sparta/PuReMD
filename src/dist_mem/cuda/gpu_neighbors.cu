@@ -158,9 +158,10 @@ GPU_GLOBAL void k_generate_neighbor_lists_full( reax_atom const * const my_atoms
                         /* commit far neighbor to list */
                         far_nbr_list.far_nbr_list.nbr[num_far] = m;
                         far_nbr_list.far_nbr_list.d[num_far] = SQRT( d );
-                        rvec_Copy( far_nbr_list.far_nbr_list.dvec[num_far], dvec );
-                        ivec_ScaledSum( far_nbr_list.far_nbr_list.rel_box[num_far],
-                                1, rel_box2, -1, rel_box );
+                        if ( far_nbr_list.far_nbr_list.dvec != NULL )
+                        {
+                            rvec_Copy( far_nbr_list.far_nbr_list.dvec[num_far], dvec );
+                        }
 
                         ++num_far;
                     }
@@ -295,9 +296,10 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_opt( reax_atom const * const my_a
                     /* commit far neighbor to list */
                     far_nbr_list.far_nbr_list.nbr[num_far + offset] = m;
                     far_nbr_list.far_nbr_list.d[num_far + offset] = SQRT( d );
-                    rvec_Copy( far_nbr_list.far_nbr_list.dvec[num_far + offset], dvec );
-                    ivec_ScaledSum( far_nbr_list.far_nbr_list.rel_box[num_far + offset],
-                            1, rel_box2, -1, rel_box );
+                    if ( far_nbr_list.far_nbr_list.dvec != NULL )
+                    {
+                        rvec_Copy( far_nbr_list.far_nbr_list.dvec[num_far + offset], dvec );
+                    }
                 }
 
                 /* get num_far from thread in last lane */
@@ -722,7 +724,7 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
     int cnt, cstart, valid, excl, total, t, t0, src, s_start, s_excl, gi;
     lane_mask_t mask;
     real d, cutoff;
-    ivec c, rel_box, rb2, rel_box2;
+    ivec c, rb2;
     rvec x, dvec;
 
     l = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
@@ -757,7 +759,6 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
 
     Flat_Atom_Cell( x, &my_ext_box, &g, l, n, c );
     gi = index_grid_3d( c[0], c[1], c[2], &g );
-    ivec_Copy( rel_box, g.rel_box[gi] );
     cutoff = SQR( g.cutoff[gi] );
     base = index_grid_nbrs( c[0], c[1], c[2], 0, &g );
 
@@ -781,9 +782,6 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
             src = Flat_Owner_Lane( excl, t );
             s_start = __shfl_sync( FULL_WARP_MASK, cstart, src );
             s_excl = __shfl_sync( FULL_WARP_MASK, excl, src );
-            rel_box2[0] = __shfl_sync( FULL_WARP_MASK, rb2[0], src );
-            rel_box2[1] = __shfl_sync( FULL_WARP_MASK, rb2[1], src );
-            rel_box2[2] = __shfl_sync( FULL_WARP_MASK, rb2[2], src );
             m = s_start + (t - s_excl);
 
             flag = FALSE;
@@ -815,8 +813,6 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
                 {
                     rvec_Copy( far_nbr_list.far_nbr_list.dvec[offset], dvec );
                 }
-                ivec_ScaledSum( far_nbr_list.far_nbr_list.rel_box[offset],
-                        1, rel_box2, -1, rel_box );
             }
 
             num_far += LANE_POPC( mask );

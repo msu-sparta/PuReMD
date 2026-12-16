@@ -25,6 +25,8 @@
 #include "../tool_box.h"
 #include "../vector.h"
 
+extern "C" int GPU_Dist_OTF_Active( control_params const * const control );
+
 
 static void GPU_Init_System( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace, mpi_datatypes * const mpi_data )
@@ -224,6 +226,8 @@ void GPU_Init_Lists( reax_system * const system, control_params const * const co
 {
     GPU_Estimate_Num_Neighbors( system, control, data );
 
+    /* v3.6.1: with distances on the fly (dist_otf) the far list keeps no distance vectors */
+    GPU_Set_Far_List_Storage( (GPU_Dist_OTF_Active( control ) == TRUE) ? FALSE : TRUE );
     GPU_Make_List( system->total_cap, system->total_far_nbrs,
             TYP_FAR_NEIGHBOR, lists[FAR_NBRS] );
     GPU_Init_Neighbor_Indices( system, control, lists[FAR_NBRS] );

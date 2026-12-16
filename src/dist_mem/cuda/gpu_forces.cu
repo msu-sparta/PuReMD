@@ -259,8 +259,12 @@ GPU_GLOBAL void k_init_dist( reax_atom const * const my_atoms,
         d[1] = my_atoms[j].x[1] - x_i[1];
         d[2] = my_atoms[j].x[2] - x_i[2];
 
-        far_nbr_list.far_nbr_list.d[pj] = norm3d( d[0], d[1], d[2] );
-        rvec_Copy( far_nbr_list.far_nbr_list.dvec[pj], d );
+        if ( far_nbr_list.far_nbr_list.d != NULL ) {
+            far_nbr_list.far_nbr_list.d[pj] = norm3d( d[0], d[1], d[2] );
+        }
+        if ( far_nbr_list.far_nbr_list.dvec != NULL ) {
+            rvec_Copy( far_nbr_list.far_nbr_list.dvec[pj], d );
+        }
     }
 }
 
@@ -293,8 +297,12 @@ GPU_GLOBAL void k_init_dist_opt( reax_atom const * const my_atoms,
         d[1] = my_atoms[j].x[1] - x_i[1];
         d[2] = my_atoms[j].x[2] - x_i[2];
 
-        far_nbr_list.far_nbr_list.d[pj] = norm3d( d[0], d[1], d[2] );
-        rvec_Copy( far_nbr_list.far_nbr_list.dvec[pj], d );
+        if ( far_nbr_list.far_nbr_list.d != NULL ) {
+            far_nbr_list.far_nbr_list.d[pj] = norm3d( d[0], d[1], d[2] );
+        }
+        if ( far_nbr_list.far_nbr_list.dvec != NULL ) {
+            rvec_Copy( far_nbr_list.far_nbr_list.dvec[pj], d );
+        }
     }
 }
 
@@ -1358,7 +1366,6 @@ GPU_GLOBAL void k_init_bonds( reax_atom * const my_atoms,
                 GPU_Compute_BOp( bond_list, bo_cut, smooth, i, btop_i,
                         far_nbr_list.far_nbr_list.nbr[pj],
                         C12, C34, C56, BO_s, BO_pi, BO_pi2, BO,
-                        &far_nbr_list.far_nbr_list.rel_box[pj],
                         far_nbr_list.far_nbr_list.d[pj],
                         &far_nbr_list.far_nbr_list.dvec[pj], far_nbr_list.format,
                         &tbp[tbp_ij], dDeltap_self_i, &total_bond_order_i );
@@ -1491,7 +1498,6 @@ GPU_GLOBAL void k_init_bonds_opt( reax_atom * const my_atoms,
             GPU_Compute_BOp( bond_list, bo_cut, smooth, i, btop_i + offset,
                     far_nbr_list.far_nbr_list.nbr[pj],
                     C12, C34, C56, BO_s, BO_pi, BO_pi2, BO,
-                    &far_nbr_list.far_nbr_list.rel_box[pj],
                     far_nbr_list.far_nbr_list.d[pj],
                     &far_nbr_list.far_nbr_list.dvec[pj], far_nbr_list.format,
                     &tbp[tbp_ij], dDeltap_self_i, &total_bond_order_i );
@@ -1752,7 +1758,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
 {
     extern __shared__ cub::WarpScan<int>::TempStorage temp21[];
     cub::WarpReduce<double>::TempStorage *temp22;
-    int i, j, pj, c, warp_id, lane_id, itr;
+    int i, j, c, warp_id, lane_id, itr;
     int start_i, end_i, tbp_ij;
     int type_i, type_j;
     int btop_i, offset, flag, num_bonds;
@@ -1795,8 +1801,6 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
     }
 
     for ( itr = 0, c = start_i + lane_id; itr < (end_i - start_i + LW_BONDS_CAND - 1) / LW_BONDS_CAND; ++itr ) {
-        /* candidates hold far neighbor list positions, in far list order */
-        pj = (c < end_i) ? cand[c] : 0;
         /* distance and displacement from the positions */
         r_ij = cutoff + 1.0;
         if ( c < end_i ) {
@@ -1856,7 +1860,6 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BONDS_CAND) k_init_bonds_ca
             GPU_Compute_BOp( bond_list, bo_cut, smooth, i, btop_i + offset,
                     j,
                     C12, C34, C56, BO_s, BO_pi, BO_pi2, BO,
-                    &far_nbr_list.far_nbr_list.rel_box[pj],
                     r_ij,
                     &dv, far_nbr_list.format,
                     &tbp[tbp_ij], dDeltap_self_i, &total_bond_order_i );

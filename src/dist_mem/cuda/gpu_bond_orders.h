@@ -31,7 +31,7 @@ void GPU_Total_Forces_Part2( reax_system * const, control_params const * const,
 GPU_DEVICE static inline void GPU_Compute_BOp( reax_list bond_list, real bo_cut, int smooth,
         int i, int btop_i, int j, real C12, real C34, real C56, real BO_s,
         real BO_pi, real BO_pi2, real BO,
-        ivec const * const rel_box, real d, rvec const * const dvec,
+        real d, rvec const * const dvec,
         int format, two_body_parameters const * const twbp, rvec dDeltap_self_i,
         real * const total_bond_order_i )
 {
@@ -46,7 +46,7 @@ GPU_DEVICE static inline void GPU_Compute_BOp( reax_list bond_list, real bo_cut,
     BL.d[btop_i] = d;
 
     rvec_Copy( BL.dvec[btop_i], *dvec );
-    ivec_Copy( BL.rel_box[btop_i], *rel_box );
+    /* v3.6.1: no image offsets in the bond list (no kernel read them) */
 
     /* Bond Order page2-3, derivative of total bond order prime */
     Cln_BOp_s = twbp->p_bo2 * C12 / r2;

@@ -71,6 +71,13 @@ static void Read_Config_Files( const char * const geo_file,
 
     Read_Control_File( control_file, control, out_control );
 
+#if defined(HAVE_CUDA) || defined(HAVE_HIP)
+    /* the GPU of this rank is set before the geometry file is read: the atom array is
+     * pinned host memory, and pinned memory allocated before a device is set opens a
+     * context on the first GPU in every rank */
+    GPU_Select_Device( system, control );
+#endif
+
     if ( control->geo_format == CUSTOM )
     {
         Read_Geo_File( geo_file, system, control, data, workspace, mpi_data );

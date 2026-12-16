@@ -34,6 +34,8 @@ void GPU_Make_List( int, int, int, reax_list * const );
 
 void GPU_Delete_List( reax_list * const );
 
+void GPU_Set_Far_List_Storage( int );
+
 #ifdef __cplusplus
 }
 #endif

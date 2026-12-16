@@ -1,3 +1,12 @@
+3.6 (December 2026): Less GPU memory.
+- Each rank sets its GPU right after the control file is read, before the first pinned
+  host allocation. Before, every rank also opened a context of about 0.4 GB on the first
+  GPU of its node (1.25 GB more on GPU 0 of a 4-GPU node).
+- The far neighbor list on GPUs keeps no image offsets (no kernel read them; the pressure
+  of NPT comes from x f of all atoms) and, with dist_otf 1 (the default), no distance
+  vectors (no kernel reads them then). The bond list keeps no image offsets and no
+  dln_BOp_s. Water, 78,480 atoms, one A100: 3.3 GB less.
+
 3.5 (December 2026): NPT on GPUs.
 - Berendsen NPT with an orthogonal box in the GPU programs (CUDA and HIP), for one and for
   several GPUs: ensemble_type 4 (isotropic, one factor for the three box lengths) and 3 (one

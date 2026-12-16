@@ -9,6 +9,9 @@
 extern "C"  {
 #endif
 
+void GPU_Select_Device( reax_system const * const,
+        control_params * const );
+
 void GPU_Setup_Environment( reax_system const * const,
         control_params * const );
 

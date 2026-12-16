@@ -241,15 +241,20 @@ extern "C" void GPU_Copy_List_Device_to_Host( control_params const * const contr
             sCudaMemcpyAsync( host_list->far_nbr_list.nbr, device_list->far_nbr_list.nbr,
                     sizeof(int) * device_list->max_intrs,
                     cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
-            sCudaMemcpyAsync( host_list->far_nbr_list.rel_box, device_list->far_nbr_list.rel_box,
-                    sizeof(ivec) * device_list->max_intrs,
-                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
-            sCudaMemcpyAsync( host_list->far_nbr_list.d, device_list->far_nbr_list.d,
-                    sizeof(real) * device_list->max_intrs,
-                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
-            sCudaMemcpyAsync( host_list->far_nbr_list.dvec, device_list->far_nbr_list.dvec,
-                    sizeof(rvec) * device_list->max_intrs,
-                    cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            /* v3.6.1: the device list keeps no image offsets, and the distances only
+             * when they are not computed on the fly (dist_otf) */
+            if ( device_list->far_nbr_list.d != NULL )
+            {
+                sCudaMemcpyAsync( host_list->far_nbr_list.d, device_list->far_nbr_list.d,
+                        sizeof(real) * device_list->max_intrs,
+                        cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            }
+            if ( device_list->far_nbr_list.dvec != NULL )
+            {
+                sCudaMemcpyAsync( host_list->far_nbr_list.dvec, device_list->far_nbr_list.dvec,
+                        sizeof(rvec) * device_list->max_intrs,
+                        cudaMemcpyDeviceToHost, control->gpu_streams[0], __FILE__, __LINE__ );
+            }
             break;
 
         case TYP_BOND:
