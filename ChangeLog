@@ -25,6 +25,11 @@
   ensemble_type; the effective coupling time of the barostat (it takes the
   compressibility as 1/GPa); the rebuild rule of NPT runs; the P column of the .out file.
   README: version 3.5.
+- Fix (3.5.5): the GPU programs scanned the per-bond 3-body counts over the length of the
+  3-body index list, which is 20% longer than the bond list after the list has grown, and
+  read past the end of the counts: a memory access fault when the bonds outgrow the
+  estimate of the first step (seen under 5 GPa compression; present since 2.0, latent in
+  NVE and NVT runs). The scan now covers the bond slots only.
 - Known issue, not changed in 3.5: in the shared-memory programs (puremd, puremd-openmp)
   the kinetic part of the pressure is 10 times too small (system_props.c), and the
   barostat compares their pressures, which are in atm, with the target in GPa.

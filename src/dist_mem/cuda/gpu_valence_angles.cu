@@ -2425,7 +2425,7 @@ static int GPU_Estimate_Storage_Three_Body( reax_system * const system,
     {
         thb_defer_max = lists[THREE_BODIES]->max_intrs;
 #if GPU_THB_TOTAL_FROM_SCAN
-        GPU_Init_Three_Body_Indices( control, thbody, system->total_thbodies_indices, lists );
+        GPU_Init_Three_Body_Indices( control, thbody, system->total_bonds, lists );
         k_thb_total_from_scan <<< 1, 1, 0, control->gpu_streams[3] >>>
             ( thbody, lists[THREE_BODIES]->index, system->total_bonds,
               system->d_total_thbodies );
@@ -2481,8 +2481,10 @@ static int GPU_Estimate_Storage_Three_Body( reax_system * const system,
 
 /* Initialize indices for three body list post reallocation
  *
- * indices: list indices
- * entries: num. of entries in list */
+ * indices: number of 3-body interactions per bond slot (thbody)
+ * entries: num. of bond slots (system->total_bonds), the length of indices; the
+ *   index list may be longer after a reallocation (total_thbodies_indices), and its
+ *   entries beyond the bond slots are never read */
 static void GPU_Init_Three_Body_Indices( control_params const * const control,
         int * const indices, int entries, reax_list **lists )
 {
@@ -2553,7 +2555,7 @@ int GPU_Compute_Valence_Angles( reax_system * const system,
     {
         if ( thb_scan_done == FALSE )
         {
-            GPU_Init_Three_Body_Indices( control, thbody, system->total_thbodies_indices, lists );
+            GPU_Init_Three_Body_Indices( control, thbody, system->total_bonds, lists );
         }
         thb_scan_done = FALSE;
 
