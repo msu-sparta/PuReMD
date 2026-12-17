@@ -15,7 +15,7 @@
   \texttt{ohearnku@msu.edu}
 }
 
-\date{Version 3.5, December 2026}
+\date{Version 3.6, December 2026}
 
 \begin{document}
 
@@ -976,6 +976,9 @@ Defaults: 1, 4.5, 32, 0
 The first five keep shorter lists of the pairs that can form bonds, nonbonded
 pairs and hydrogen bonds between two builds of the neighbor lists, and compute
 distances where they are needed instead of storing them; 0 turns each of them off.
+With {\tt dist\_otf 1} the far neighbor list on GPUs stores 4~bytes per pair (the
+neighbor); with 0 it also stores the distance and the distance vector, 32~bytes more per
+pair (about 3~GB more for the 78,480-atom water benchmark on one GPU).
 {\tt bond\_cand\_skin} is the buffer of the bond list in~\AA.
 {\tt nonb\_single 1} evaluates the expensive functions of the nonbonded interactions in
 single precision, and {\tt cm\_single 1} reads the charge matrix in single precision

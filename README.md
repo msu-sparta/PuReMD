@@ -135,6 +135,7 @@ changes within it. The last commit of each step has a tag.
 
 | Version | Content |
 | --- | --- |
+| 3.6 | Less GPU memory: the GPU neighbor lists store no image offsets and, with `dist_otf 1`, no distances; each rank opens a context on its own GPU only |
 | 3.5 | NPT on GPUs: Berendsen barostat with an orthogonal box, isotropic and per direction; fix of the kinetic part of the pressure (NPT results of `puremd-mpi` change) |
 | 3.4 | Energy conserving ReaxFF variants behind the control keyword `reaxff_smooth` (tapers of 2019, functions of 2020) |
 | 3.3 | Comprehensive code review with fixes for thermostats, safe defaults, and error checks |

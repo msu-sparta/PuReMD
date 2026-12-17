@@ -7,6 +7,11 @@
   vectors and no distances (only the storage estimates read the distances then; they
   compute them from the positions). The bond list keeps no image offsets and no
   dln_BOp_s. Water, 78,480 atoms, one A100: 4.0 GB less.
+- Measured (A100 40 GB): water_78480 on one GPU 8.45 -> 4.39 GB; GPU 0 of a 4-GPU run
+  4.26 -> 1.74 GB; the 627,840-atom water and 772,096-atom PETN systems run on one 40 GB
+  A100 (27.5 and 33.7 GB; before, 55.3 and 66.9 GB on an 80 GB A100). The output is the
+  same; runs are up to 3.4% faster on A100 and 4.9 to 8.8% faster on MI300A.
+- Manual (3.6.4): the memory of dist_otf 0. README: version 3.6.
 
 3.5 (December 2026): NPT on GPUs.
 - Berendsen NPT with an orthogonal box in the GPU programs (CUDA and HIP), for one and for
