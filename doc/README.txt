@@ -1,6 +1,7 @@
 PuReMD documentation
 ====================
 
+PuReMD-manual.pdf  the manual as a PDF, built from src/manual.tex
 src/manual.tex     the manual: input files, control file keywords with their defaults,
                    settings of the GPU programs, output files
                    PDF: run "pdflatex manual.tex" twice in src

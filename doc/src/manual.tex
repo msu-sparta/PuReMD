@@ -2,6 +2,8 @@
 
 \documentclass{article}
 
+\usepackage[margin=1in]{geometry}
+\setlength{\emergencystretch}{3em}
 \usepackage{hyperref}
 
 \title{Manual for PuReMD: \\
@@ -143,7 +145,7 @@ distributed-memory code. They set up an energy-conserving NVE run of the water b
 group the parameters by topic with the ones that every run sets first, and explain each
 of them in a comment.
 
-A run stops at the start if the control file has a parameter that the program does
+{\sloppy A run stops at the start if the control file has a parameter that the program does
 not know. The distributed-memory programs know all parameters of this manual. They list
 the parameters of the control file that have no effect in them in one warning at the
 start and ignore them: in all of them {\tt periodic\_boundaries} (the box is always
@@ -161,7 +163,7 @@ GPU programs {\tt cm\_solver\_pre\_comp\_refactor}, {\tt cm\_domain\_sparsity} a
 {\tt press\_mode}. The shared-memory
 programs do not know {\tt reneighbor\_disp}, the parameters that start with
 {\tt qeq\_fsai} and {\tt fsai\_}, {\tt reaxff\_smooth}, {\tt gpu\_exchange\_auto} and
-those of Section~\ref{sec:gpu_lists}: remove them for a shared-memory run.
+those of Section~\ref{sec:gpu_lists}: remove them for a shared-memory run.\par}
 
 \begin{center}
 \small
@@ -868,13 +870,13 @@ The molecular analysis of this section is available in {\tt puremd} and
 {\tt freq\_molec\_anal} and {\tt ignore} with a warning. {\tt bond\_graph\_cutoff} also selects the bonds
 that the distributed-memory code writes to trajectory files.
 
-\subsubsection{molec\_anal}
+\subsection{molec\_anal}
 \label{sec:molec_anal}
-\subsubsection{freq\_molec\_anal}
+\subsection{freq\_molec\_anal}
 \label{sec:freq_molec_anal}
-\subsubsection{bond\_graph\_cutoff}
+\subsection{bond\_graph\_cutoff}
 \label{sec:bond_graph_cutoff}
-\subsubsection{ignore}
+\subsection{ignore}
 \label{sec:ignore}
 
 \begin{verbatim}

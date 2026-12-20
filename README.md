@@ -120,8 +120,9 @@ file at 300 K and a control file that is ready to run; see
 # Documentation
 
 - The manual describes the input files, all control file keywords with their defaults,
-  the GPU settings and the output files: [doc/src/manual.tex](doc/src/manual.tex).
-  To build the PDF, run `pdflatex manual.tex` twice in `doc/src`.
+  the GPU settings and the output files: [doc/PuReMD-manual.pdf](doc/PuReMD-manual.pdf),
+  built from [doc/src/manual.tex](doc/src/manual.tex). To build the PDF yourself, run
+  `pdflatex manual.tex` twice in `doc/src`.
 - [HIP_PORT.md](HIP_PORT.md): how the HIP sources are generated from the CUDA sources,
   and the AMD build.
 - [data/benchmarks/README.md](data/benchmarks/README.md): benchmark systems and how to
