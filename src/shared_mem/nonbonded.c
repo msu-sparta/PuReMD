@@ -905,7 +905,7 @@ void Coulomb_Energy_ACKS2( reax_system *system, control_params *control,
         }
     }
 
-    data->E_Ele = e_ele;
+    data->E_Ele += e_ele;
 }
 
 

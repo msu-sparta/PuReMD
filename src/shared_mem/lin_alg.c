@@ -504,6 +504,27 @@ uint32_t Estimate_LU_Fill( const sparse_matrix * const A, const real * const dro
 }
 
 
+/* diagonal entry of row i of H (0 if the row has none); rows of H in the
+ * half format end with their diagonal entry */
+static real Get_Diagonal_Entry( const sparse_matrix * const H, uint32_t i )
+{
+    uint32_t pj;
+
+    if ( H->format == SYM_HALF_MATRIX && H->end[i] > H->start[i]
+            && H->j[H->end[i] - 1] == i ) {
+        return H->val[H->end[i] - 1];
+    }
+
+    for ( pj = H->start[i]; pj < H->end[i]; ++pj ) {
+        if ( H->j[pj] == i ) {
+            return H->val[pj];
+        }
+    }
+
+    return 0.0;
+}
+
+
 /* Compute diagonal inverese (Jacobi) preconditioner
  *
  * H: matrix used to compute preconditioner, in CSR format
@@ -552,35 +573,27 @@ real jacobi( const sparse_matrix * const H, real * const Hdia_inv,
             }
         }
     } else if ( cm == ACKS2_CM ) {
-        if ( H->format == SYM_HALF_MATRIX ) {
+        /* charge rows: 1 / H_ii; potential rows: 1 / (X_ii - 1 / H_ii), the diagonal of
+         * the Schur complement X - H^{-1} with H^{-1} replaced by its diagonal (negative
+         * and never zero, also for an atom without X entries; the change of sign of these
+         * rows keeps the eigenvalues of the preconditioned matrix on one side of zero,
+         * which GMRES needs); rows of the two multipliers: 1 */
 #if defined(_OPENMP)
-            #pragma omp parallel for schedule(dynamic,256) \
-            default(none) private(i) firstprivate(H, Hdia_inv, N)
+        #pragma omp parallel for schedule(dynamic,256) \
+        default(none) private(i) firstprivate(H, Hdia_inv, N)
 #endif
-            for ( i = 0; i < H->n; ++i ) {
-                if ( i < N && FABS( H->val[H->start[i + 1] - 1] ) > 1.0e-15 ) {
-                    Hdia_inv[i] = 1.0 / H->val[H->start[i + 1] - 1];
-                } else {
-                    Hdia_inv[i] = 1.0;
-                }
-            }
-        } else if ( H->format == SYM_FULL_MATRIX || H->format == FULL_MATRIX ) {
-#if defined(_OPENMP)
-            #pragma omp parallel for schedule(dynamic,256) \
-            default(none) private(i, pj) firstprivate(H, Hdia_inv, N)
-#endif
-            for ( i = 0; i < H->n; ++i ) {
-                for ( pj = H->start[i]; pj < H->end[i]; ++pj ) {
-                    if ( H->j[pj] == i ) {
-                        if ( i < N && FABS( H->val[pj] ) > 1.0e-15 ) {
-                            Hdia_inv[i] = 1.0 / H->val[pj];
-                        } else {
-                            Hdia_inv[i] = 1.0;
-                        }
+        for ( i = 0; i < H->n; ++i ) {
+            if ( i < N ) {
+                real d = Get_Diagonal_Entry( H, i );
 
-                        break;
-                    }
-                }
+                Hdia_inv[i] = FABS( d ) > 1.0e-15 ? 1.0 / d : 1.0;
+            } else if ( i < 2 * N ) {
+                real d = Get_Diagonal_Entry( H, i - N );
+                real x = Get_Diagonal_Entry( H, i );
+
+                Hdia_inv[i] = 1.0 / (x - (FABS( d ) > 1.0e-15 ? 1.0 / d : 1.0));
+            } else {
+                Hdia_inv[i] = 1.0;
             }
         }
     } else {
