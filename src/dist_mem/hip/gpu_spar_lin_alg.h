@@ -28,6 +28,9 @@
 void GPU_Dist_Rvec2( reax_system const * const, control_params const * const,
         storage * const, mpi_datatypes * const, rvec2 * const, hipStream_t );
 
+void GPU_Dist_Real( reax_system const * const, control_params const * const,
+        storage * const, mpi_datatypes * const, real * const, hipStream_t );
+
 int GPU_dual_SDM( reax_system const * const, control_params const * const,
         simulation_data * const, storage * const,
         sparse_matrix const * const, rvec2 const * const, real,

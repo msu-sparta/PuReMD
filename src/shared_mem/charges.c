@@ -416,8 +416,9 @@ static void Spline_Extrapolate_Charges_QEq( const reax_system * const system,
 }
 
 
+/* order: of the extrapolation (cm_init_guess_extrap1); -1 gives a zero initial guess */
 static void Spline_Extrapolate_Charges_EE( const reax_system * const system,
-        const control_params * const control, static_storage * const workspace )
+        static_storage * const workspace, int order )
 {
     uint32_t i;
     real tmp;
@@ -425,28 +426,28 @@ static void Spline_Extrapolate_Charges_EE( const reax_system * const system,
     /* spline extrapolation for s */
 #if defined(_OPENMP)
     #pragma omp parallel for schedule(static) \
-        default(none) private(i, tmp) shared(system, control, workspace)
+        default(none) private(i, tmp) shared(system, workspace) firstprivate(order)
 #endif
     for ( i = 0; i < system->N_cm; ++i ) {
         /* no extrapolation */
-        if ( control->cm_init_guess_extrap1 == 0 ) {
+        if ( order == 0 ) {
             tmp = workspace->s[0][i];
         }
         /* linear */
-        else if ( control->cm_init_guess_extrap1 == 1 ) {
+        else if ( order == 1 ) {
             tmp = 2.0 * workspace->s[0][i] - workspace->s[1][i];
         }
         /* quadratic */
-        else if ( control->cm_init_guess_extrap1 == 2 ) {
+        else if ( order == 2 ) {
             tmp = workspace->s[2][i] + 3.0 * (workspace->s[0][i]-workspace->s[1][i]);
         }
         /* cubic */
-        else if ( control->cm_init_guess_extrap1 == 3 ) {
+        else if ( order == 3 ) {
             tmp = 4.0 * (workspace->s[0][i] + workspace->s[2][i]) -
                     (6.0 * workspace->s[1][i] + workspace->s[3][i] );
         }
         /* 4th order */
-        else if ( control->cm_init_guess_extrap1 == 4 ) {
+        else if ( order == 4 ) {
             tmp = 5.0 * (workspace->s[0][i] - workspace->s[3][i]) +
                 10.0 * (-workspace->s[1][i] + workspace->s[2][i] ) + workspace->s[4][i];
         } else {
@@ -1379,13 +1380,15 @@ static void EE( reax_system * const system, control_params * const control,
 
     switch ( control->cm_init_guess_type ) {
     case SPLINE:
-        Spline_Extrapolate_Charges_EE( system, control, workspace );
+        Spline_Extrapolate_Charges_EE( system, workspace,
+                (int) control->cm_init_guess_extrap1 );
         break;
 
     case TF_FROZEN_MODEL_LSTM:
 #if defined(HAVE_TENSORFLOW)
         if ( data->step < control->cm_init_guess_win_size ) {
-            Spline_Extrapolate_Charges_EE( system, control, workspace );
+            Spline_Extrapolate_Charges_EE( system, workspace,
+                    (int) control->cm_init_guess_extrap1 );
         } else {
             Predict_Charges_TF_LSTM( system, control, data, workspace );
         }
@@ -1450,6 +1453,10 @@ static void EE( reax_system * const system, control_params * const control,
 }
 
 
+/* ACKS2: number of solutions of this run in the extrapolation history (at most 5) */
+static int acks2_hist_n = 0;
+
+
 /* Main driver method for ACKS2 kernel
  *  1) init / setup routines for preconditioning of linear solver
  *  2) compute preconditioner
@@ -1462,6 +1469,7 @@ static void ACKS2( reax_system * const system, control_params * const control,
         const output_controls * const out_control, bool realloc )
 {
     uint32_t iters;
+    int order;
     bool refactor;
 
     refactor = is_refactoring_step( control, data );
@@ -1471,17 +1479,25 @@ static void ACKS2( reax_system * const system, control_params * const control,
         Compute_Preconditioner_ACKS2( system, control, data, workspace, realloc );
     }
 
+    /* initial guess: extrapolate with at most the order that the solutions of this run
+     * carry (the history holds zeros until then, and cubic extrapolation from it gave a
+     * worse guess than none in steps 1-3) */
+    if ( data->step - data->prev_steps == 0 ) {
+        acks2_hist_n = 0;
+    }
+    order = MIN( (int) control->cm_init_guess_extrap1, acks2_hist_n - 1 );
+
 //   Print_Linear_System( system, control, workspace, data->step );
 
     switch ( control->cm_init_guess_type ) {
     case SPLINE:
-        Spline_Extrapolate_Charges_EE( system, control, workspace );
+        Spline_Extrapolate_Charges_EE( system, workspace, order );
         break;
 
     case TF_FROZEN_MODEL_LSTM:
 #if defined(HAVE_TENSORFLOW)
         if ( data->step < control->cm_init_guess_win_size ) {
-            Spline_Extrapolate_Charges_EE( system, control, workspace );
+            Spline_Extrapolate_Charges_EE( system, workspace, order );
         } else {
             Predict_Charges_TF_LSTM( system, control, data, workspace );
         }
@@ -1531,8 +1547,15 @@ static void ACKS2( reax_system * const system, control_params * const control,
         break;
 
     case CG_S:
-        iters = CG( workspace, control, data, &workspace->H, workspace->b_s, control->cm_solver_q_err,
-                workspace->s[0], refactor ) + 1;
+        /* CG with the potentials eliminated: CG on the whole (indefinite) ACKS2 matrix
+         * does not work */
+#if defined(QMMM)
+        fprintf( stderr, "[ERROR] ACKS2 with cm_solver_type 2 (CG with the potentials eliminated) is not available with QM/MM. Terminating...\n" );
+        exit( INVALID_INPUT );
+#else
+        iters = ACKS2_CG_Elim( workspace, control, data, &workspace->H, workspace->b_s,
+                control->cm_solver_q_err, workspace->s[0] );
+#endif
         break;
 
     case SDM_S:
@@ -1553,6 +1576,9 @@ static void ACKS2( reax_system * const system, control_params * const control,
     }
 
     data->timing.cm_solver_iters += iters;
+    if ( acks2_hist_n < 5 ) {
+        ++acks2_hist_n;
+    }
 
     Calculate_Charges_ACKS2( system, workspace );
 }

@@ -55,7 +55,15 @@
  * left as they are. Negative and never zero, the divisor of the potential rows turns
  * them around, so that the eigenvalues of the preconditioned matrix lie on one side of
  * zero: water needs about 12 times fewer iterations than with the charge rows scaled
- * only. */
+ * only.
+ *
+ * Version 3.7.3: CG with the potentials eliminated (cm_solver_type 2, ACKS2_CG). The
+ * coupling block is the identity, so the potentials follow from the charges exactly and
+ * the charges solve (I - X H) q = q_net / N + X chi, which is symmetric positive definite
+ * in the H inner product: CG with H as the preconditioner, one product with H and one
+ * with X per iteration, vectors of the native atoms only, and no multipliers to carry.
+ * On water_6540 (step 0, zero initial guess, 1e-8) it takes 46 iterations, where GMRES
+ * with the Jacobi preconditioner takes 382 products. */
 
 #include "gpu_acks2.h"
 
@@ -112,6 +120,8 @@ static int h_cap = 0;
 /* mu and lambda of the last four solutions */
 static real hist_mu[4] = { 0.0, 0.0, 0.0, 0.0 };
 static real hist_lam[4] = { 0.0, 0.0, 0.0, 0.0 };
+/* number of solutions of this run in the histories (at most 4) */
+static int hist_n = 0;
 
 
 /* X entries of the row of native atom i (one warp per row) */
@@ -633,7 +643,9 @@ static void ACKS2_Dist( reax_system const * const system,
         control_params const * const control, storage * const workspace,
         mpi_datatypes * const mpi_data, rvec2 * const v, cudaStream_t s )
 {
-    if ( gpu_ghost_src_ok == TRUE || system->N <= system->n )
+    /* several ranks: every rank takes part in the exchange, also one without ghost
+     * atoms, as its neighbors wait for it (version 3.7.3) */
+    if ( control->nprocs == 1 && (gpu_ghost_src_ok == TRUE || system->N <= system->n) )
     {
         return;
     }
@@ -1331,6 +1343,568 @@ static int ACKS2_BiCGStab( reax_system const * const system,
 }
 
 
+/* ---- ACKS2 with the potentials eliminated, CG (cm_solver_type 2) ----
+ *
+ * The coupling block of the ACKS2 matrix is the identity, so the charge rows give the
+ * potentials exactly, u = -(chi + H q) - lambda 1, with lambda from sum u = 0. In the
+ * potential rows X 1 = 0 (X has zero row sums), so mu = 0 and the charges alone solve
+ *
+ *   (I - X H) q = q_net / N + X chi,
+ *
+ * whose solutions have sum q = q_net. I - X H is symmetric positive definite in the H
+ * inner product (H positive definite, -X positive semidefinite), so CG applies: with
+ * v = H q the system reads (H^-1 - X) v = c, preconditioned with H. The search
+ * directions p = z + beta p, z = H r, need H^-1 p, which follows from y = r + beta y
+ * without any solve, and q = q + alpha y, v = v + alpha p. Every iteration takes one
+ * product with H (z = H r) and one with X ((H^-1 - X) p = y - X p). The residual r is
+ * that of the potential rows of the full system; the other rows hold exactly (u from v,
+ * lambda from the sum, and the charges of a neutral start keep their sum), so the test
+ * |r| <= cm_solver_q_err |b| is on the residual of the full system, not preconditioned.
+ * The eigenvalues of I - X H lie between 1 and at most 1 + |X| |H| (73 to 76 for
+ * water), against a condition number near 2e4 of the full matrix. */
+
+/* partial sums over the native rows: for y < nd, sum a_y[i] b_y[i] (sum a_y[i] when
+ * b_y is NULL) */
+GPU_GLOBAL void k_acks2e_dots( real const * const a0, real const * const b0,
+        real const * const a1, real const * const b1,
+        real const * const a2, real const * const b2, int n, real * const part )
+{
+    typedef cub::BlockReduce<double, ACKS2_RBS> BlockReduce;
+    __shared__ BlockReduce::TempStorage temp;
+    int i;
+    real acc;
+    const int y = blockIdx.y;
+    real const * const a = (y == 0) ? a0 : ((y == 1) ? a1 : a2);
+    real const * const b = (y == 0) ? b0 : ((y == 1) ? b1 : b2);
+
+    acc = 0.0;
+    if ( b != NULL )
+    {
+        for ( i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x )
+        {
+            acc += a[i] * b[i];
+        }
+    }
+    else
+    {
+        for ( i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x )
+        {
+            acc += a[i];
+        }
+    }
+
+    acc = BlockReduce( temp ).Sum( acc );
+
+    if ( threadIdx.x == 0 )
+    {
+        part[(size_t) y * gridDim.x + blockIdx.x] = acc;
+    }
+}
+
+
+/* partial sums over the native rows of q, of chi^2 and of chi (start of a solve) */
+GPU_GLOBAL void k_acks2e_start_sums( reax_atom const * const my_atoms,
+        single_body_parameters const * const sbp, rvec2 const * const x, int n,
+        real * const part )
+{
+    typedef cub::BlockReduce<double, ACKS2_RBS> BlockReduce;
+    __shared__ BlockReduce::TempStorage temp;
+    int i;
+    real acc, c;
+    const int y = blockIdx.y;
+
+    acc = 0.0;
+    for ( i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x )
+    {
+        if ( y == 0 )
+        {
+            acc += x[i][0];
+        }
+        else
+        {
+            c = sbp[ my_atoms[i].type ].chi;
+            acc += (y == 1) ? c * c : c;
+        }
+    }
+
+    acc = BlockReduce( temp ).Sum( acc );
+
+    if ( threadIdx.x == 0 )
+    {
+        part[(size_t) y * gridDim.x + blockIdx.x] = acc;
+    }
+}
+
+
+/* q = charge entries of x (extrapolated guess) + shift, so that sum q = q_net */
+GPU_GLOBAL void k_acks2e_start_q( rvec2 const * const x, real shift, real * const q, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    q[i] = x[i][0] + shift;
+}
+
+
+/* w = H v over the native rows (one warp per row) */
+GPU_GLOBAL void k_acks2e_hmv( int const * const h_start, int const * const h_end,
+        int const * const h_j, real const * const h_val, real const * const v,
+        real * const w, int n )
+{
+    extern __shared__ cub::WarpReduce<double>::TempStorage temp_storage[];
+    int pj;
+    real sum;
+    const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = thread_id / WARP_SIZE;
+    const int lane = thread_id % WARP_SIZE;
+    const int wb = threadIdx.x / WARP_SIZE;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    sum = 0.0;
+    for ( pj = h_start[i] + lane; pj < h_end[i]; pj += WARP_SIZE )
+    {
+        sum += h_val[pj] * v[ h_j[pj] ];
+    }
+
+    sum = cub::WarpReduce<double>(temp_storage[wb]).Sum( sum );
+
+    if ( lane == 0 )
+    {
+        w[i] = sum;
+    }
+}
+
+
+/* r = q_net / N - q + X (chi + v): residual of the potential rows for the start
+ * (v = H q, with its ghost entries; one thread per row, rows of a few entries) */
+GPU_GLOBAL void k_acks2e_resid0( reax_atom const * const my_atoms,
+        single_body_parameters const * const sbp,
+        int const * const xj, real const * const xv, int const * const xcnt,
+        real const * const xdiag, int cap, real const * const q, real const * const v,
+        real b_u, real * const r, int n )
+{
+    int k, j;
+    real sum;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    const size_t row = (size_t) i * cap;
+    const int cnt = xcnt[i];
+
+    sum = xdiag[i] * (sbp[ my_atoms[i].type ].chi + v[i]);
+    for ( k = 0; k < cnt; ++k )
+    {
+        j = xj[row + k];
+        sum += xv[row + k] * (sbp[ my_atoms[j].type ].chi + v[j]);
+    }
+
+    r[i] = b_u - q[i] + sum;
+}
+
+
+/* bp = y - X p: product of (H^-1 - X) with the search direction p (ghost entries of p
+ * exchanged), y = H^-1 p (one thread per row) */
+GPU_GLOBAL void k_acks2e_bp( int const * const xj, real const * const xv,
+        int const * const xcnt, real const * const xdiag, int cap,
+        real const * const p, real const * const y, real * const bp, int n )
+{
+    int k;
+    real sum;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    const size_t row = (size_t) i * cap;
+    const int cnt = xcnt[i];
+
+    sum = xdiag[i] * p[i];
+    for ( k = 0; k < cnt; ++k )
+    {
+        sum += xv[row + k] * p[ xj[row + k] ];
+    }
+
+    bp[i] = y[i] - sum;
+}
+
+
+/* q += alpha y, v += alpha p, r -= alpha bp */
+GPU_GLOBAL void k_acks2e_update_x( real alpha, real const * const y,
+        real const * const p, real const * const bp, real * const q, real * const v,
+        real * const r, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    q[i] += alpha * y[i];
+    v[i] += alpha * p[i];
+    r[i] -= alpha * bp[i];
+}
+
+
+/* p = z + beta p, y = r + beta y */
+GPU_GLOBAL void k_acks2e_update_p( real beta, real const * const z,
+        real const * const r, real * const p, real * const y, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    p[i] = z[i] + beta * p[i];
+    y[i] = r[i] + beta * y[i];
+}
+
+
+/* solution of the native rows: charges, and potentials u = -(chi + v) - lambda */
+GPU_GLOBAL void k_acks2e_solution( reax_atom const * const my_atoms,
+        single_body_parameters const * const sbp, real const * const q,
+        real const * const v, real lambda, rvec2 * const x, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    x[i][0] = q[i];
+    x[i][1] = -(sbp[ my_atoms[i].type ].chi + v[i]) - lambda;
+}
+
+
+/* the ghost entries of a vector of reals from their owners (nothing on one rank with
+ * the matrix columns pointing at native atoms) */
+static void ACKS2E_Dist( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data, real * const v,
+        cudaStream_t s )
+{
+#if defined(LOG_PERFORMANCE)
+    real time;
+#endif
+
+    /* several ranks: every rank takes part in the exchange, also one without ghost
+     * atoms, as its neighbors wait for it (version 3.7.3) */
+    if ( control->nprocs == 1 && (gpu_ghost_src_ok == TRUE || system->N <= system->n) )
+    {
+        return;
+    }
+
+#if defined(LOG_PERFORMANCE)
+    time = Get_Time( );
+#endif
+
+    GPU_Dist_Real( system, control, workspace, mpi_data, v, s );
+
+#if defined(LOG_PERFORMANCE)
+    Update_Timing_Info( &time, &data->timing.cm_solver_comm );
+#endif
+}
+
+
+/* finish the partial sums of nd rows (nb blocks each) and sum them over the ranks;
+ * on return h_out holds nd numbers */
+static void ACKS2E_Finish_Sums( control_params const * const control,
+        simulation_data * const data, int nb, int nd, cudaStream_t s )
+{
+    int ret;
+#if defined(LOG_PERFORMANCE)
+    real time;
+#endif
+
+    k_acks2_sums_final <<< nd, ACKS2_RBS, 0, s >>>
+        ( d_part, nb, d_out );
+    cudaCheckError( );
+
+    sCudaMemcpyAsync( h_out, d_out, sizeof(real) * nd, cudaMemcpyDeviceToHost,
+            s, __FILE__, __LINE__ );
+    cudaStreamSynchronize( s );
+    cudaCheckError( );
+
+    if ( control->nprocs > 1 )
+    {
+#if defined(LOG_PERFORMANCE)
+        time = Get_Time( );
+#endif
+
+        ret = MPI_Allreduce( MPI_IN_PLACE, h_out, nd, MPI_DOUBLE, MPI_SUM,
+                MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+#if defined(LOG_PERFORMANCE)
+        Update_Timing_Info( &time, &data->timing.cm_solver_allreduce );
+#endif
+    }
+}
+
+
+/* sums a_k . b_k (k < nd <= 3; sum of a_k when b_k is NULL) over the native rows of all
+ * ranks, into h_out */
+static void ACKS2E_Dots( reax_system const * const system,
+        control_params const * const control, simulation_data * const data, int nd,
+        real const * const a0, real const * const b0,
+        real const * const a1, real const * const b1,
+        real const * const a2, real const * const b2, cudaStream_t s )
+{
+    int nb;
+    dim3 grid;
+
+    nb = (system->n + ACKS2_RBS - 1) / ACKS2_RBS;
+    nb = MAX( MIN( nb, ACKS2_RMAXB ), 1 );
+    grid.x = nb;
+    grid.y = nd;
+    grid.z = 1;
+
+    k_acks2e_dots <<< grid, ACKS2_RBS, 0, s >>>
+        ( a0, b0, (nd > 1) ? a1 : a0, (nd > 1) ? b1 : b0,
+          (nd > 2) ? a2 : a0, (nd > 2) ? b2 : b0, system->n, d_part );
+    cudaCheckError( );
+
+    ACKS2E_Finish_Sums( control, data, nb, nd, s );
+}
+
+
+/* w = H v over the native rows (ghost entries of v current) */
+static void ACKS2E_Hmv( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, real const * const v, real * const w, cudaStream_t s )
+{
+    sparse_matrix const * const H = &workspace->d_workspace->H;
+#if defined(LOG_PERFORMANCE)
+    real time;
+
+    time = Get_Time( );
+#endif
+
+    if ( system->n <= 0 )
+    {
+        return;
+    }
+
+    k_acks2e_hmv <<< control->blocks_warp_n, control->gpu_block_size,
+                 sizeof(cub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE), s >>>
+        ( H->start, H->end, H->j, H->val, v, w, system->n );
+    cudaCheckError( );
+
+#if defined(LOG_PERFORMANCE)
+    Update_Timing_Info( &time, &data->timing.cm_solver_spmv );
+#endif
+}
+
+
+/* ACKS2 with the potentials eliminated, CG preconditioned with H (see above). The
+ * initial guess of the charges is in the charge entries of x (native rows); on return x
+ * holds the charges and potentials of the native rows and xm mu (0) and lambda.
+ * Returns the number of products with H. */
+static int ACKS2_CG( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data,
+        rvec2 * const x, real * const xm, real tol, cudaStream_t s )
+{
+    int nb, it, max_it, nh, conv;
+    size_t ldv;
+    real b_u, bnorm, thr, sum_chi, rr, rr_est, rz, rz_new, alpha, beta, lambda;
+    real *vq, *vv, *vr, *vz, *vp, *vy, *vbp;
+    dim3 grid;
+    static int warned = 0;
+
+    max_it = MAX( (int) control->cm_solver_max_iters, 1 );
+    ldv = (size_t) MAX( system->total_cap, system->N );
+    b_u = control->cm_q_net / system->bigN;
+
+    /* seven vectors of ldv reals in the room of four rvec2 vectors */
+    ACKS2_Alloc( ldv, 4, 4 );
+    vq = (real *) d_V;
+    vv = vq + ldv;
+    vr = vv + ldv;
+    vz = vr + ldv;
+    vp = vz + ldv;
+    vy = vp + ldv;
+    vbp = vy + ldv;
+
+    /* sum of the guess, sum of chi^2 and of chi */
+    nb = (system->n + ACKS2_RBS - 1) / ACKS2_RBS;
+    nb = MAX( MIN( nb, ACKS2_RMAXB ), 1 );
+    grid.x = nb;
+    grid.y = 3;
+    grid.z = 1;
+    k_acks2e_start_sums <<< grid, ACKS2_RBS, 0, s >>>
+        ( system->d_my_atoms, system->reax_param.d_sbp, x, system->n, d_part );
+    cudaCheckError( );
+    ACKS2E_Finish_Sums( control, data, nb, 3, s );
+
+    bnorm = SQRT( h_out[1] + system->bigN * b_u * b_u
+            + control->cm_q_net * control->cm_q_net );
+    if ( bnorm == 0.0 )
+    {
+        bnorm = 1.0;
+    }
+    thr = SQR( tol * bnorm );
+    sum_chi = h_out[2];
+
+    /* neutral start: q = guess + (q_net - sum guess) / N */
+    if ( system->n > 0 )
+    {
+        k_acks2e_start_q <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( x, (control->cm_q_net - h_out[0]) / system->bigN, vq, system->n );
+        cudaCheckError( );
+    }
+
+    /* v = H q, r = q_net / N - q + X (chi + v) */
+    ACKS2E_Dist( system, control, data, workspace, mpi_data, vq, s );
+    ACKS2E_Hmv( system, control, data, workspace, vq, vv, s );
+    nh = 1;
+    ACKS2E_Dist( system, control, data, workspace, mpi_data, vv, s );
+    if ( system->n > 0 )
+    {
+        k_acks2e_resid0 <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( system->d_my_atoms, system->reax_param.d_sbp, d_xj, d_xv, d_xcnt, d_xdiag,
+              x_cap, vq, vv, b_u, vr, system->n );
+        cudaCheckError( );
+    }
+    ACKS2E_Dots( system, control, data, 1, vr, vr, NULL, NULL, NULL, NULL, s );
+    rr = h_out[0];
+
+    it = 0;
+    conv = (rr <= thr) ? TRUE : FALSE;
+
+    if ( conv == FALSE )
+    {
+        /* z = H r, p = z, y = r */
+        ACKS2E_Dist( system, control, data, workspace, mpi_data, vr, s );
+        ACKS2E_Hmv( system, control, data, workspace, vr, vz, s );
+        ++nh;
+        ACKS2E_Dots( system, control, data, 1, vr, vz, NULL, NULL, NULL, NULL, s );
+        rz = h_out[0];
+
+        if ( system->n > 0 )
+        {
+            sCudaMemcpyAsync( vp, vz, sizeof(real) * system->n, cudaMemcpyDeviceToDevice,
+                    s, __FILE__, __LINE__ );
+            sCudaMemcpyAsync( vy, vr, sizeof(real) * system->n, cudaMemcpyDeviceToDevice,
+                    s, __FILE__, __LINE__ );
+        }
+
+        while ( it < max_it )
+        {
+            /* bp = (H^-1 - X) p = y - X p; p.bp, r.bp, bp.bp */
+            ACKS2E_Dist( system, control, data, workspace, mpi_data, vp, s );
+            if ( system->n > 0 )
+            {
+                k_acks2e_bp <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                    ( d_xj, d_xv, d_xcnt, d_xdiag, x_cap, vp, vy, vbp, system->n );
+                cudaCheckError( );
+            }
+            ACKS2E_Dots( system, control, data, 3, vp, vbp, vr, vbp, vbp, vbp, s );
+
+            if ( h_out[0] <= 0.0 )
+            {
+                /* (H^-1 - X) is positive definite: only rounding gets here */
+                break;
+            }
+            alpha = rz / h_out[0];
+            /* |r - alpha bp|^2 from r.r (a real sum, from the reduction of the last
+             * iteration) and the sums of this one: the rounding of one step only. Carried
+             * over many steps, this update keeps an error of about eps |r_0|^2, which is
+             * above (tol |b|)^2 for a cold start at tol 1e-8: the test would stall. */
+            rr_est = rr - 2.0 * alpha * h_out[1] + alpha * alpha * h_out[2];
+
+            if ( system->n > 0 )
+            {
+                k_acks2e_update_x <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                    ( alpha, vy, vp, vbp, vq, vv, vr, system->n );
+                cudaCheckError( );
+            }
+            ++it;
+
+            if ( rr_est <= thr )
+            {
+                ACKS2E_Dots( system, control, data, 1, vr, vr, NULL, NULL, NULL, NULL, s );
+                rr = h_out[0];
+
+                if ( rr <= thr )
+                {
+                    conv = TRUE;
+                    break;
+                }
+            }
+
+            /* z = H r, r.z and r.r in one reduction; beta = r.z / r_old.z_old;
+             * p = z + beta p, y = r + beta y */
+            ACKS2E_Dist( system, control, data, workspace, mpi_data, vr, s );
+            ACKS2E_Hmv( system, control, data, workspace, vr, vz, s );
+            ++nh;
+            ACKS2E_Dots( system, control, data, 2, vr, vz, vr, vr, NULL, NULL, s );
+            rz_new = h_out[0];
+            rr = h_out[1];
+
+            if ( rr <= thr )
+            {
+                conv = TRUE;
+                break;
+            }
+
+            beta = rz_new / rz;
+            rz = rz_new;
+
+            if ( system->n > 0 )
+            {
+                k_acks2e_update_p <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                    ( beta, vz, vr, vp, vy, system->n );
+                cudaCheckError( );
+            }
+        }
+    }
+
+    if ( conv == FALSE )
+    {
+        if ( system->my_rank == MASTER_NODE && (warned < 10 || warned % 1000 == 0) )
+        {
+            fprintf( stderr, "[WARNING] ACKS2: CG did not converge in %d iterations (step %d, residual %.3e of the right-hand side)\n",
+                    it, data->step, SQRT( MAX( rr, 0.0 ) ) / bnorm );
+        }
+        ++warned;
+    }
+
+    /* lambda from sum u = 0: lambda = -(sum chi + sum v) / N; then u = -(chi + v) - lambda */
+    ACKS2E_Dots( system, control, data, 1, vv, NULL, NULL, NULL, NULL, NULL, s );
+    lambda = -(sum_chi + h_out[0]) / system->bigN;
+
+    xm[0] = 0.0;
+    xm[1] = lambda;
+
+    if ( system->n > 0 )
+    {
+        k_acks2e_solution <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( system->d_my_atoms, system->reax_param.d_sbp, vq, vv, lambda, x, system->n );
+        cudaCheckError( );
+    }
+
+    return nh;
+}
+
+
 static real ACKS2_Extrap_Host( real const * const h, int order )
 {
     if ( order == 0 )
@@ -1358,11 +1932,11 @@ static void ACKS2_Check_Settings( reax_system const * const system,
         control_params const * const control )
 {
     if ( control->cm_solver_type != GMRES_S && control->cm_solver_type != GMRES_H_S
-            && control->cm_solver_type != BiCGStab_S )
+            && control->cm_solver_type != CG_S && control->cm_solver_type != BiCGStab_S )
     {
         if ( system->my_rank == MASTER_NODE )
         {
-            fprintf( stderr, "[ERROR] ACKS2 on GPUs: the linear system is indefinite; set cm_solver_type 0 (GMRES) or 4 (BiCGStab). Terminating...\n" );
+            fprintf( stderr, "[ERROR] ACKS2 on GPUs: set cm_solver_type 2 (CG with the potentials eliminated), 0 (GMRES) or 4 (BiCGStab). Terminating...\n" );
         }
         MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
@@ -1375,8 +1949,8 @@ static void ACKS2_Check_Settings( reax_system const * const system,
         }
         MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
-    if ( control->cm_solver_type != BiCGStab_S && control->cm_solver_restart > ACKS2_KMAX
-            && system->my_rank == MASTER_NODE )
+    if ( (control->cm_solver_type == GMRES_S || control->cm_solver_type == GMRES_H_S)
+            && control->cm_solver_restart > ACKS2_KMAX && system->my_rank == MASTER_NODE )
     {
         fprintf( stderr, "[INFO] ACKS2 on GPUs: cm_solver_restart %u is reduced to %d\n",
                 control->cm_solver_restart, ACKS2_KMAX );
@@ -1386,11 +1960,83 @@ static void ACKS2_Check_Settings( reax_system const * const system,
 
 /* ACKS2 charges of the native and ghost atoms; the potentials go to t[0] of the atom
  * records (used by GPU_ACKS2_Forces and the polarization energy) */
+/* charge and potential of the ghost atoms from their owners (d_x holds the native
+ * rows). Several ranks: every rank takes part in the exchange, also one without ghost
+ * atoms (version 3.7.3). */
+static void ACKS2_Ghosts( reax_system const * const system,
+        control_params const * const control, storage * const workspace,
+        mpi_datatypes * const mpi_data, cudaStream_t s )
+{
+    int blocks;
+
+    blocks = (system->N - system->n + control->gpu_block_size - 1) / control->gpu_block_size;
+
+    if ( control->nprocs == 1 && gpu_ghost_src_ok == TRUE )
+    {
+        if ( system->N > system->n )
+        {
+            k_acks2_ghosts_self <<< blocks, control->gpu_block_size, 0, s >>>
+                ( system->d_my_atoms, gpu_ghost_src, system->n, system->N );
+            cudaCheckError( );
+        }
+    }
+    else if ( control->nprocs > 1 || system->N > system->n )
+    {
+        GPU_Dist_Rvec2( system, control, workspace, mpi_data, d_x, s );
+
+        if ( system->N > system->n )
+        {
+            k_acks2_ghosts <<< blocks, control->gpu_block_size, 0, s >>>
+                ( system->d_my_atoms, d_x, system->n, system->N );
+            cudaCheckError( );
+        }
+    }
+}
+
+
+/* charges and potentials of the native atoms into x (steps without a charge solve) */
+GPU_GLOBAL void k_acks2_pack( reax_atom const * const my_atoms, rvec2 * const x, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    x[i][0] = my_atoms[i].q;
+    x[i][1] = my_atoms[i].t[0];
+}
+
+
+/* steps without a charge solve (charge_freq > 1): the ghost atoms, rebuilt at a new
+ * neighbor list, get the charges and potentials of their owners again, which the
+ * ACKS2 forces read (version 3.7.3; before, the potentials of ghost atoms were 0 there) */
+void GPU_ACKS2_Ghosts( reax_system const * const system,
+        control_params const * const control, storage * const workspace,
+        mpi_datatypes * const mpi_data, cudaStream_t s )
+{
+    size_t ldv;
+
+    ldv = (size_t) MAX( system->total_cap, system->N );
+    sCudaCheckMalloc( (void **) &d_x, &x_size, sizeof(rvec2) * ldv, __FILE__, __LINE__ );
+
+    if ( system->n > 0 )
+    {
+        k_acks2_pack <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( system->d_my_atoms, d_x, system->n );
+        cudaCheckError( );
+    }
+
+    ACKS2_Ghosts( system, control, workspace, mpi_data, s );
+}
+
+
 void GPU_ACKS2( reax_system const * const system, control_params const * const control,
         simulation_data * const data, storage * const workspace,
         mpi_datatypes * const mpi_data, cudaStream_t s )
 {
-    int i, iters, order, blocks;
+    int i, iters, order;
     real xm[2];
     size_t ldv;
     static int checked = FALSE;
@@ -1411,8 +2057,15 @@ void GPU_ACKS2( reax_system const * const system, control_params const * const c
     ldv = (size_t) MAX( system->total_cap, system->N );
     sCudaCheckMalloc( (void **) &d_x, &x_size, sizeof(rvec2) * ldv, __FILE__, __LINE__ );
 
-    /* initial guess from the last solutions */
+    /* initial guess from the last solutions, with at most the order that the stored
+     * solutions of this run carry (with zeros in the history, cubic extrapolation in
+     * steps 1-3 gave a worse guess than none) */
+    if ( data->step - data->prev_steps == 0 )
+    {
+        hist_n = 0;
+    }
     order = MIN( (int) control->cm_init_guess_extrap1, 3 );
+    order = MIN( order, hist_n - 1 );
     if ( system->n > 0 )
     {
         k_acks2_guess <<< control->blocks_n, control->gpu_block_size, 0, s >>>
@@ -1422,7 +2075,12 @@ void GPU_ACKS2( reax_system const * const system, control_params const * const c
     xm[0] = ACKS2_Extrap_Host( hist_mu, order );
     xm[1] = ACKS2_Extrap_Host( hist_lam, order );
 
-    if ( control->cm_solver_type == BiCGStab_S )
+    if ( control->cm_solver_type == CG_S )
+    {
+        iters = ACKS2_CG( system, control, data, workspace, mpi_data, d_x, xm,
+                control->cm_solver_q_err, s );
+    }
+    else if ( control->cm_solver_type == BiCGStab_S )
     {
         iters = ACKS2_BiCGStab( system, control, data, workspace, mpi_data, d_x, xm,
                 control->cm_solver_q_err, s );
@@ -1447,26 +2105,13 @@ void GPU_ACKS2( reax_system const * const system, control_params const * const c
     }
     hist_mu[0] = xm[0];
     hist_lam[0] = xm[1];
+    if ( hist_n < 4 )
+    {
+        ++hist_n;
+    }
 
     /* ghost atoms */
-    if ( system->N > system->n )
-    {
-        blocks = (system->N - system->n + control->gpu_block_size - 1) / control->gpu_block_size;
-
-        if ( gpu_ghost_src_ok == TRUE )
-        {
-            k_acks2_ghosts_self <<< blocks, control->gpu_block_size, 0, s >>>
-                ( system->d_my_atoms, gpu_ghost_src, system->n, system->N );
-        }
-        else
-        {
-            GPU_Dist_Rvec2( system, control, workspace, mpi_data, d_x, s );
-
-            k_acks2_ghosts <<< blocks, control->gpu_block_size, 0, s >>>
-                ( system->d_my_atoms, d_x, system->n, system->N );
-        }
-        cudaCheckError( );
-    }
+    ACKS2_Ghosts( system, control, workspace, mpi_data, s );
 
 #if defined(LOG_PERFORMANCE)
     data->timing.cm_solver_iters += iters;

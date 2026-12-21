@@ -18,11 +18,11 @@ temp_init                0.0                ! K, no initial velocities
 ! ---- Charges: ACKS2 ----
 charge_method            2                  ! ACKS2 (0: QEq)
 cm_q_net                 0.0                ! net charge
-cm_solver_type           0                  ! GMRES (4: BiCGStab)
+cm_solver_type           2                  ! CG with the potentials eliminated (0: GMRES, 4: BiCGStab)
 cm_solver_restart        50                 ! length of a GMRES cycle
-cm_solver_max_iters      200                ! GMRES cycles (BiCGStab: iterations)
+cm_solver_max_iters      200                ! iterations (GMRES: cycles)
 cm_solver_q_err          1e-8
-cm_solver_pre_comp_type  1                  ! Jacobi
+cm_solver_pre_comp_type  1                  ! Jacobi, for GMRES and BiCGStab (CG needs none)
 cm_init_guess_extrap1    3                  ! cubic extrapolation of the initial guess
 
 ! ---- Output ----

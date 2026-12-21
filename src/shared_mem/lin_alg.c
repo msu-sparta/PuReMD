@@ -3353,6 +3353,338 @@ uint32_t CG( const static_storage * const workspace, const control_params * cons
 }
 
 
+/* Product with the X block of the ACKS2 matrix K (SYM_HALF_MATRIX, 2N + 2 rows; row N + i
+ * holds the identity coupling at column i, the X entries of the potential block at
+ * columns N .. N + i - 1 and the diagonal last): y = X p, p and y of length N.
+ * Call inside a parallel region (as sparse_matvec). */
+static void acks2_x_matvec( const static_storage * const workspace,
+        const sparse_matrix * const K, uint32_t N, const real * const p, real * const y )
+{
+    uint32_t i, j, k, ei;
+    real val, y_i;
+#if defined(_OPENMP)
+    const uint32_t nt = (uint32_t) omp_get_num_threads( );
+    real * const loc = workspace->b_local + (size_t) omp_get_thread_num( ) * N;
+
+    #pragma omp for schedule(static)
+    for ( i = 0; i < nt * N; ++i ) {
+        workspace->b_local[i] = 0.0;
+    }
+
+    #pragma omp for schedule(guided)
+    for ( i = 0; i < N; ++i ) {
+        ei = K->end[N + i] - 1;
+        y_i = 0.0;
+
+        for ( k = K->start[N + i]; k < ei; ++k ) {
+            j = K->j[k];
+
+            /* skip the coupling to the charge of atom i */
+            if ( j >= N ) {
+                val = K->val[k];
+                y_i += val * p[j - N];
+                loc[j - N] += val * p[i];
+            }
+        }
+
+        /* the diagonal entry is the last one in the row */
+        loc[i] += y_i + K->val[ei] * p[i];
+    }
+
+    #pragma omp for schedule(static)
+    for ( i = 0; i < N; ++i ) {
+        y_i = 0.0;
+
+        for ( j = 0; j < nt; ++j ) {
+            y_i += workspace->b_local[(size_t) j * N + i];
+        }
+
+        y[i] = y_i;
+    }
+#else
+    for ( i = 0; i < N; ++i ) {
+        y[i] = 0.0;
+    }
+
+    for ( i = 0; i < N; ++i ) {
+        ei = K->end[N + i] - 1;
+        y_i = 0.0;
+
+        for ( k = K->start[N + i]; k < ei; ++k ) {
+            j = K->j[k];
+
+            if ( j >= N ) {
+                val = K->val[k];
+                y_i += val * p[j - N];
+                y[j - N] += val * p[i];
+            }
+        }
+
+        y[i] += y_i + K->val[ei] * p[i];
+    }
+#endif
+}
+
+
+/* ACKS2 with the potentials eliminated (cm_solver_type 2, as in the GPU programs).
+ * The coupling block of the ACKS2 matrix is the identity, so the potentials follow
+ * from the charges, u = -(chi + H q) - lambda with lambda from sum u = 0 (mu = 0),
+ * and the charges solve (I - X H) q = q_net / N + X chi, which is symmetric positive
+ * definite in the H inner product: CG with H as the preconditioner, with v = H q and
+ * y = H^-1 p carried by the recurrences (no inverse), one product with H and one with
+ * X per iteration. The total charge stays exact (neutral start, updates of sum 0).
+ *
+ * K: ACKS2 matrix (SYM_HALF_MATRIX, 2N + 2 rows), b: right-hand side (-chi, q_net / N,
+ * 0, q_net), tol: tolerance on the residual relative to |b|, x: initial guess (charge
+ * entries used) on entry, solution (charges, potentials, mu, lambda) on return.
+ * Work vectors: d, r, q, p of the CG solver (2N + 2 each).
+ * Returns the number of products with H. */
+uint32_t ACKS2_CG_Elim( const static_storage * const workspace, const control_params * const control,
+        simulation_data * const data, const sparse_matrix * const K, const real * const b,
+        const real tol, real * const x )
+{
+    const uint32_t N = (K->n - 2) / 2;
+    uint32_t i, it, nh, max_it;
+    bool conv;
+    sparse_matrix Hv;
+    real q_net, b_u, s0, chi2, sum_chi, sum_v, bnorm, thr, shift, rr, rr_est,
+         rz, rz_new, pbp, rbp, bpbp, alpha, beta, lambda, t_start, t_spmv, t_vops;
+    real * const vq = workspace->d;
+    real * const vv = workspace->d + N;
+    real * const vr = workspace->r;
+    real * const vz = workspace->r + N;
+    real * const vp = workspace->q;
+    real * const vy = workspace->q + N;
+    real * const vbp = workspace->p;
+
+    /* the charge block H: rows 0 .. N - 1 of K, which hold charge columns only */
+    Hv = *K;
+    Hv.n = N;
+    q_net = b[2 * N + 1];
+    b_u = q_net / N;
+    max_it = MAX( control->cm_solver_max_iters, 1 );
+    t_spmv = 0.0;
+    t_vops = 0.0;
+
+    t_start = Get_Time( );
+    s0 = 0.0;
+    chi2 = 0.0;
+    sum_chi = 0.0;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) reduction(+: s0, chi2, sum_chi)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        s0 += x[i];
+        chi2 += b[i] * b[i];
+        sum_chi -= b[i];
+    }
+
+    bnorm = SQRT( chi2 + N * b_u * b_u + q_net * q_net );
+    if ( bnorm == 0.0 ) {
+        bnorm = 1.0;
+    }
+    thr = SQR( tol * bnorm );
+
+    /* neutral start: q = guess + (q_net - sum guess) / N */
+    shift = (q_net - s0) / N;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        vq[i] = x[i] + shift;
+    }
+    t_vops += Get_Timing_Info( t_start );
+
+    /* v = H q, r = q_net / N - q + X (chi + v) */
+    t_start = Get_Time( );
+#if defined(_OPENMP)
+    #pragma omp parallel
+#endif
+    sparse_matvec( workspace, &Hv, vq, vv );
+    nh = 1;
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        vz[i] = vv[i] - b[i];
+    }
+
+#if defined(_OPENMP)
+    #pragma omp parallel
+#endif
+    acks2_x_matvec( workspace, K, N, vz, vbp );
+    t_spmv += Get_Timing_Info( t_start );
+
+    t_start = Get_Time( );
+    rr = 0.0;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) reduction(+: rr)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        vr[i] = b_u - vq[i] + vbp[i];
+        rr += vr[i] * vr[i];
+    }
+    t_vops += Get_Timing_Info( t_start );
+
+    it = 0;
+    conv = (rr <= thr) ? TRUE : FALSE;
+
+    if ( conv == FALSE ) {
+        /* z = H r, p = z, y = r */
+        t_start = Get_Time( );
+#if defined(_OPENMP)
+        #pragma omp parallel
+#endif
+        sparse_matvec( workspace, &Hv, vr, vz );
+        ++nh;
+        t_spmv += Get_Timing_Info( t_start );
+
+        t_start = Get_Time( );
+        rz = 0.0;
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) reduction(+: rz)
+#endif
+        for ( i = 0; i < N; ++i ) {
+            rz += vr[i] * vz[i];
+            vp[i] = vz[i];
+            vy[i] = vr[i];
+        }
+        t_vops += Get_Timing_Info( t_start );
+
+        while ( it < max_it ) {
+            /* bp = (H^-1 - X) p = y - X p; p.bp, r.bp, bp.bp */
+            t_start = Get_Time( );
+#if defined(_OPENMP)
+            #pragma omp parallel
+#endif
+            acks2_x_matvec( workspace, K, N, vp, vbp );
+            t_spmv += Get_Timing_Info( t_start );
+
+            t_start = Get_Time( );
+            pbp = 0.0;
+            rbp = 0.0;
+            bpbp = 0.0;
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static) reduction(+: pbp, rbp, bpbp)
+#endif
+            for ( i = 0; i < N; ++i ) {
+                vbp[i] = vy[i] - vbp[i];
+                pbp += vp[i] * vbp[i];
+                rbp += vr[i] * vbp[i];
+                bpbp += vbp[i] * vbp[i];
+            }
+
+            if ( pbp <= 0.0 ) {
+                /* (H^-1 - X) is positive definite: only rounding gets here */
+                t_vops += Get_Timing_Info( t_start );
+                break;
+            }
+            alpha = rz / pbp;
+            /* |r - alpha bp|^2 from the real r.r of this iteration: one step of rounding */
+            rr_est = rr - 2.0 * alpha * rbp + alpha * alpha * bpbp;
+
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static)
+#endif
+            for ( i = 0; i < N; ++i ) {
+                vq[i] += alpha * vy[i];
+                vv[i] += alpha * vp[i];
+                vr[i] -= alpha * vbp[i];
+            }
+            ++it;
+
+            if ( rr_est <= thr ) {
+                rr = 0.0;
+#if defined(_OPENMP)
+                #pragma omp parallel for schedule(static) reduction(+: rr)
+#endif
+                for ( i = 0; i < N; ++i ) {
+                    rr += vr[i] * vr[i];
+                }
+
+                if ( rr <= thr ) {
+                    conv = TRUE;
+                    t_vops += Get_Timing_Info( t_start );
+                    break;
+                }
+            }
+            t_vops += Get_Timing_Info( t_start );
+
+            /* z = H r; r.z and r.r; p = z + beta p, y = r + beta y */
+            t_start = Get_Time( );
+#if defined(_OPENMP)
+            #pragma omp parallel
+#endif
+            sparse_matvec( workspace, &Hv, vr, vz );
+            ++nh;
+            t_spmv += Get_Timing_Info( t_start );
+
+            t_start = Get_Time( );
+            rz_new = 0.0;
+            rr = 0.0;
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static) reduction(+: rz_new, rr)
+#endif
+            for ( i = 0; i < N; ++i ) {
+                rz_new += vr[i] * vz[i];
+                rr += vr[i] * vr[i];
+            }
+
+            if ( rr <= thr ) {
+                conv = TRUE;
+                t_vops += Get_Timing_Info( t_start );
+                break;
+            }
+
+            beta = rz_new / rz;
+            rz = rz_new;
+
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(static)
+#endif
+            for ( i = 0; i < N; ++i ) {
+                vp[i] = vz[i] + beta * vp[i];
+                vy[i] = vr[i] + beta * vy[i];
+            }
+            t_vops += Get_Timing_Info( t_start );
+        }
+    }
+
+    if ( conv == FALSE ) {
+        fprintf( stderr, "[WARNING] ACKS2: CG did not converge in %u iterations (step %u, residual %.3e of the right-hand side)\n",
+                it, data->step, SQRT( MAX( rr, 0.0 ) ) / bnorm );
+    }
+
+    /* lambda from sum u = 0; u = -(chi + v) - lambda; mu = 0 */
+    t_start = Get_Time( );
+    sum_v = 0.0;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) reduction(+: sum_v)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        sum_v += vv[i];
+    }
+    lambda = -(sum_chi + sum_v) / N;
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        x[i] = vq[i];
+        x[N + i] = b[i] - vv[i] - lambda;
+    }
+    x[2 * N] = 0.0;
+    x[2 * N + 1] = lambda;
+    t_vops += Get_Timing_Info( t_start );
+
+    data->timing.cm_solver_spmv += t_spmv;
+    data->timing.cm_solver_vector_ops += t_vops;
+
+    return nh;
+}
+
+
 /* Bi-conjugate gradient stabalized method with left preconditioning for
  * solving nonsymmetric linear systems
  *

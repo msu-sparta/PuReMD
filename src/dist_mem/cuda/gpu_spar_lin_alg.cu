@@ -1145,6 +1145,18 @@ static void Sparse_MatVec_Comm_Part1( const reax_system * const system,
 }
 
 
+/* ACKS2 with the potentials eliminated (gpu_acks2.cu, version 3.7.3): the ghost entries
+ * of a vector of reals from their owners, as for the vectors of the QEq solvers (nothing
+ * on one rank when the matrix columns point at native atoms) */
+void GPU_Dist_Real( reax_system const * const system, control_params const * const control,
+        storage * const workspace, mpi_datatypes * const mpi_data, real * const x,
+        cudaStream_t s )
+{
+    Sparse_MatVec_Comm_Part1( system, workspace, mpi_data, x, system->N,
+            REAL_PTR_TYPE, MPI_DOUBLE, control->gpu_block_size, s );
+}
+
+
 /* Local arithmetic portion of sparse matrix-dense vector multiplication Ax = b
  *
  * control:
@@ -2521,24 +2533,27 @@ static void Dual_FSAI_Step( reax_system const * const system,
         ( x, workspace->d_workspace->r2, workspace->d_workspace->q2,
           workspace->d_workspace->p2, workspace->d_workspace->d2,
           workspace->d_workspace->Hdia_inv, alpha[0], alpha[1], upd, sums, n );
-    if ( gpu_fsai_xr == TRUE && system->N > n )
+    /* the exchanges below are made by every rank, also by one without ghost atoms, as
+     * its neighbors wait for it (gpu_fsai_xr is TRUE or 2 only on several ranks;
+     * version 3.7.3) */
+    if ( gpu_fsai_xr == TRUE )
     {
         /* columns of other ranks (mgpu step 3a): ghost entries of r, zero ghost p */
         GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->r2,
                 RVEC2_PTR_TYPE, block_size, s );
-        sCudaMemsetAsync( &workspace->d_workspace->p2[n], 0,
-                sizeof(rvec2) * (system->N - n), s, __FILE__, __LINE__ );
+        if ( system->N > n )
+        {
+            sCudaMemsetAsync( &workspace->d_workspace->p2[n], 0,
+                    sizeof(rvec2) * (system->N - n), s, __FILE__, __LINE__ );
+        }
     }
     if ( gpu_fsai_xr == 2 )
     {
         /* rows of ghost atoms (mgpu step 151): the ghost entries of r are all that
          * other ranks have to send; t of the ghost rows is computed here, so p of the
          * native atoms is complete without a Coll */
-        if ( system->N > n )
-        {
-            GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->r2,
-                    RVEC2_PTR_TYPE, block_size, s );
-        }
+        GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->r2,
+                RVEC2_PTR_TYPE, block_size, s );
         k_dual_fsai_gather_gr <<< (gpu_fsai_rows + block_size - 1) / block_size, block_size,
                               sizeof(real) * 2 * block_size, s >>>
             ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,
@@ -2553,7 +2568,7 @@ static void Dual_FSAI_Step( reax_system const * const system,
     Dual_FSAI_GT( workspace->d_workspace->q2, workspace->d_workspace->p2, n, block_size, s );
     cudaCheckError( );
 
-    if ( gpu_fsai_xr == TRUE && system->N > n )
+    if ( gpu_fsai_xr == TRUE )
     {
         GPU_Halo_Coll_Rvec2( system, mpi_data, workspace->d_workspace->p2, block_size, s );
     }
@@ -3848,12 +3863,10 @@ int GPU_dual_CG( reax_system const * const system,
                 }
             }
 
-            /* p = G^T G r with the ghost entries of r, r.p */
-            if ( system->N > system->n )
-            {
-                GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->r2,
-                        RVEC2_PTR_TYPE, bs, s );
-            }
+            /* p = G^T G r with the ghost entries of r, r.p (every rank exchanges, also
+             * one without ghost atoms; version 3.7.3) */
+            GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->r2,
+                    RVEC2_PTR_TYPE, bs, s );
             k_dual_fsai_gather_gr <<< (gpu_fsai_rows + bs - 1) / bs, bs,
                                   sizeof(real) * 2 * bs, s >>>
                 ( gpu_fsai_col, gpu_fsai_val, gpu_fsai_K, workspace->d_workspace->r2,

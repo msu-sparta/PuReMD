@@ -17,7 +17,7 @@
   \texttt{ohearnku@msu.edu}
 }
 
-\date{Version 3.6, December 2026}
+\date{Version 3.7, December 2026}
 
 \begin{document}
 
@@ -582,6 +582,10 @@ energies and forces can fluctuate strongly.
 are GMRES with restarts (0), GMRES with Householder transformations (1),
 conjugate gradient (2), steepest descent (3), BiCGStab (4), pipelined
 conjugate gradient (5), and pipelined conjugate residual (6).
+With ACKS2, option 2 is conjugate gradient on the charges with the potentials
+eliminated, in the shared-memory and in the GPU programs, and the fastest choice
+(Section~\ref{sec:gpu_acks2}); before version 3.7, the shared-memory code ran
+conjugate gradient on the whole ACKS2 matrix there, which is indefinite.
 
 {\tt cm\_solver\_max\_iters} controls the maximum number of iterations
 the solver is allowed to perform in order to achieve convergence of
@@ -626,7 +630,9 @@ O'Hearn, Alperen and Aktulga (SIAM J. Sci. Comput. 42 (2020) C1), made safe for 
 atom without entries in $X$. Before version 3.7, the shared-memory code left the rows
 of the potentials unscaled (since September 2022), and from version 2.0 on (September
 2025) it scaled no row at all, because the rows of the charges read padding of the
-matrix instead of the diagonal.
+matrix instead of the diagonal. Conjugate gradient with the potentials eliminated
+({\tt cm\_solver\_type 2}), the fastest solver for ACKS2, uses no preconditioner of
+this list (Section~\ref{sec:gpu_acks2}).
 
 {\tt cm\_solver\_pre\_comp\_refactor} sets the number of simulation steps
 after which to recompute the preconditioner.
@@ -676,12 +682,14 @@ The defaults of the two codes differ:
 
 Notes:
 \begin{enumerate}
-  \item The shared-memory code has the solvers 0 to 4 and all preconditioners.
+  \item The shared-memory code has the solvers 0 to 4 and all preconditioners;
+    with ACKS2, solver 2 eliminates the potentials and uses no preconditioner.
   \item The distributed-memory code has the solvers 2 to 6 and the
     preconditioners 0, 1 and 6. Another choice stops the run with a message.
   \item The GPU programs have charge equilibration (0) and, since version 3.7,
-    ACKS2 (2) with the solvers 0, 1 (the same GMRES) and 4 and the preconditioners 0
-    and 1 (Section~\ref{sec:gpu_acks2}). {\tt puremd-mpi} has charge
+    ACKS2 (2) with the solvers 2 (conjugate gradient with the potentials eliminated),
+    0, 1 (the same GMRES) and 4 and the preconditioners 0 and 1
+    (Section~\ref{sec:gpu_acks2}). {\tt puremd-mpi} has charge
     equilibration only and stops at the start with another charge method; EE and
     ACKS2 run in the shared-memory programs.
   \item In the GPU programs, option 1 of {\tt cm\_solver\_pre\_comp\_type} uses a
@@ -987,11 +995,9 @@ Defaults: 1, 4.5, 32, 0
 
 \begin{verbatim}
   charge_method            2
-  cm_solver_type           0
-  cm_solver_restart        50
+  cm_solver_type           2
   cm_solver_max_iters      200
   cm_solver_q_err          1e-8
-  cm_solver_pre_comp_type  1
   cm_init_guess_extrap1    3
 \end{verbatim}
 Since version 3.7 the GPU programs compute ACKS2 charges ({\tt charge\_method 2}), on
@@ -1001,25 +1007,68 @@ atom block, seventh value), as in {\tt data/benchmarks/water/ffield\_acks2.water
 linear system has $2N+2$ unknowns: the charges, the potentials of the kinetic energy
 term, and two Lagrange multipliers.
 
-The solver is restarted GMRES with left preconditioning ({\tt cm\_solver\_type} 0 or 1)
-or BiCGStab (4). For GMRES, {\tt cm\_solver\_restart} is the length of a cycle (at
-most 400) and {\tt cm\_solver\_max\_iters} the number of cycles, as in the
-shared-memory code; for BiCGStab, {\tt cm\_solver\_max\_iters} is the number of
-iterations (two products with the matrix each). Both stop when the preconditioned
-residual is below {\tt cm\_solver\_q\_err} times the norm of the right-hand side.
-The preconditioner is none (0) or Jacobi (1), as described with
-{\tt cm\_solver\_pre\_comp\_type}; the FSAI preconditioner of QEq is not used for
-ACKS2. The initial guess is extrapolated from the last solutions with the order of
-{\tt cm\_init\_guess\_extrap1} (at most 3). {\tt cm\_q\_net} sets the net charge.
-In the {\tt .log} file, the solver column counts the products with the matrix.
+The best solver is conjugate gradient with the potentials eliminated
+({\tt cm\_solver\_type 2}, the default of the GPU programs); the shared-memory programs
+have it too. The block of the linear system that couples the charges and the potentials
+is the identity, so the rows of the charges give the potentials,
+$u = -(\chi + Hq) - \lambda$, with the multiplier $\lambda$ from the condition that the
+potentials sum to zero; the other multiplier is zero. The charges then solve
+$(I - XH)\,q = q_{\rm net}/N + X\chi$, where $H$ is the charge matrix of QEq and $X$
+holds the bond softness. This matrix is symmetric and positive definite in the inner
+product of $H$, with eigenvalues between 1 and about 75 for water, so conjugate gradient
+with $H$ as the preconditioner converges fast. Each iteration takes one product with $H$
+and one with $X$ (about 10 entries per row, against more than 400 in $H$ for water) and
+no other preconditioner, so {\tt cm\_solver\_pre\_comp\_type} has no effect on it. It
+stops when the residual of the whole linear system is below {\tt cm\_solver\_q\_err}
+times the norm of the right-hand side; {\tt cm\_solver\_max\_iters} is the number of
+iterations, and the solver column of the {\tt .log} file counts the products with $H$.
+Water with 6,540 atoms at $10^{-8}$ needs 47 products from a zero guess and 19 per step
+in a run, where GMRES with the Jacobi preconditioner needs 382 and 104 products with the
+whole matrix. Water with 78,480 atoms at $10^{-8}$ (steps 10 to 100 of
+{\tt water\_78480\_acks2.control}) on A100 GPUs, in ms per step, with the time of the
+charge solver in parentheses:
+\begin{center}
+\begin{tabular}{|l|c|c|c|} \hline
+  Charges, solver & Iterations per step & 1 GPU & 4 GPUs \\ \hline
+  ACKS2, conjugate gradient, potentials eliminated & 19.3 & 13.7 (8.2) & 8.0 (5.8) \\ \hline
+  ACKS2, GMRES, Jacobi & 136.5 & 68.9 (63.3) & 37.1 (35.1) \\ \hline
+  QEq, conjugate gradient, FSAI & 3.9 & 8.9 (2.8) & 4.3 (2.2) \\ \hline
+\end{tabular}
+\end{center}
+One iteration of QEq solves its two systems together. At $3\times10^{-7}$, the default
+tolerance of the GPU programs, conjugate gradient needs 12 iterations per step and one
+GPU 11.3~ms per step, 1.3 times as long as QEq; the total energy of the 100 steps stays
+within 0.01~kcal/mol of the run at $10^{-8}$.
 
-GMRES keeps {\tt cm\_solver\_restart}${}+1$ vectors of 16 bytes for each atom of a
-rank, ghost atoms included (with a cycle of 50, 64 MB per 78,480 atoms); BiCGStab
-keeps 6.
+GMRES with left preconditioning ({\tt cm\_solver\_type} 0 or 1) and BiCGStab (4) solve
+the whole system. For GMRES, {\tt cm\_solver\_restart} is the length of a cycle (at most
+400) and {\tt cm\_solver\_max\_iters} the number of cycles, as in the shared-memory
+code; for BiCGStab, {\tt cm\_solver\_max\_iters} is the number of iterations (two
+products with the matrix each); BiCGStab takes 1.5 to 1.6 times as long as GMRES. Both stop
+when the preconditioned residual is below {\tt cm\_solver\_q\_err} times the norm of the
+right-hand side, and the solver column of the {\tt .log} file counts the products with
+the matrix. Their preconditioner is none (0) or Jacobi (1), as described with
+{\tt cm\_solver\_pre\_comp\_type}; the GPU programs stop at the start with another
+choice, whatever the solver. The FSAI preconditioner of QEq is not used for ACKS2.
+
+The initial guess is extrapolated from the solutions of the last steps;
+{\tt cm\_init\_guess\_extrap1} sets the order (at most 3 in the GPU programs), and
+conjugate gradient takes the charges of the guess only. The order is limited by the
+solutions that the run has so far: a zero guess at the first step, then the last
+solution, a linear and a quadratic extrapolation (since version 3.7, also in the
+shared-memory code). Before, the zeros in the history made the guesses of steps 1 to 3
+worse than none: for water with 6,540 atoms, GMRES needed 435, 436 and 383 products
+there against 382 from a zero guess, and now needs 124, 143 and 73. {\tt cm\_q\_net}
+sets the net charge.
+
+Conjugate gradient keeps seven vectors of 8 bytes for each atom of a rank, ghost atoms
+included; GMRES keeps {\tt cm\_solver\_restart}${}+1$ vectors of 16 bytes (with a cycle
+of 50, 64 MB per 78,480 atoms), and BiCGStab 6. On one A100, water with 78,480 atoms
+takes 4,509 MiB with conjugate gradient, 4,653 MiB with GMRES(50) and 4,529 MiB with QEq.
 
 Test inputs: {\tt data/benchmarks/water/water\_6540\_acks2.control} and
-{\tt water\_78480\_acks2.control}; the same files run in {\tt puremd}, which gives the
-reference.
+{\tt water\_78480\_acks2.control} (conjugate gradient, $10^{-8}$); the same files run in
+{\tt puremd}, which gives the reference.
 
 \subsection{Lists and Precision}
 \label{sec:gpu_lists}

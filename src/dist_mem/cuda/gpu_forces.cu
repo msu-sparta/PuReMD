@@ -4949,6 +4949,10 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
                 && !(gpu_ghost_trim >= 2 && ghost_trim_pass == 1) ) {
             GPU_Compute_Charges( system, control, data,
                     workspace, out_control, mpi_data, control->gpu_streams[5] );
+        } else if ( charge_flag == FALSE && control->charge_method == ACKS2_CM ) {
+            /* version 3.7.3: ghost charges and potentials for the ACKS2 forces */
+            GPU_ACKS2_Ghosts( system, control, workspace, mpi_data,
+                    control->gpu_streams[5] );
         }
     
 #if defined(LOG_PERFORMANCE)

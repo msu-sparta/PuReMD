@@ -136,7 +136,7 @@ changes within it. The last commit of each step has a tag.
 
 | Version | Content |
 | --- | --- |
-| 3.7 | ACKS2 charge model on GPUs (GMRES or BiCGStab, Jacobi preconditioner); the Jacobi preconditioner of ACKS2 works again in the shared-memory code (about 28 times fewer solver iterations for water); `puremd-mpi` stops at the start with EE or ACKS2, which it does not implement |
+| 3.7 | ACKS2 charge model on GPUs; new ACKS2 solver for GPUs and CPUs, conjugate gradient with the potentials eliminated (`cm_solver_type 2`; water with 78,480 atoms on one A100: 13.7 ms per step against 68.9 with GMRES and 8.9 with QEq); the Jacobi preconditioner of ACKS2 works again in the shared-memory code (about 28 times fewer GMRES iterations for water); `puremd-mpi` stops at the start with EE or ACKS2, which it does not implement |
 | 3.6 | Less GPU memory: the GPU neighbor lists store no image offsets and, with `dist_otf 1`, no distances; each rank opens a context on its own GPU only |
 | 3.5 | NPT on GPUs: Berendsen barostat with an orthogonal box, isotropic and per direction; fix of the kinetic part of the pressure (NPT results of `puremd-mpi` change) |
 | 3.4 | Energy conserving ReaxFF variants behind the control keyword `reaxff_smooth` (tapers of 2019, functions of 2020) |

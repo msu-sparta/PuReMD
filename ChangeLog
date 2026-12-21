@@ -1,20 +1,45 @@
-3.7 (December 2026): ACKS2 on GPUs.
+3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on
   several GPUs. The X block of the linear system (bond softness of the pairs closer than
   the mean bond softness radius of the two atoms) is built on the GPU next to the QEq
   charge matrix. The solver keeps the charge and the potential of an atom together, so
   that their ghost entries go with the exchange of the QEq solver, and the two Lagrange
   multipliers on the host. As in the shared-memory code, the polarization energy adds
-  q u and the Coulomb energy adds -1/2 b_s (u_i - u_j)^2 with its forces. Solvers:
-  restarted GMRES (cm_solver_type 0 or 1) and BiCGStab (4); preconditioners: none (0)
-  and Jacobi (1). With ACKS2 the GPU programs use cm_q_net and cm_solver_restart.
-  Measured (A100, tolerance 1e-8): water_6540 from the structure, 100 steps, on 1 and 4
-  GPUs with either solver gives the energies of the shared-memory code to the printed
-  digits at every step. water_78480 on one A100: 68.9 ms per step with GMRES (136
-  products with the matrix per step) against 8.9 ms with QEq (3.9 iterations of the
-  FSAI-preconditioned solver); on four A100: 37.1 against 4.3 ms. BiCGStab took 1.5 to
-  1.6 times as long as GMRES. ACKS2 needs a stronger preconditioner than Jacobi to come
-  close to the cost of QEq.
+  q u and the Coulomb energy adds -1/2 b_s (u_i - u_j)^2 with its forces. Solvers: CG
+  with the potentials eliminated (cm_solver_type 2, the default of the GPU programs; see
+  the next item), restarted GMRES (0 or 1) and BiCGStab (4); preconditioners of GMRES
+  and BiCGStab: none (0) and Jacobi (1). With ACKS2 the GPU programs use cm_q_net and
+  cm_solver_restart. Measured (A100, tolerance 1e-8): water_6540 from the structure,
+  100 steps, on 1 and 4 GPUs with any of the three solvers gives the energies of the
+  shared-memory code to the printed digits at every step.
+- CG with the potentials eliminated for ACKS2 (shared memory and GPU, cm_solver_type 2).
+  The block of the ACKS2 system that couples the charges and the potentials is the
+  identity, so the potentials follow from the charges, u = -(chi + H q) - lambda, with
+  lambda from sum u = 0 and the other multiplier 0, and the charges solve
+  (I - X H) q = q_net / N + X chi. That matrix is symmetric positive definite in the H
+  inner product (eigenvalues 1 to about 75 for water), so CG with H as the
+  preconditioner solves it, with one product with H and one with X per iteration and
+  no other preconditioner. It stops when the residual of the whole system is below
+  cm_solver_q_err times the norm of the right-hand side; cm_solver_max_iters counts its
+  iterations. Before, cm_solver_type 2 ran CG on the whole ACKS2 matrix in the
+  shared-memory code, which is indefinite.
+  Measured, tolerance 1e-8: water_6540 from the structure, 100 steps: 19.2 products with
+  H per step after step 10 (47 from a zero guess), against 104 products with the whole
+  matrix for GMRES with the Jacobi preconditioner (382); the same energies to the printed
+  digits in the shared-memory code and on 1 and 4 A100. water_78480, ms per step (charge
+  solver): one A100 13.7 (8.2) with CG, 68.9 (63.3) with GMRES (136.5 products per step)
+  and 8.9 (2.8) with QEq (3.9 iterations of the FSAI-preconditioned solver); four A100
+  8.0 (5.8), 37.1 (35.1) and 4.3 (2.2). At tolerance 3e-7: 12 products per step, 11.3 ms
+  on one A100 (1.3 times QEq), total energy within 0.01 kcal/mol of the run at 1e-8.
+  GPU memory, water_78480 on one A100: 4509 MiB with CG, 4653 with GMRES(50), 4529 with
+  QEq. puremd-openmp, 4 threads: 0.037 s per step for the charges with CG against 0.121
+  with GMRES. BiCGStab took 1.5 to 1.6 times as long as GMRES on GPUs.
+- Initial guess of ACKS2 (shared memory and GPU): the order of the extrapolation is at
+  most what the solutions of the run so far allow (zero guess at the first step, then
+  the last solution, linear, quadratic, then cm_init_guess_extrap1). Before, the zeros in
+  the history made the guesses of steps 1 to 3 worse than none: for water_6540, GMRES
+  took 435, 436 and 383 products there (382 from a zero guess), and now 124, 143 and 73;
+  CG 51, 51 and 47, now 25, 28 and 20.
 - Jacobi preconditioner of ACKS2 (shared memory and GPU): the rows of the charges are
   divided by H_ii and those of the potentials by X_ii - 1/H_ii, which is negative and
   never zero. Turning the rows of the potentials around puts the eigenvalues of the
@@ -28,11 +53,17 @@
 - Fix: the ACKS2 energy of the shared-memory code left the ordinary Coulomb energy out
   of E_Ele and of the total (since September 2025: Coulomb_Energy_ACKS2 assigned its
   part instead of adding it). The forces were right.
+- Fixes, ACKS2 on several GPUs: with charge_freq > 1 the ghost atoms of the steps
+  without a charge solve now get the charges and potentials of their owners again
+  (before, after a new neighbor list the ACKS2 forces read potential 0 for them); and
+  a rank without ghost atoms now takes part in the exchanges of the ACKS2 solvers
+  (before, it skipped them alone and its neighbors waited). The same fix for the QEq
+  solver with the FSAI preconditioner on several GPUs, which hung in that case too.
 - puremd-mpi stops at the start with EE or ACKS2 (charge_method 1 or 2), whose solver
   parts are empty in this program; the README listed both for it.
 - Test inputs data/benchmarks/water/water_6540_acks2.control and
-  water_78480_acks2.control; manual: ACKS2 on GPUs and its preconditioner. README:
-  version 3.7.
+  water_78480_acks2.control (CG with the potentials eliminated, tolerance 1e-8); manual:
+  ACKS2 on GPUs, its solvers and its preconditioner. README: version 3.7.
 
 3.6 (December 2026): Less GPU memory.
 - Each rank sets its GPU right after the control file is read, before the first pinned

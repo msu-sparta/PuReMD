@@ -3,7 +3,7 @@
 
 AC_PREREQ([2.69])
 
-AC_INIT([PuReMD], [3.7.2], [ohearnku@msu.edu hma@msu.edu])
+AC_INIT([PuReMD], [3.7.3], [ohearnku@msu.edu hma@msu.edu])
 # Do not allow AC_PROG_CC to set CFLAGS (this line must be after AC_INIT but before AC_PROG_CC)
 save_CFLAGS="${CFLAGS}"
 : ${CFLAGS=""}

@@ -50,8 +50,9 @@ mpirun -np 4 ../../../bin/puremd-mpi-cuda water_78480.res ffield.water ../starte
 
 `water/water_6540_acks2.control` and `water/water_78480_acks2.control` run water with the ACKS2 charge model
 (force field `ffield_acks2.water`, from the structure in `water_6540.pdb` or `water_78480.geo`, NVE, 100
-steps, GMRES with the Jacobi preconditioner, tolerance 1e-8). The same files run in the shared-memory programs,
-which give the reference, and in the GPU programs (since version 3.7); `puremd-mpi` has QEq only:
+steps, conjugate gradient with the potentials eliminated, tolerance 1e-8). The same files run in the
+shared-memory programs, which give the reference, and in the GPU programs (since version 3.7); `puremd-mpi`
+has QEq only:
 
 ```
 cd data/benchmarks/water
@@ -59,8 +60,10 @@ cd data/benchmarks/water
 mpirun -np 1 ../../../bin/puremd-mpi-cuda water_6540.pdb ffield_acks2.water water_6540_acks2.control
 ```
 
-Reference for `water_6540_acks2` (shared memory, version 3.7): total energy -546,400.12 kcal/mol at step 0,
-about 100 solver iterations per step after the first few steps.
+Reference for `water_6540_acks2` (shared memory, version 3.7): total energy -546,400.12 kcal/mol at step 0
+and -546,436.68 kcal/mol at step 100; the solver column of the `.log` file shows 47 products with the charge
+matrix at step 0 and about 19 per step after step 10. With `cm_solver_type 0` (GMRES with the Jacobi
+preconditioner) the energies are the same and the solver needs about 104 products with the matrix per step.
 
 ### Notes
 
