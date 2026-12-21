@@ -43,7 +43,8 @@
  * the molecular, dipole and diffusion analyses are not called; restraints from PDB
  * CONECT lines are read but not applied; atoms are not repositioned; the net charge
  * is always 0; the GMRES solvers and the incomplete factorization preconditioners
- * do not exist here. */
+ * do not exist here. Exception: the ACKS2 solver of the GPU programs uses cm_q_net
+ * and cm_solver_restart (Warn_Unused_Control_Parameters leaves them out then). */
 static char const * const unused_params_all[] =
 {
     "periodic_boundaries", "reposition_atoms", "restrict_bonds", "cm_q_net",
@@ -138,14 +139,60 @@ static void Note_Unused_Parameter( control_params * const control, char const * 
 }
 
 
+/* removes the word name from the list */
+static void Drop_Unused_Parameter( char * const list, char const * const name )
+{
+    size_t len, n;
+    char *w, *next;
+
+    n = strlen( name );
+
+    for ( w = list; *w != '\0'; )
+    {
+        len = strcspn( w, " " );
+        if ( len == n && strncmp( w, name, n ) == 0 )
+        {
+            next = w + len;
+            while ( *next == ' ' )
+            {
+                ++next;
+            }
+            memmove( w, next, strlen( next ) + 1 );
+
+            len = strlen( list );
+            while ( len > 0 && list[len - 1] == ' ' )
+            {
+                list[--len] = '\0';
+            }
+            return;
+        }
+        w += len;
+        while ( *w == ' ' )
+        {
+            ++w;
+        }
+    }
+}
+
+
 /* One warning (first rank only) that lists the control file parameters that were
  * set but have no effect in this program; gpu is TRUE in the GPU programs. */
 void Warn_Unused_Control_Parameters( control_params const * const control,
         int my_rank, int gpu )
 {
-    char const * const all = control->unused_params[UNUSED_PARAMS_ALL];
+    char all[UNUSED_PARAMS_LEN];
     char const * const prog = control->unused_params[(gpu == TRUE)
         ? UNUSED_PARAMS_GPU : UNUSED_PARAMS_CPU];
+
+    memcpy( all, control->unused_params[UNUSED_PARAMS_ALL], UNUSED_PARAMS_LEN );
+    all[UNUSED_PARAMS_LEN - 1] = '\0';
+
+    /* the ACKS2 solver of the GPU programs (version 3.7) uses both */
+    if ( gpu == TRUE && control->charge_method == ACKS2_CM )
+    {
+        Drop_Unused_Parameter( all, "cm_q_net" );
+        Drop_Unused_Parameter( all, "cm_solver_restart" );
+    }
 
     if ( my_rank != MASTER_NODE || (all[0] == '\0' && prog[0] == '\0') )
     {

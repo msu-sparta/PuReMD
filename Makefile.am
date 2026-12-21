@@ -372,6 +372,8 @@ bin_puremd_mpi_cuda_SOURCES = src/dist_mem/allocate.c \
 			      src/dist_mem/valence_angles.c \
 			      src/dist_mem/valence_angles.h \
 			      src/dist_mem/vector.h \
+			      src/dist_mem/cuda/gpu_acks2.cu \
+			      src/dist_mem/cuda/gpu_acks2.h \
 			      src/dist_mem/cuda/gpu_allocate.cu \
 			      src/dist_mem/cuda/gpu_allocate.h \
 			      src/dist_mem/cuda/gpu_basic_comm.cu \
@@ -514,6 +516,8 @@ bin_puremd_mpi_hip_SOURCES = src/dist_mem/allocate.c \
 			     src/dist_mem/valence_angles.c \
 			     src/dist_mem/valence_angles.h \
 			     src/dist_mem/vector.h \
+			     src/dist_mem/hip/gpu_acks2.cu \
+			     src/dist_mem/hip/gpu_acks2.h \
 			     src/dist_mem/hip/gpu_allocate.cu \
 			     src/dist_mem/hip/gpu_allocate.h \
 			     src/dist_mem/hip/gpu_basic_comm.cu \

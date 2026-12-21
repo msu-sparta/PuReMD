@@ -46,6 +46,22 @@ cd data/benchmarks/water
 mpirun -np 4 ../../../bin/puremd-mpi-cuda water_78480.res ffield.water ../starter_gpu.control
 ```
 
+### ACKS2 test inputs
+
+`water/water_6540_acks2.control` and `water/water_78480_acks2.control` run water with the ACKS2 charge model
+(force field `ffield_acks2.water`, from the structure in `water_6540.pdb` or `water_78480.geo`, NVE, 100
+steps, GMRES with the Jacobi preconditioner, tolerance 1e-8). The same files run in the shared-memory programs,
+which give the reference, and in the GPU programs (since version 3.7); `puremd-mpi` has QEq only:
+
+```
+cd data/benchmarks/water
+../../../bin/puremd water_6540.pdb ffield_acks2.water water_6540_acks2.control
+mpirun -np 1 ../../../bin/puremd-mpi-cuda water_6540.pdb ffield_acks2.water water_6540_acks2.control
+```
+
+Reference for `water_6540_acks2` (shared memory, version 3.7): total energy -546,400.12 kcal/mol at step 0,
+about 100 solver iterations per step after the first few steps.
+
 ### Notes
 
 - Reference for `water_78480` at the first step (300000): total energy -6,658,212 kcal/mol, potential energy

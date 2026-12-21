@@ -1079,6 +1079,18 @@ static void Dual_Sparse_MatVec( const reax_system * const system,
 }
 
 
+/* ACKS2 (gpu_acks2.cu): the ghost entries of an rvec2 vector from their owners, as for
+ * the vectors of the dual QEq solver (nothing on one rank when the matrix columns point at
+ * native atoms) */
+void GPU_Dist_Rvec2( reax_system const * const system, control_params const * const control,
+        storage * const workspace, mpi_datatypes * const mpi_data, rvec2 * const x,
+        hipStream_t s )
+{
+    Dual_Sparse_MatVec_Comm_Part1( system, workspace, mpi_data, x, system->N,
+            RVEC2_PTR_TYPE, mpi_data->mpi_rvec2, control->gpu_block_size, s );
+}
+
+
 /* Communications for sparse matrix-dense vector multiplication Ax = b
  *
  * system:

@@ -21,6 +21,7 @@
 
 #include "gpu_nonbonded.h"
 
+#include "gpu_acks2.h"
 #include "gpu_helpers.h"
 #include "gpu_list.h"
 #if !defined(GPU_ATOMIC_EV)
@@ -107,10 +108,14 @@ static vdw_pp *d_vdw_pp = NULL;
 #define VDWF_MAX_WARPS (8)
 
 
+/* acks2: ACKS2 charge model, which adds the coupling q u of the charge with the potential
+ * of the kinetic energy term (in t[0] of the atom record, gpu_acks2.cu) */
 GPU_GLOBAL void k_compute_polarization_energy( reax_atom const * const my_atoms, 
-        single_body_parameters const * const sbp, int n, real * const e_pol_g, real scale )
+        single_body_parameters const * const sbp, int n, real * const e_pol_g, real scale,
+        int acks2 )
 {
     int i, type_i;
+    real e;
 
     i = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -120,12 +125,15 @@ GPU_GLOBAL void k_compute_polarization_energy( reax_atom const * const my_atoms,
 
     type_i = my_atoms[i].type;
 
+    e = sbp[type_i].chi * my_atoms[i].q + (sbp[type_i].eta / 2.0) * SQR(my_atoms[i].q);
+    if ( acks2 == TRUE ) {
+        e += my_atoms[i].q * my_atoms[i].t[0];
+    }
+
 #if defined(GPU_ATOMIC_EV)
-    atomicAdd( (double *) e_pol_g, (double) (scale * KCALpMOL_to_EV * (sbp[type_i].chi
-                    * my_atoms[i].q + (sbp[type_i].eta / 2.0) * SQR(my_atoms[i].q))) );
+    atomicAdd( (double *) e_pol_g, (double) (scale * KCALpMOL_to_EV * e) );
 #else
-    e_pol_g[i] = scale * KCALpMOL_to_EV * (sbp[type_i].chi * my_atoms[i].q
-            + (sbp[type_i].eta / 2.0) * SQR(my_atoms[i].q));
+    e_pol_g[i] = scale * KCALpMOL_to_EV * e;
 #endif
 }
 
@@ -1551,7 +1559,8 @@ static void GPU_Compute_Polarization_Energy( reax_system const * const system,
           spad,
 #endif
           /* smooth variants: the energy that the dynamics conserve (smooth.h) */
-          (control->reaxff_smooth > 0) ? SMOOTH_EPOL_SCALE : 1.0 );
+          (control->reaxff_smooth > 0) ? SMOOTH_EPOL_SCALE : 1.0,
+          (control->charge_method == ACKS2_CM) ? TRUE : FALSE );
     cudaCheckError( );
 
 #if !defined(GPU_ATOMIC_EV)
@@ -1935,6 +1944,25 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
             );
     }
     cudaCheckError( );
+
+    /* version 3.7: ACKS2 kinetic energy term, after the Coulomb kernel on the same stream */
+    if ( control->charge_method == ACKS2_CM ) {
+        GPU_ACKS2_Forces( system, control,
+#if defined(GPU_STREAM_SINGLE_ACCUM)
+                workspace->d_workspace->f,
+#else
+                workspace->d_workspace->f_vdw_clmb,
+#endif
+                gpu_f_vdw_clmb_soa,
+#if defined(GPU_ATOMIC_EV)
+                &data->d_my_en[E_ELE],
+#elif defined(FUSED_VDW_COULOMB)
+                &spad[system->n],
+#else
+                spad,
+#endif
+                update_energy, control->gpu_streams[5] );
+    }
 
 #if !defined(GPU_ATOMIC_EV)
     if ( update_energy == TRUE ) {

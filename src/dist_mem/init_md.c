@@ -780,6 +780,18 @@ void Initialize( reax_system * const system, control_params * const control,
         reax_list ** const lists, output_controls * const out_control,
         mpi_datatypes * const mpi_data )
 {
+    /* EE and ACKS2 are not implemented in this program (their solver parts are
+     * empty; version 3.7): they run in the shared memory programs, ACKS2 also in
+     * the GPU programs */
+    if ( control->charge_method != QEQ_CM )
+    {
+        if ( system->my_rank == MASTER_NODE )
+        {
+            fprintf( stderr, "[ERROR] puremd-mpi computes charges with QEq only (charge_method 0); EE and ACKS2 run in puremd and puremd-openmp, ACKS2 also in puremd-mpi-cuda and puremd-mpi-hip. Terminating...\n" );
+        }
+        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+    }
+
 #if defined(_OPENMP)
     #pragma omp parallel default(none) shared(control)
     {

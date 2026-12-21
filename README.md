@@ -38,7 +38,7 @@ What each code supports:
 
 | | Shared memory (`puremd`, `puremd-openmp`) | Distributed memory, CPU (`puremd-mpi`) | Distributed memory, GPU (`puremd-mpi-cuda`, `puremd-mpi-hip`) |
 | --- | --- | --- | --- |
-| Charge models | QEq, EE, ACKS2 | QEq, EE, ACKS2 | QEq |
+| Charge models | QEq, EE, ACKS2 | QEq | QEq, ACKS2 |
 | Ensembles | NVE, NVT (Berendsen, Nose-Hoover), NPT | NVE, NVT (Berendsen, Nose-Hoover), NPT (Berendsen, isotropic and per direction) | NVE, NVT (Berendsen, Nose-Hoover), NPT (Berendsen, isotropic and per direction) |
 
 QEq is charge equilibration, EE electronegativity equalization, and ACKS2 the
@@ -136,6 +136,7 @@ changes within it. The last commit of each step has a tag.
 
 | Version | Content |
 | --- | --- |
+| 3.7 | ACKS2 charge model on GPUs (GMRES or BiCGStab, Jacobi preconditioner); the Jacobi preconditioner of ACKS2 works again in the shared-memory code (about 28 times fewer solver iterations for water); `puremd-mpi` stops at the start with EE or ACKS2, which it does not implement |
 | 3.6 | Less GPU memory: the GPU neighbor lists store no image offsets and, with `dist_otf 1`, no distances; each rank opens a context on its own GPU only |
 | 3.5 | NPT on GPUs: Berendsen barostat with an orthogonal box, isotropic and per direction; fix of the kinetic part of the pressure (NPT results of `puremd-mpi` change) |
 | 3.4 | Energy conserving ReaxFF variants behind the control keyword `reaxff_smooth` (tapers of 2019, functions of 2020) |

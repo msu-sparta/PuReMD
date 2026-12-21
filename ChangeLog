@@ -1,3 +1,39 @@
+3.7 (December 2026): ACKS2 on GPUs.
+- The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on
+  several GPUs. The X block of the linear system (bond softness of the pairs closer than
+  the mean bond softness radius of the two atoms) is built on the GPU next to the QEq
+  charge matrix. The solver keeps the charge and the potential of an atom together, so
+  that their ghost entries go with the exchange of the QEq solver, and the two Lagrange
+  multipliers on the host. As in the shared-memory code, the polarization energy adds
+  q u and the Coulomb energy adds -1/2 b_s (u_i - u_j)^2 with its forces. Solvers:
+  restarted GMRES (cm_solver_type 0 or 1) and BiCGStab (4); preconditioners: none (0)
+  and Jacobi (1). With ACKS2 the GPU programs use cm_q_net and cm_solver_restart.
+  Measured (A100, tolerance 1e-8): water_6540 from the structure, 100 steps, on 1 and 4
+  GPUs with either solver gives the energies of the shared-memory code to the printed
+  digits at every step. water_78480 on one A100: 68.9 ms per step with GMRES (136
+  products with the matrix per step) against 8.9 ms with QEq (3.9 iterations of the
+  FSAI-preconditioned solver); on four A100: 37.1 against 4.3 ms. BiCGStab took 1.5 to
+  1.6 times as long as GMRES. ACKS2 needs a stronger preconditioner than Jacobi to come
+  close to the cost of QEq.
+- Jacobi preconditioner of ACKS2 (shared memory and GPU): the rows of the charges are
+  divided by H_ii and those of the potentials by X_ii - 1/H_ii, which is negative and
+  never zero. Turning the rows of the potentials around puts the eigenvalues of the
+  preconditioned matrix on one side of zero. Before, the shared-memory code left the
+  rows of the potentials unscaled (since September 2022), and from version 2.0 on it
+  scaled no row at all: the rows of the charges read the padding added to the matrix
+  rows in September 2025 instead of the diagonal. Water, 6,540 atoms, tolerance 1e-8,
+  50 steps: 2,870 -> 103 GMRES iterations per step, 330 -> 15 s in the charge solver,
+  the same energies. The paper of O'Hearn, Alperen and Aktulga (SIAM J. Sci. Comput.
+  42 (2020) C1) used this scaling (126 to 216 iterations per step for water_78480).
+- Fix: the ACKS2 energy of the shared-memory code left the ordinary Coulomb energy out
+  of E_Ele and of the total (since September 2025: Coulomb_Energy_ACKS2 assigned its
+  part instead of adding it). The forces were right.
+- puremd-mpi stops at the start with EE or ACKS2 (charge_method 1 or 2), whose solver
+  parts are empty in this program; the README listed both for it.
+- Test inputs data/benchmarks/water/water_6540_acks2.control and
+  water_78480_acks2.control; manual: ACKS2 on GPUs and its preconditioner. README:
+  version 3.7.
+
 3.6 (December 2026): Less GPU memory.
 - Each rank sets its GPU right after the control file is read, before the first pinned
   host allocation. Before, every rank also opened a context of about 0.4 GB on the first

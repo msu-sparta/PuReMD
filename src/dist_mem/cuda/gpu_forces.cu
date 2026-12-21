@@ -1,6 +1,7 @@
 
 #include "gpu_forces.h"
 
+#include "gpu_acks2.h"
 #include "gpu_allocate.h"
 
 #include "gpu_bonds.h"
@@ -3877,7 +3878,7 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
          * neighbor rebuild (the atoms are reordered there), and every fsai_every
          * steps if that is positive (control keywords qeq_fsai, fsai_rcut, fsai_k,
          * fsai_every) */
-        gpu_fsai_on = (control->qeq_fsai > 0) ? 1 : 0;
+        gpu_fsai_on = (control->qeq_fsai > 0 && control->charge_method == QEQ_CM) ? 1 : 0;
         gpu_fsai_K = (control->fsai_k < 2) ? 2
             : ((control->fsai_k > FSAI_KMAX) ? FSAI_KMAX : control->fsai_k);
         if ( gpu_fsai_on == 1 && workspace->d_workspace->H.format == SYM_FULL_MATRIX
@@ -3962,6 +3963,11 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
             }
         }
 
+        /* version 3.7: the X block of ACKS2 on the same stream */
+        if ( control->charge_method == ACKS2_CM ) {
+            GPU_ACKS2_Build_X( system, control, lists[FAR_NBRS], control->gpu_streams[5] );
+        }
+
 #if defined(LOG_PERFORMANCE)
         cudaEventRecord( control->gpu_time_events[TE_INIT_CM_STOP], control->gpu_streams[5] );
 #endif
@@ -4013,6 +4019,11 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
     cudaStreamSynchronize( control->gpu_streams[5] );
     cudaStreamSynchronize( control->gpu_streams[1] );
     cudaStreamSynchronize( control->gpu_streams[2] );
+
+    /* ACKS2: rows of the X block that did not fit are built again */
+    if ( control->charge_method == ACKS2_CM && cm_done == FALSE ) {
+        GPU_ACKS2_Check_X( system, control, control->gpu_streams[5] );
+    }
 
     workspace->realloc[RE_CM] = realloc_flags_pinned[0];
     workspace->realloc[RE_BONDS] = realloc_flags_pinned[1];

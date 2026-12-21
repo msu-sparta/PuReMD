@@ -1,0 +1,38 @@
+! PuReMD test of the ACKS2 charge model: water, 78,480 atoms (water_78480.geo), force field
+! ffield_acks2.water, NVE from the structure (no velocities), 100 steps. The system of the
+! ACKS2 solver study of O'Hearn, Alperen and Aktulga, SIAM J. Sci. Comput. 42 (2020) C1.
+! The same file serves the shared-memory programs (puremd, puremd-openmp), which give the
+! reference, and the GPU programs (puremd-mpi-cuda, puremd-mpi-hip); puremd-mpi has QEq only.
+! Run in this folder:
+!   ../../../bin/puremd water_78480.geo ffield_acks2.water water_78480_acks2.control
+!   mpirun -np 4 ../../../bin/puremd-mpi-cuda water_78480.geo ffield_acks2.water water_78480_acks2.control
+
+! ---- Run ----
+simulation_name          water_78480_acks2
+ensemble_type            0                  ! NVE
+nsteps                   100
+dt                       0.25               ! fs
+geo_format               0                  ! custom (.geo)
+temp_init                0.0                ! K, no initial velocities
+
+! ---- Charges: ACKS2 ----
+charge_method            2                  ! ACKS2 (0: QEq)
+cm_q_net                 0.0                ! net charge
+cm_solver_type           0                  ! GMRES (4: BiCGStab)
+cm_solver_restart        50                 ! length of a GMRES cycle
+cm_solver_max_iters      200                ! GMRES cycles (BiCGStab: iterations)
+cm_solver_q_err          1e-8
+cm_solver_pre_comp_type  1                  ! Jacobi
+cm_init_guess_extrap1    3                  ! cubic extrapolation of the initial guess
+
+! ---- Output ----
+energy_update_freq       5
+write_freq               0                  ! no trajectory
+restart_freq             0                  ! no restart files
+
+! ---- Neighbor lists and ReaxFF cutoffs ----
+vlist_buffer             2.0                ! Angstrom
+reneighbor               20                 ! shared-memory code; the GPU programs rebuild on displacement
+nbrhood_cutoff           5.0                ! Angstrom
+thb_cutoff               0.001
+hbond_cutoff             7.50               ! Angstrom

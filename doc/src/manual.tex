@@ -613,6 +613,21 @@ Cholesky with dual thresholding (2), incomplete LU with thresholding (3),
 incomplete LU with thresholding and pivoting (4), incomplete LU computed in an
 iterative fashion (5), and sparse approximate inverse (6).
 
+For ACKS2, the Jacobi preconditioner (1) divides the rows of the charges by the
+diagonal entries $H_{ii}$ of the charge matrix and the rows of the potentials by
+$X_{ii} - 1/H_{ii}$, the diagonal of the Schur complement $X - H^{-1}$ with $H^{-1}$
+replaced by its diagonal; the two rows of the Lagrange multipliers are left as they
+are. $X_{ii}$ is negative, so this turns the rows of the potentials around, and the
+eigenvalues of the preconditioned matrix lie on one side of zero, which GMRES needs:
+for water (6,540 atoms, $10^{-8}$) GMRES(50) needs 378 iterations from a zero guess
+instead of 4,624 with the rows of the charges scaled only and 7,147 with no scaling,
+and about 100 per step in a run. This is the Jacobi preconditioner of
+O'Hearn, Alperen and Aktulga (SIAM J. Sci. Comput. 42 (2020) C1), made safe for an
+atom without entries in $X$. Before version 3.7, the shared-memory code left the rows
+of the potentials unscaled (since September 2022), and from version 2.0 on (September
+2025) it scaled no row at all, because the rows of the charges read padding of the
+matrix instead of the diagonal.
+
 {\tt cm\_solver\_pre\_comp\_refactor} sets the number of simulation steps
 after which to recompute the preconditioner.
 
@@ -664,7 +679,11 @@ Notes:
   \item The shared-memory code has the solvers 0 to 4 and all preconditioners.
   \item The distributed-memory code has the solvers 2 to 6 and the
     preconditioners 0, 1 and 6. Another choice stops the run with a message.
-  \item The GPU programs have the charge equilibration method (0) only.
+  \item The GPU programs have charge equilibration (0) and, since version 3.7,
+    ACKS2 (2) with the solvers 0, 1 (the same GMRES) and 4 and the preconditioners 0
+    and 1 (Section~\ref{sec:gpu_acks2}). {\tt puremd-mpi} has charge
+    equilibration only and stops at the start with another charge method; EE and
+    ACKS2 run in the shared-memory programs.
   \item In the GPU programs, option 1 of {\tt cm\_solver\_pre\_comp\_type} uses a
     stronger preconditioner instead of the diagonal one by default, see
     {\tt qeq\_fsai} in Section~\ref{sec:gpu}.
@@ -962,6 +981,45 @@ again when the neighbor lists are built, and also every {\tt fsai\_every} steps 
 that is positive.
 
 Defaults: 1, 4.5, 32, 0
+
+\subsubsection{ACKS2 on GPUs}
+\label{sec:gpu_acks2}
+
+\begin{verbatim}
+  charge_method            2
+  cm_solver_type           0
+  cm_solver_restart        50
+  cm_solver_max_iters      200
+  cm_solver_q_err          1e-8
+  cm_solver_pre_comp_type  1
+  cm_init_guess_extrap1    3
+\end{verbatim}
+Since version 3.7 the GPU programs compute ACKS2 charges ({\tt charge\_method 2}), on
+one and on several GPUs. The force field needs the ACKS2 parameters: the bond softness
+(general parameter 35) and the bond softness radius of each element (third line of the
+atom block, seventh value), as in {\tt data/benchmarks/water/ffield\_acks2.water}. The
+linear system has $2N+2$ unknowns: the charges, the potentials of the kinetic energy
+term, and two Lagrange multipliers.
+
+The solver is restarted GMRES with left preconditioning ({\tt cm\_solver\_type} 0 or 1)
+or BiCGStab (4). For GMRES, {\tt cm\_solver\_restart} is the length of a cycle (at
+most 400) and {\tt cm\_solver\_max\_iters} the number of cycles, as in the
+shared-memory code; for BiCGStab, {\tt cm\_solver\_max\_iters} is the number of
+iterations (two products with the matrix each). Both stop when the preconditioned
+residual is below {\tt cm\_solver\_q\_err} times the norm of the right-hand side.
+The preconditioner is none (0) or Jacobi (1), as described with
+{\tt cm\_solver\_pre\_comp\_type}; the FSAI preconditioner of QEq is not used for
+ACKS2. The initial guess is extrapolated from the last solutions with the order of
+{\tt cm\_init\_guess\_extrap1} (at most 3). {\tt cm\_q\_net} sets the net charge.
+In the {\tt .log} file, the solver column counts the products with the matrix.
+
+GMRES keeps {\tt cm\_solver\_restart}${}+1$ vectors of 16 bytes for each atom of a
+rank, ghost atoms included (with a cycle of 50, 64 MB per 78,480 atoms); BiCGStab
+keeps 6.
+
+Test inputs: {\tt data/benchmarks/water/water\_6540\_acks2.control} and
+{\tt water\_78480\_acks2.control}; the same files run in {\tt puremd}, which gives the
+reference.
 
 \subsection{Lists and Precision}
 \label{sec:gpu_lists}

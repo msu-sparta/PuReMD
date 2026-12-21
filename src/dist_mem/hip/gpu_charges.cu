@@ -21,6 +21,7 @@
 
 #include "gpu_charges.h"
 
+#include "gpu_acks2.h"
 #include "gpu_allocate.h"
 #include "gpu_copy.h"
 #include "gpu_reduction.h"
@@ -1151,13 +1152,13 @@ void EE( reax_system const * const system, control_params const * const control,
 }
 
 
+/* version 3.7: ACKS2 on GPUs (gpu_acks2.cu) */
 void ACKS2( reax_system const * const system, control_params const * const control,
         simulation_data * const data, storage * const workspace,
         output_controls const * const out_control,
         mpi_datatypes * const mpi_data, hipStream_t s )
 {
-    fprintf( stderr, "[ERROR] Unsupported charge model (ACKS2). Terminating...\n" );
-    MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+    GPU_ACKS2( system, control, data, workspace, mpi_data, s );
 }
 
 
