@@ -30,6 +30,27 @@
 
 #include <limits.h>
 #include <errno.h>
+#include <strings.h>
+
+
+/* TRUE for an element that the force field marks as the hydrogen atom of hydrogen bonds
+ * (the same test as in the force routines and in the restart files), FALSE otherwise */
+static int Is_Hydrogen( reax_interaction const * const reax_param,
+        char const * const element )
+{
+    int i;
+
+    for ( i = 0; i < reax_param->num_atom_types; ++i )
+    {
+        if ( strncasecmp( reax_param->sbp[i].name, element,
+                    sizeof(reax_param->sbp[i].name) ) == 0 )
+        {
+            return reax_param->sbp[i].p_hbond == H_ATOM ? TRUE : FALSE;
+        }
+    }
+
+    return FALSE;
+}
 
 
 /********************* geo format routines ******************/
@@ -135,8 +156,7 @@ void Read_Geo_File( const char * const geo_file, reax_system * const system,
                 &serial, element, name, &x[0], &x[1], &x[2] );
         element[2] = '\0';
 
-        if ( strncmp( "H\0", element, 2 ) == 0
-                || strncmp( "h\0", element, 2 ) == 0 )
+        if ( Is_Hydrogen( &system->reax_param, element ) == TRUE )
         {
             ++(system->total_H_atoms);
         }
@@ -462,8 +482,7 @@ void Read_PDB_File( const char * const pdb_file, reax_system * const system,
 
             Trim_Spaces( element, sizeof(element) );
 
-            if ( strncmp( "H\0", element, 2 ) == 0
-                    || strncmp( "h\0", element, 2 ) == 0 )
+            if ( Is_Hydrogen( &system->reax_param, element ) == TRUE )
             {
                 ++(system->total_H_atoms);
             }
@@ -855,8 +874,7 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
 
             Trim_Spaces( element, sizeof(element) );
 
-            if ( strncmp( "H\0", element, 2 ) == 0
-                    || strncmp( "h\0", element, 2 ) == 0 )
+            if ( Is_Hydrogen( &system->reax_param, element ) == TRUE )
             {
                 ++(system->total_H_atoms);
             }

@@ -137,6 +137,16 @@ void Write_Binary_Restart_File( reax_system *system, control_params *control,
 }
 
 
+/* Order of the atom lines of an ASCII restart file: by atom number (first field) */
+static int Compare_Restart_Lines( const void * const a, const void * const b )
+{
+    const long i = strtol( (char const *) a, NULL, 10 );
+    const long j = strtol( (char const *) b, NULL, 10 );
+
+    return (i > j) - (i < j);
+}
+
+
 void Write_Restart_File( reax_system *system, control_params *control,
         simulation_data *data, output_controls *out_control,
         mpi_datatypes *mpi_data )
@@ -226,6 +236,13 @@ void Write_Restart_File( reax_system *system, control_params *control,
     /* master node dumps out the restart file */
     if ( me == MASTER_NODE )
     {
+        /* the charge constraints refer to atom numbers in this code, and to the order of
+         * the atoms in the file in the shared memory code: make the two the same */
+        if ( num > 0 )
+        {
+            qsort( buffer, system->bigN, RESTART_LINE_LEN, Compare_Restart_Lines );
+        }
+
         fprintf( fres, "%s", buffer );
 
         /* charge constraints (optional last part of the file) */

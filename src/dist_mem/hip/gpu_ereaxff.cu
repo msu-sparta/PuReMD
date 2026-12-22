@@ -517,7 +517,8 @@ GPU_GLOBAL void k_ereaxff_chain( vdw_atom const * const pk,
  * and the forces from this energy and from the shares
  *
  * An atom of this rank computes the pairs with all electrons and holes, and an electron of
- * this rank the pairs with all other electrons (its own force and half of the energy). */
+ * this rank the pairs with all other electrons (half of the energy and of the forces on both,
+ * as the virial needs the force on the ghost at the position of the ghost). */
 GPU_GLOBAL void k_ereaxff_forces( vdw_atom const * const pk,
         single_body_parameters const * const sbp, reax_list far_nbr_list, int n,
         int const * const cand, int const * const cand_end, el_params p,
@@ -593,11 +594,13 @@ GPU_GLOBAL void k_ereaxff_forces( vdw_atom const * const pk,
 
         if ( CEel != 0.0 )
         {
-            rvec_ScaledAdd( f_i, -1.0 * CEel / r, dvec );
-            if ( is_atom == TRUE )
+            if ( is_atom == FALSE )
             {
-                atomic_rvecScaledAdd( f[j], CEel / r, dvec );
+                CEel *= 0.5;
             }
+
+            rvec_ScaledAdd( f_i, -1.0 * CEel / r, dvec );
+            atomic_rvecScaledAdd( f[j], CEel / r, dvec );
         }
     }
 

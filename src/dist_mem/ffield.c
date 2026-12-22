@@ -698,8 +698,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
 
             ++(reax->sbp[k].thbp_cnt_j);
             ++(reax->tbp[j * __N + k].thbp_cnt_ij);
-
-            ++(reax->tbp[m * __N + j].thbp_cnt_ij);
+            ++(reax->tbp[m * __N + k].thbp_cnt_ij);
         }
     }
 
@@ -756,6 +755,31 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
         index1 = j * __N * __N * __N + k * __N * __N + m * __N + n;
         index2 = n * __N * __N * __N + m * __N * __N + k * __N + j;
 
+        /* a torsion needs the angles around both central atoms in the 3-body list,
+         * also when the force field has no angle for some of these atom types */
+        if ( k < reax->num_atom_types && m < reax->num_atom_types
+                && (atof(tmp[4]) != 0.0 || atof(tmp[5]) != 0.0
+                    || atof(tmp[6]) != 0.0 || atof(tmp[8]) != 0.0) )
+        {
+            ++(reax->sbp[k].thbp_cnt_j);
+            ++(reax->sbp[m].thbp_cnt_j);
+            ++(reax->tbp[m * __N + k].thbp_cnt_ij);
+            ++(reax->tbp[k * __N + m].thbp_cnt_ij);
+
+            for ( p = 0; p < reax->num_atom_types; p++ )
+            {
+                /* the entry 0-X-Y-0 is for all types of the end atoms */
+                if ( p == j || j < 0 || n < 0 )
+                {
+                    ++(reax->tbp[p * __N + k].thbp_cnt_ij);
+                }
+                if ( p == n || j < 0 || n < 0 )
+                {
+                    ++(reax->tbp[p * __N + m].thbp_cnt_ij);
+                }
+            }
+        }
+
         /* this means the entry is not in compact form */
         if ( j >= 0 && n >= 0 )
         {
@@ -795,7 +819,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
                 ++(reax->thbp[j * __N * __N + k * __N + m].fbp_cnt_ijk);
 
                 ++(reax->sbp[m].fbp_cnt_j);
-                ++(reax->tbp[m * __N + n].fbp_cnt_jk);
+                ++(reax->tbp[m * __N + k].fbp_cnt_jk);
                 ++(reax->thbp[n * __N * __N + m * __N + k].fbp_cnt_ijk);
             }
         }

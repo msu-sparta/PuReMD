@@ -1250,7 +1250,8 @@ struct two_body_parameters
     /**/
     real ovc;
     /* count of the number of three body parameters for these atom types where
-     * atom i is an end atom and atom j is a center atom in an i-j-k interaction */
+     * atom i is an end atom and atom j is a center atom in an i-j-k interaction, and
+     * of the four body parameters whose torsions contain such an angle */
     int thbp_cnt_ij;
     /* count of the number of four body parameters for these atom types where
      * atoms j and k are central atoms in an i-j-k-l interaction */
