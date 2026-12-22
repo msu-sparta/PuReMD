@@ -19,6 +19,12 @@
   cm_init_guess_extrap1 with eReaxFF and ACKS2), several groups start from the last
   multipliers. Measured: AlN slab with 73,728 particles, ACKS2 with electrons, 70 -> 21 ms
   per step on one A100 and 42 -> 15 ms on one MI300A.
+- 3.8.4: ACKS2 on several GPUs with one exchange for each product with H (half the
+  exchanges of 3.8.3): native atoms first in the rows of H, cheaper rows of the ghost
+  atoms, tight list of the charge matrix rebuilt before its next use when it is out of
+  date. Measured, total time per step against 3.8.3: slab on 4 GPUs -20 % (A100) and
+  -16 % (MI300A), water_78480 with ACKS2 on 4 GPUs -9 % and -5 %; ACKS2 without
+  electrons and more than 200,000 atoms per GPU keeps the settings of 3.8.3.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on

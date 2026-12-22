@@ -4,6 +4,7 @@
 #include <math.h>
 #include "gpu_copy.h"
 
+#include "gpu_acks2.h"
 #include "gpu_utils.h"
 
 #include "../list.h"
@@ -531,6 +532,9 @@ static int halo_direct_ok = FALSE;
 static int *halo_node_of = NULL;
 /* all ranks of the job on one node and exchanging through shared memory */
 static int hd_chain_ok = FALSE;
+int *gpu_halo_first = NULL;
+int gpu_halo_first_ok = FALSE;
+static int hs_ok = FALSE;
 /* number of ghost region setups so far */
 static int halo_setup_epoch = 0;
 static void Halo_Direct_Setup( reax_system const * const system,
@@ -560,6 +564,7 @@ static int halo_ca_dim[3] = { 0, 0, 0 };
 #define HALO_KIND_REAL (0)
 #define HALO_KIND_RVEC2 (1)
 #define HALO_KIND_POS (2)
+#define HALO_KIND_SUMS (3)
 
 
 /*****************************************************************************
@@ -704,6 +709,7 @@ static int ha_steps = 0, ha_win_step0 = 0;
 static int ha_wait_steps = 0;
 static int ha_queue = 0;
 static int ha_queue_used = FALSE;
+static int ha_queue_try = TRUE;
 static int ha_setups = 0, ha_tsetups = 0;
 static double ha_tsetup = 0.0;
 static int ha_rank = 0;
@@ -1223,7 +1229,7 @@ static void Halo_Auto_Paths( int const * const m, int nm )
         }
         nq = 0;
         qs[nq++] = 0;
-        if ( ha_one_node == TRUE && ha_fix[HA_Q] != 0 )
+        if ( ha_one_node == TRUE && ha_queue_try == TRUE && ha_fix[HA_Q] != 0 )
         {
             qs[nq++] = 1;
         }
@@ -1622,8 +1628,12 @@ static void Halo_Auto_Setup( reax_system const * const system,
             : ((ha_dev_on == TRUE) ? ((ha_dev_off == TRUE && fl[2] == 1) ? 2 : 1) : 0);
         start[HA_DIR] = (ha_fix[HA_DIR] >= 0) ? ha_fix[HA_DIR] : 1;
         start[HA_SHM] = (ha_fix[HA_SHM] >= 0) ? ha_fix[HA_SHM] : fl[2];
-        start[HA_WAIT] = (ha_fix[HA_WAIT] >= 0) ? ha_fix[HA_WAIT] : (fl[2] & fl[3]);
-        start[HA_Q] = (ha_fix[HA_Q] >= 0) ? ha_fix[HA_Q] : (fl[2] & fl[3]);
+        ha_queue_try = (control->charge_method == QEQ_CM) ? TRUE : FALSE;
+        start[HA_WAIT] = (ha_fix[HA_WAIT] >= 0) ? ha_fix[HA_WAIT]
+            : ((control->charge_method == ACKS2_CM
+                        && GPU_ACKS2_Large_Domains( system, control ) == FALSE) ? 0 : (fl[2] & fl[3]));
+        start[HA_Q] = (ha_fix[HA_Q] >= 0) ? ha_fix[HA_Q]
+            : ((ha_queue_try == TRUE) ? (fl[2] & fl[3]) : 0);
         if ( start[HA_DIR] == 0 )
         {
             start[HA_SHM] = 0;
@@ -2150,6 +2160,8 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
     gpu_halo_ok = FALSE;
     halo_direct_ok = FALSE;
     hd_chain_ok = FALSE;
+    gpu_halo_first_ok = FALSE;
+    hs_ok = FALSE;
     ++halo_setup_epoch;
 
     if ( halo_enabled < 0 )
@@ -2613,6 +2625,27 @@ static int hd_seq[HD_NFL];
 static hipStream_t hd_stream[HD_NFL];
 static int hd_stream_set[HD_NFL] = { FALSE, FALSE, FALSE, FALSE };
 
+struct hd_lists
+{
+    int const *soff, *roff, *poff;
+    int const *sidx;
+};
+
+static int *hd_own = NULL;
+static size_t hd_own_size = 0;
+static int *hd_first = NULL;
+static size_t hd_first_size = 0;
+static size_t gpu_halo_first_size = 0;
+
+static int hs_soff[HALO_SUMS_CLASSES][HD_MAXP + 1], hs_roff[HALO_SUMS_CLASSES][HD_MAXP + 1];
+static int hs_poff[HALO_SUMS_CLASSES][HD_MAXP], hs_num[HALO_SUMS_CLASSES];
+static void *hs_sidx[HALO_SUMS_CLASSES], *hs_row[HALO_SUMS_CLASSES];
+static void *hs_ptr[HALO_SUMS_CLASSES], *hs_src[HALO_SUMS_CLASSES];
+static size_t hs_sidx_size[HALO_SUMS_CLASSES], hs_row_size[HALO_SUMS_CLASSES];
+static size_t hs_ptr_size[HALO_SUMS_CLASSES], hs_src_size[HALO_SUMS_CLASSES];
+#define HS_SHIFT (26)
+#define HS_MASK ((1 << HS_SHIFT) - 1)
+
 struct hd_segs
 {
     char const *src[HD_MAXP];
@@ -2698,6 +2731,27 @@ GPU_GLOBAL void k_hd_unpack_pos( reax_atom * const atoms, int const * const gidx
     }
 }
 
+
+GPU_GLOBAL void k_hd_sums( real * const x, int const * const row, int const * const ptr,
+        int const * const src, int k, hd_segs sg )
+{
+    int q;
+    real sum;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( j < k )
+    {
+        const int i = row[j];
+
+        sum = 0.0;
+        for ( q = ptr[j]; q < ptr[j + 1]; ++q )
+        {
+            sum += (src[q] < 0) ? x[i]
+                : ((real const *) sg.src[src[q] >> HS_SHIFT])[src[q] & HS_MASK];
+        }
+        x[i] = sum;
+    }
+}
 
 /* periodic images of this rank's own atoms */
 GPU_GLOBAL void k_hd_self_real( real * const x, int const * const sg, int const * const si, int k )
@@ -3067,6 +3121,77 @@ static int Halo_Direct_Shm_Block( int cap )
 }
 
 
+static void Halo_Grow_Ints( int ** const p, size_t * const cap, size_t num )
+{
+    if ( num > *cap )
+    {
+        *cap = (size_t) (num * 1.2) + 256;
+        free( *p );
+        *p = (int *) smalloc( sizeof(int) * *cap, __FILE__, __LINE__ );
+    }
+}
+
+static void Halo_Direct_First( reax_system const * const system,
+        control_params const * const control, int const * const tag )
+{
+    int g, r, i;
+    int *num, *off, *look;
+    size_t total;
+    const int me = system->my_rank;
+
+    Halo_Grow_Ints( &hd_own, &hd_own_size, 2 * (size_t) system->N + 2 );
+    Halo_Grow_Ints( &hd_first, &hd_first_size, (size_t) system->N + 1 );
+    num = (int *) scalloc( control->nprocs, sizeof(int), __FILE__, __LINE__ );
+    off = (int *) smalloc( sizeof(int) * control->nprocs, __FILE__, __LINE__ );
+
+    for ( g = 0; g < system->N; ++g )
+    {
+        hd_own[2 * g] = tag[5 * g];
+        hd_own[2 * g + 1] = tag[5 * g + 1];
+        if ( hd_own[2 * g] != me )
+        {
+            num[ hd_own[2 * g] ] = MAX( num[ hd_own[2 * g] ], hd_own[2 * g + 1] + 1 );
+        }
+    }
+    total = 0;
+    for ( r = 0; r < control->nprocs; ++r )
+    {
+        off[r] = (int) total;
+        total += num[r];
+    }
+    look = (int *) smalloc( sizeof(int) * (total + 1), __FILE__, __LINE__ );
+    for ( i = 0; i < (int) total; ++i )
+    {
+        look[i] = -1;
+    }
+    for ( g = 0; g < system->N; ++g )
+    {
+        r = hd_own[2 * g];
+        if ( r == me )
+        {
+            hd_first[g] = hd_own[2 * g + 1];
+        }
+        else
+        {
+            i = off[r] + hd_own[2 * g + 1];
+            if ( look[i] < 0 )
+            {
+                look[i] = g;
+            }
+            hd_first[g] = look[i];
+        }
+    }
+
+    Halo_Grow_Device( (void **) &gpu_halo_first, &gpu_halo_first_size, sizeof(int) * (system->N + 1) );
+    hipMemcpy( gpu_halo_first, hd_first, sizeof(int) * system->N, hipMemcpyHostToDevice );
+    hipCheckError( );
+    gpu_halo_first_ok = TRUE;
+
+    sfree( num, __FILE__, __LINE__ );
+    sfree( off, __FILE__, __LINE__ );
+    sfree( look, __FILE__, __LINE__ );
+}
+
 /* direct lists of the current ghost region (called at the end of GPU_Halo_Setup by
  * every rank; local_ok: this rank's staged lists are consistent) */
 static void Halo_Direct_Setup( reax_system const * const system,
@@ -3082,6 +3207,8 @@ static void Halo_Direct_Setup( reax_system const * const system,
 
     halo_direct_ok = FALSE;
     hd_chain_ok = FALSE;
+    gpu_halo_first_ok = FALSE;
+    hs_ok = FALSE;
     if ( halo_direct < 0 )
     {
         e = getenv( "PUREMD_HALO_DIRECT" );
@@ -3303,6 +3430,7 @@ static void Halo_Direct_Setup( reax_system const * const system,
         {
             hd_block_ok = Halo_Direct_Shm_Block( (int) (gneed * 1.25) + 1024 );
         }
+        MPI_Allreduce( MPI_IN_PLACE, hd_seq, HD_NFL, MPI_INT, MPI_MAX, hd_ncomm );
         gok = hd_block_ok;
         MPI_Allreduce( MPI_IN_PLACE, &gok, 1, MPI_INT, MPI_MIN, hd_ncomm );
         if ( gok == TRUE )
@@ -3439,6 +3567,10 @@ static void Halo_Direct_Setup( reax_system const * const system,
 
     MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm );
     halo_direct_ok = ok;
+    if ( ok == TRUE && control->charge_method == ACKS2_CM )
+    {
+        Halo_Direct_First( system, control, tag );
+    }
     /* all ranks of the job on this node: exchanges and reductions without the host */
     hd_chain_ok = (ok == TRUE && halo_direct_shm == 1 && hd_nsz == control->nprocs) ? TRUE : FALSE;
     if ( printed == FALSE && me == MASTER_NODE )
@@ -3460,12 +3592,12 @@ static void Halo_Direct_Setup( reax_system const * const system,
 }
 
 
-/* one direct round: the ghost entries of x (kind as in Halo_Dist) from their owners */
 static void Halo_Direct_Dist( reax_system const * const system, MPI_Comm comm, int kind,
-        void * const x, hipStream_t s, int block_size, size_t es )
+        hd_lists const * const l, int cls, void * const x, hipStream_t s, int block_size,
+        size_t es )
 {
-    const int S = hd_soff[hd_np], R = hd_roff[hd_np];
-    const int S0 = hd_soff[hd_nshm], R0 = hd_roff[hd_nshm];
+    const int S = l->soff[hd_np], R = l->roff[hd_np];
+    const int S0 = l->soff[hd_nshm], R0 = l->roff[hd_nshm];
     const int ch = (kind == HALO_KIND_POS) ? 1 : 0;
     int p, k, seq, ring, nreq, ret;
     char *me_ctl;
@@ -3487,7 +3619,7 @@ static void Halo_Direct_Dist( reax_system const * const system, MPI_Comm comm, i
     hd_stream[ch] = s;
     hd_stream_set[ch] = TRUE;
 
-    if ( hd_nself > 0 )
+    if ( hd_nself > 0 && kind != HALO_KIND_SUMS )
     {
         k = (hd_nself + block_size - 1) / block_size;
         if ( kind == HALO_KIND_REAL )
@@ -3526,20 +3658,20 @@ static void Halo_Direct_Dist( reax_system const * const system, MPI_Comm comm, i
             char * const sb = me_ctl + HD_PAGE + (size_t) (2 * ch + ring) * hd_bufb;
 
             k = (S0 + block_size - 1) / block_size;
-            if ( kind == HALO_KIND_REAL )
+            if ( kind == HALO_KIND_REAL || kind == HALO_KIND_SUMS )
             {
                 k_halo_pack_real <<< k, block_size, 0, s >>>
-                    ( (real *) x, (real *) sb, (int *) hd_sidx, S0 );
+                    ( (real *) x, (real *) sb, l->sidx, S0 );
             }
             else if ( kind == HALO_KIND_RVEC2 )
             {
                 k_halo_pack_rvec2 <<< k, block_size, 0, s >>>
-                    ( (rvec2 *) x, (rvec2 *) sb, (int *) hd_sidx, S0 );
+                    ( (rvec2 *) x, (rvec2 *) sb, l->sidx, S0 );
             }
             else
             {
                 k_halo_pack_pos <<< k, block_size, 0, s >>>
-                    ( (reax_atom *) x, (rvec *) sb, (int *) hd_sidx, S0 );
+                    ( (reax_atom *) x, (rvec *) sb, l->sidx, S0 );
             }
         }
         k_hd_post <<< 1, 32, 0, s >>> ( (volatile int *) (me_ctl + 64 * ch), seq );
@@ -3558,20 +3690,20 @@ static void Halo_Direct_Dist( reax_system const * const system, MPI_Comm comm, i
         if ( S - S0 > 0 )
         {
             k = (S - S0 + block_size - 1) / block_size;
-            if ( kind == HALO_KIND_REAL )
+            if ( kind == HALO_KIND_REAL || kind == HALO_KIND_SUMS )
             {
                 k_halo_pack_real <<< k, block_size, 0, s >>>
-                    ( (real *) x, (real *) hd_dsbuf_c[ch], ((int *) hd_sidx) + S0, S - S0 );
+                    ( (real *) x, (real *) hd_dsbuf_c[ch], l->sidx + S0, S - S0 );
             }
             else if ( kind == HALO_KIND_RVEC2 )
             {
                 k_halo_pack_rvec2 <<< k, block_size, 0, s >>>
-                    ( (rvec2 *) x, (rvec2 *) hd_dsbuf_c[ch], ((int *) hd_sidx) + S0, S - S0 );
+                    ( (rvec2 *) x, (rvec2 *) hd_dsbuf_c[ch], l->sidx + S0, S - S0 );
             }
             else
             {
                 k_halo_pack_pos <<< k, block_size, 0, s >>>
-                    ( (reax_atom *) x, (rvec *) hd_dsbuf_c[ch], ((int *) hd_sidx) + S0, S - S0 );
+                    ( (reax_atom *) x, (rvec *) hd_dsbuf_c[ch], l->sidx + S0, S - S0 );
             }
         }
         if ( hd_nhost > 0 )
@@ -3580,11 +3712,11 @@ static void Halo_Direct_Dist( reax_system const * const system, MPI_Comm comm, i
             Halo_Grow_Host( &hd_hrbuf_c[ch], &hd_hrbuf_size_c[ch], es * (R - R0 + 1) );
             for ( p = hd_nshm; p < hd_np; ++p )
             {
-                if ( hd_tr[p] == HD_TR_HOST && hd_soff[p + 1] > hd_soff[p] )
+                if ( hd_tr[p] == HD_TR_HOST && l->soff[p + 1] > l->soff[p] )
                 {
-                    hipMemcpyAsync( (char *) hd_hsbuf_c[ch] + es * (hd_soff[p] - S0),
-                            (char *) hd_dsbuf_c[ch] + es * (hd_soff[p] - S0),
-                            es * (hd_soff[p + 1] - hd_soff[p]), hipMemcpyDeviceToHost, s );
+                    hipMemcpyAsync( (char *) hd_hsbuf_c[ch] + es * (l->soff[p] - S0),
+                            (char *) hd_dsbuf_c[ch] + es * (l->soff[p] - S0),
+                            es * (l->soff[p + 1] - l->soff[p]), hipMemcpyDeviceToHost, s );
                 }
             }
         }
@@ -3595,14 +3727,14 @@ static void Halo_Direct_Dist( reax_system const * const system, MPI_Comm comm, i
         for ( p = hd_nshm; p < hd_np; ++p )
         {
             ret = MPI_Irecv( ((hd_tr[p] == HD_TR_HOST) ? (char *) hd_hrbuf_c[ch] : (char *) hd_drbuf_c[ch])
-                    + es * (hd_roff[p] - R0), (int) (es * (hd_roff[p + 1] - hd_roff[p])), MPI_BYTE,
+                    + es * (l->roff[p] - R0), (int) (es * (l->roff[p + 1] - l->roff[p])), MPI_BYTE,
                     hd_rank[p], HALO_TAG + 40, comm, &req[nreq++] );
             Check_MPI_Error( ret, __FILE__, __LINE__ );
         }
         for ( p = hd_nshm; p < hd_np; ++p )
         {
             ret = MPI_Isend( ((hd_tr[p] == HD_TR_HOST) ? (char *) hd_hsbuf_c[ch] : (char *) hd_dsbuf_c[ch])
-                    + es * (hd_soff[p] - S0), (int) (es * (hd_soff[p + 1] - hd_soff[p])), MPI_BYTE,
+                    + es * (l->soff[p] - S0), (int) (es * (l->soff[p + 1] - l->soff[p])), MPI_BYTE,
                     hd_rank[p], HALO_TAG + 40, comm, &req[nreq++] );
             Check_MPI_Error( ret, __FILE__, __LINE__ );
         }
@@ -3611,11 +3743,11 @@ static void Halo_Direct_Dist( reax_system const * const system, MPI_Comm comm, i
 
         for ( p = hd_nshm; p < hd_np; ++p )
         {
-            if ( hd_tr[p] == HD_TR_HOST && hd_roff[p + 1] > hd_roff[p] )
+            if ( hd_tr[p] == HD_TR_HOST && l->roff[p + 1] > l->roff[p] )
             {
-                hipMemcpyAsync( (char *) hd_drbuf_c[ch] + es * (hd_roff[p] - R0),
-                        (char *) hd_hrbuf_c[ch] + es * (hd_roff[p] - R0),
-                        es * (hd_roff[p + 1] - hd_roff[p]), hipMemcpyHostToDevice, s );
+                hipMemcpyAsync( (char *) hd_drbuf_c[ch] + es * (l->roff[p] - R0),
+                        (char *) hd_hrbuf_c[ch] + es * (l->roff[p] - R0),
+                        es * (l->roff[p + 1] - l->roff[p]), hipMemcpyHostToDevice, s );
             }
         }
     }
@@ -3641,15 +3773,25 @@ static void Halo_Direct_Dist( reax_system const * const system, MPI_Comm comm, i
         sg.np = hd_np;
         for ( p = 0; p < hd_np; ++p )
         {
-            sg.off[p] = hd_roff[p];
+            sg.off[p] = l->roff[p];
             sg.src[p] = (p < hd_nshm)
                 ? hd_dbase + (size_t) hd_pnode[p] * hd_rsize + HD_PAGE
-                    + (size_t) (2 * ch + ring) * hd_bufb + es * hd_poff[p]
-                : (char *) hd_drbuf_c[ch] + es * (hd_roff[p] - R0);
+                    + (size_t) (2 * ch + ring) * hd_bufb + es * l->poff[p]
+                : (char *) hd_drbuf_c[ch] + es * (l->roff[p] - R0);
         }
         sg.off[hd_np] = R;
         k = (R + block_size - 1) / block_size;
-        if ( kind == HALO_KIND_REAL )
+        if ( kind == HALO_KIND_SUMS )
+        {
+            if ( hs_num[cls] > 0 )
+            {
+                k = (hs_num[cls] + block_size - 1) / block_size;
+                k_hd_sums <<< k, block_size, 0, s >>>
+                    ( (real *) x, (int *) hs_row[cls], (int *) hs_ptr[cls], (int *) hs_src[cls],
+                      hs_num[cls], sg );
+            }
+        }
+        else if ( kind == HALO_KIND_REAL )
         {
             k_hd_unpack_real <<< k, block_size, 0, s >>> ( (real *) x, (int *) hd_gidx, sg );
         }
@@ -4004,6 +4146,7 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
     const size_t ex = (kind == HALO_KIND_POS) ? sizeof(reax_atom) : es;
     const int ng = system->N - system->n;
     int j, bad;
+    hd_lists l;
 
     if ( halo_direct_ok == FALSE )
     {
@@ -4011,7 +4154,11 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
         return;
     }
 
-    Halo_Direct_Dist( system, mpi_data->comm_mesh3D, kind, x, s, block_size, es );
+    l.soff = hd_soff;
+    l.roff = hd_roff;
+    l.poff = hd_poff;
+    l.sidx = (int *) hd_sidx;
+    Halo_Direct_Dist( system, mpi_data->comm_mesh3D, kind, &l, 0, x, s, block_size, es );
     if ( halo_direct != 2 )
     {
         return;
@@ -4075,6 +4222,490 @@ extern "C" int GPU_Halo_Dist( reax_system const * const system,
             x, s, block_size );
 
     return TRUE;
+}
+
+static void Halo_Sums_Ints( MPI_Comm comm, int tag, int const * const sbuf,
+        int const * const soff, int * const rbuf, int const * const roff )
+{
+    int p, ret, nreq;
+    MPI_Request req[2 * HD_MAXP];
+
+    nreq = 0;
+    for ( p = 0; p < hd_np; ++p )
+    {
+        ret = MPI_Irecv( rbuf + roff[p], roff[p + 1] - roff[p], MPI_INT, hd_rank[p],
+                HALO_TAG + tag, comm, &req[nreq++] );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+    }
+    for ( p = 0; p < hd_np; ++p )
+    {
+        ret = MPI_Isend( sbuf + soff[p], soff[p + 1] - soff[p], MPI_INT, hd_rank[p],
+                HALO_TAG + tag, comm, &req[nreq++] );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+    }
+    ret = MPI_Waitall( nreq, req, MPI_STATUSES_IGNORE );
+    Check_MPI_Error( ret, __FILE__, __LINE__ );
+}
+
+extern "C" int GPU_Halo_Sums_Setup( reax_system const * const system,
+        control_params const * const control, mpi_datatypes * const mpi_data,
+        int const * const marks, int num_cls, hipStream_t s )
+{
+    int c, p, q, r, g, i, j, k, t, me, ok, num, n_req, n_rows, n_look, cnt;
+    int *of_rank, *look, *look_off, *req, *req_slot, *rbuf, *sbuf, *slots, *row, *ptr, *src;
+    int *all_nbrs, *fill, *order, *target, *num_req;
+    unsigned int *from, *to, nbrs[HD_MAXP];
+    int one[HD_MAXP + 1], soff[HD_MAXP + 1], roff[HD_MAXP + 1], n_cls[HALO_SUMS_CLASSES];
+    int s_num[HD_MAXP * 3 * HALO_SUMS_CLASSES], r_num[HD_MAXP * 3 * HALO_SUMS_CLASSES];
+    MPI_Comm const comm = mpi_data->comm_mesh3D;
+    const int n = system->n, N = system->N, np = hd_np;
+
+    hs_ok = FALSE;
+    if ( gpu_halo_ok == FALSE || halo_direct_ok == FALSE || gpu_halo_first_ok == FALSE
+            || num_cls > HALO_SUMS_CLASSES )
+    {
+        return FALSE;
+    }
+
+    me = system->my_rank;
+    ok = TRUE;
+    n_rows = 0;
+    row = NULL;
+    ptr = NULL;
+    src = NULL;
+
+    hipStreamSynchronize( s );
+    hipCheckError( );
+
+    of_rank = (int *) malloc( sizeof(int) * control->nprocs );
+    look_off = (int *) malloc( sizeof(int) * (np + 1) );
+    fill = (int *) calloc( np + 1, sizeof(int) );
+    for ( r = 0; r < control->nprocs; ++r )
+    {
+        of_rank[r] = -1;
+    }
+    for ( p = 0; p < np; ++p )
+    {
+        of_rank[ hd_rank[p] ] = p;
+    }
+    for ( g = n; g < N; ++g )
+    {
+        if ( hd_own[2 * g] != me )
+        {
+            p = of_rank[ hd_own[2 * g] ];
+            fill[p] = MAX( fill[p], hd_own[2 * g + 1] + 1 );
+        }
+    }
+    look_off[0] = 0;
+    for ( p = 0; p < np; ++p )
+    {
+        look_off[p + 1] = look_off[p] + fill[p];
+    }
+    n_look = look_off[np];
+    look = (int *) malloc( sizeof(int) * (n_look + 1) );
+    for ( i = 0; i < n_look; ++i )
+    {
+        look[i] = -1;
+    }
+    for ( g = n; g < N; ++g )
+    {
+        if ( hd_own[2 * g] != me && hd_first[g] == g )
+        {
+            look[ look_off[ of_rank[ hd_own[2 * g] ] ] + hd_own[2 * g + 1] ] = g;
+        }
+    }
+
+    n_req = 0;
+    for ( c = 0; c < num_cls; ++c )
+    {
+        n_cls[c] = 0;
+        for ( g = n; g < N; ++g )
+        {
+            n_cls[c] += (hd_first[g] == g && (marks[g] & (HALO_SUMS_NEED << (2 * c)))) ? 1 : 0;
+        }
+        n_req += n_cls[c];
+    }
+    req = (int *) malloc( sizeof(int) * 2 * (n_req + 1) );
+    req_slot = (int *) malloc( sizeof(int) * (n_req + 1) );
+    k = 0;
+    for ( c = 0; c < num_cls; ++c )
+    {
+        for ( g = n; g < N; ++g )
+        {
+            if ( hd_first[g] == g && (marks[g] & (HALO_SUMS_NEED << (2 * c))) )
+            {
+                req[2 * k] = hd_own[2 * g];
+                req[2 * k + 1] = hd_own[2 * g + 1];
+                req_slot[k] = g;
+                ++k;
+            }
+        }
+    }
+    for ( p = 0; p <= np; ++p )
+    {
+        one[p] = num_cls * p;
+        soff[p] = 0;
+    }
+    for ( p = 0; p < np; ++p )
+    {
+        for ( c = 0; c < num_cls; ++c )
+        {
+            s_num[num_cls * p + c] = n_cls[c];
+        }
+    }
+    Halo_Sums_Ints( comm, 61, s_num, one, r_num, one );
+    roff[0] = 0;
+    for ( p = 0; p < np; ++p )
+    {
+        num = 0;
+        for ( c = 0; c < num_cls; ++c )
+        {
+            num += r_num[num_cls * p + c];
+        }
+        roff[p + 1] = roff[p] + 2 * num;
+    }
+    rbuf = (int *) malloc( sizeof(int) * (roff[np] + 1) );
+    {
+        int nreq = 0, ret;
+        MPI_Request rq[2 * HD_MAXP];
+
+        for ( p = 0; p < np; ++p )
+        {
+            ret = MPI_Irecv( rbuf + roff[p], roff[p + 1] - roff[p], MPI_INT, hd_rank[p],
+                    HALO_TAG + 62, comm, &rq[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        for ( p = 0; p < np; ++p )
+        {
+            ret = MPI_Isend( req, 2 * n_req, MPI_INT, hd_rank[p], HALO_TAG + 62, comm,
+                    &rq[nreq++] );
+            Check_MPI_Error( ret, __FILE__, __LINE__ );
+        }
+        ret = MPI_Waitall( nreq, rq, MPI_STATUSES_IGNORE );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+    }
+
+    num = 0;
+    for ( p = 0; p < np; ++p )
+    {
+        num += (roff[p + 1] - roff[p]) / 2;
+    }
+    slots = (int *) malloc( sizeof(int) * (num + (size_t) (N - n) + 1) );
+    sbuf = (int *) malloc( sizeof(int) * (num + (size_t) (N - n) + 1) );
+    from = (unsigned int *) calloc( n + 1, sizeof(unsigned int) );
+    to = (unsigned int *) calloc( n + 1, sizeof(unsigned int) );
+    num_req = (int *) malloc( sizeof(int) * (np * num_cls + 1) );
+    memcpy( num_req, r_num, sizeof(int) * np * num_cls );
+
+    cnt = 0;
+    for ( p = 0; p < np; ++p )
+    {
+        int const *rq = rbuf + roff[p];
+
+        soff[p] = cnt;
+        for ( c = 0; c < num_cls; ++c )
+        {
+            num = cnt;
+            for ( i = look_off[p]; i < look_off[p + 1]; ++i )
+            {
+                if ( look[i] >= 0 && (marks[ look[i] ] & (HALO_SUMS_ADD << (2 * c))) )
+                {
+                    slots[cnt] = look[i];
+                    sbuf[cnt++] = i - look_off[p];
+                }
+            }
+            s_num[3 * (num_cls * p + c)] = cnt - num;
+            num = cnt;
+            for ( k = 0; k < num_req[num_cls * p + c]; ++k )
+            {
+                r = rq[2 * k];
+                i = rq[2 * k + 1];
+                g = -1;
+                if ( r == me )
+                {
+                    g = i;
+                    to[i] |= 1u << p;
+                }
+                else if ( r >= 0 && r < control->nprocs && of_rank[r] >= 0
+                        && i < look_off[ of_rank[r] + 1 ] - look_off[ of_rank[r] ] )
+                {
+                    g = look[ look_off[ of_rank[r] ] + i ];
+                    if ( g >= 0 && (marks[g] & (HALO_SUMS_ADD << (2 * c))) == 0 )
+                    {
+                        g = -1;
+                    }
+                }
+                if ( g >= 0 )
+                {
+                    slots[cnt] = g;
+                    sbuf[cnt++] = k;
+                }
+            }
+            rq += 2 * num_req[num_cls * p + c];
+            s_num[3 * (num_cls * p + c) + 1] = cnt - num;
+        }
+    }
+    soff[np] = cnt;
+
+    for ( c = 0; c < num_cls; ++c )
+    {
+        int *sidx;
+
+        sidx = (int *) malloc( sizeof(int) * (cnt + 1) );
+        k = 0;
+        for ( p = 0; p < np; ++p )
+        {
+            j = soff[p];
+            for ( q = 0; q < c; ++q )
+            {
+                j += s_num[3 * (num_cls * p + q)] + s_num[3 * (num_cls * p + q) + 1];
+            }
+            num = s_num[3 * (num_cls * p + c)] + s_num[3 * (num_cls * p + c) + 1];
+            hs_soff[c][p] = k;
+            s_num[3 * (num_cls * p + c) + 2] = k;
+            memcpy( sidx + k, slots + j, sizeof(int) * num );
+            k += num;
+        }
+        hs_soff[c][np] = k;
+        if ( sizeof(real) * (size_t) hs_soff[c][hd_nshm] > hd_bufb && hd_nshm > 0 )
+        {
+            ok = FALSE;
+        }
+        Halo_Grow_Device( &hs_sidx[c], &hs_sidx_size[c], sizeof(int) * (k + 1) );
+        hipMemcpy( hs_sidx[c], sidx, sizeof(int) * k, hipMemcpyHostToDevice );
+        hipCheckError( );
+        free( sidx );
+    }
+
+    for ( p = 0; p <= np; ++p )
+    {
+        one[p] = 3 * num_cls * p;
+    }
+    Halo_Sums_Ints( comm, 63, s_num, one, r_num, one );
+    roff[0] = 0;
+    for ( p = 0; p < np; ++p )
+    {
+        num = 0;
+        for ( c = 0; c < num_cls; ++c )
+        {
+            num += r_num[3 * (num_cls * p + c)] + r_num[3 * (num_cls * p + c) + 1];
+        }
+        roff[p + 1] = roff[p] + num;
+    }
+    rbuf = (int *) realloc( rbuf, sizeof(int) * (roff[np] + 1) );
+    Halo_Sums_Ints( comm, 64, sbuf, soff, rbuf, roff );
+
+    order = (int *) malloc( sizeof(int) * (np + 1) );
+    num = 0;
+    for ( r = 0; r < control->nprocs; ++r )
+    {
+        if ( r == me || of_rank[r] >= 0 )
+        {
+            order[num++] = (r == me) ? -1 : of_rank[r];
+        }
+    }
+
+    target = (int *) malloc( sizeof(int) * (N + 1) );
+    k = 0;
+    for ( c = 0; c < num_cls; ++c )
+    {
+        int const * const slot_c = req_slot + k;
+        int n_src = 0;
+
+        k += n_cls[c];
+        for ( i = 0; i < N; ++i )
+        {
+            target[i] = 0;
+        }
+        for ( t = 0; t < 2; ++t )
+        {
+            if ( t == 1 )
+            {
+                n_rows = 0;
+                n_src = 0;
+                for ( i = 0; i < N; ++i )
+                {
+                    n_rows += (target[i] > 0) ? 1 : 0;
+                    n_src += target[i];
+                }
+                row = (int *) malloc( sizeof(int) * (n_rows + 1) );
+                ptr = (int *) malloc( sizeof(int) * (n_rows + 2) );
+                src = (int *) malloc( sizeof(int) * (n_src + 1) );
+                n_rows = 0;
+                ptr[0] = 0;
+                for ( i = 0; i < N; ++i )
+                {
+                    num = target[i];
+                    target[i] = -1;
+                    if ( num > 0 )
+                    {
+                        row[n_rows] = i;
+                        ptr[n_rows + 1] = ptr[n_rows] + num;
+                        target[i] = ptr[n_rows];
+                        ++n_rows;
+                    }
+                }
+            }
+            for ( q = 0; q <= np; ++q )
+            {
+                p = order[q];
+                if ( p < 0 )
+                {
+                    if ( t == 1 )
+                    {
+                        for ( j = 0; j < n_rows; ++j )
+                        {
+                            if ( row[j] < n || (marks[ row[j] ] & (HALO_SUMS_ADD << (2 * c))) )
+                            {
+                                src[ target[ row[j] ]++ ] = -1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                j = roff[p];
+                for ( i = 0; i < c; ++i )
+                {
+                    j += r_num[3 * (num_cls * p + i)] + r_num[3 * (num_cls * p + i) + 1];
+                }
+                num = r_num[3 * (num_cls * p + c)];
+                cnt = num + r_num[3 * (num_cls * p + c) + 1];
+                for ( i = 0; i < cnt; ++i )
+                {
+                    g = rbuf[j + i];
+                    if ( i < num && g >= 0 && g < n )
+                    {
+                        from[g] |= 1u << p;
+                    }
+                    else if ( i >= num && g >= 0 && g < n_cls[c] )
+                    {
+                        g = slot_c[g];
+                    }
+                    else
+                    {
+                        ok = FALSE;
+                        g = 0;
+                    }
+                    if ( t == 0 )
+                    {
+                        ++target[g];
+                    }
+                    else
+                    {
+                        src[ target[g]++ ] = (p << HS_SHIFT) | i;
+                    }
+                }
+                if ( cnt > HS_MASK )
+                {
+                    ok = FALSE;
+                }
+            }
+            if ( t == 0 )
+            {
+                for ( i = 0; i < N; ++i )
+                {
+                    if ( target[i] > 0
+                            && (i < n || (marks[i] & (HALO_SUMS_ADD << (2 * c)))) )
+                    {
+                        ++target[i];
+                    }
+                }
+            }
+        }
+
+        hs_roff[c][0] = 0;
+        for ( p = 0; p < np; ++p )
+        {
+            hs_roff[c][p + 1] = hs_roff[c][p] + r_num[3 * (num_cls * p + c)]
+                + r_num[3 * (num_cls * p + c) + 1];
+            hs_poff[c][p] = r_num[3 * (num_cls * p + c) + 2];
+        }
+        hs_num[c] = n_rows;
+        Halo_Grow_Device( &hs_row[c], &hs_row_size[c], sizeof(int) * (n_rows + 1) );
+        Halo_Grow_Device( &hs_ptr[c], &hs_ptr_size[c], sizeof(int) * (n_rows + 2) );
+        Halo_Grow_Device( &hs_src[c], &hs_src_size[c], sizeof(int) * (n_src + 1) );
+        hipMemcpy( hs_row[c], row, sizeof(int) * n_rows, hipMemcpyHostToDevice );
+        hipMemcpy( hs_ptr[c], ptr, sizeof(int) * (n_rows + 1), hipMemcpyHostToDevice );
+        hipMemcpy( hs_src[c], src, sizeof(int) * n_src, hipMemcpyHostToDevice );
+        hipCheckError( );
+        free( row );
+        free( ptr );
+        free( src );
+    }
+
+    all_nbrs = (int *) malloc( sizeof(int) * control->nprocs * HD_MAXP );
+    {
+        int mine[HD_MAXP];
+
+        for ( p = 0; p < HD_MAXP; ++p )
+        {
+            mine[p] = (p < np) ? hd_rank[p] : -1;
+        }
+        MPI_Allgather( mine, HD_MAXP, MPI_INT, all_nbrs, HD_MAXP, MPI_INT, comm );
+    }
+    for ( p = 0; p < np; ++p )
+    {
+        nbrs[p] = 1u << p;
+        for ( q = 0; q < HD_MAXP; ++q )
+        {
+            r = all_nbrs[HD_MAXP * hd_rank[p] + q];
+            if ( r >= 0 && of_rank[r] >= 0 )
+            {
+                nbrs[p] |= 1u << of_rank[r];
+            }
+        }
+    }
+    for ( i = 0; i < n; ++i )
+    {
+        for ( p = 0; to[i] != 0 && p < np; ++p )
+        {
+            if ( (to[i] & (1u << p)) && (from[i] & ~nbrs[p]) )
+            {
+                ok = FALSE;
+            }
+        }
+    }
+    MPI_Allreduce( MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, comm );
+    hs_ok = ok;
+
+    free( of_rank );
+    free( look_off );
+    free( fill );
+    free( look );
+    free( req );
+    free( req_slot );
+    free( rbuf );
+    free( slots );
+    free( sbuf );
+    free( from );
+    free( to );
+    free( num_req );
+    free( order );
+    free( target );
+    free( all_nbrs );
+
+    return hs_ok;
+}
+
+extern "C" void GPU_Halo_Sums( reax_system const * const system,
+        mpi_datatypes * const mpi_data, int cls, real * const x, int block_size,
+        hipStream_t s )
+{
+    hd_lists l;
+
+    if ( hs_ok == FALSE )
+    {
+        fprintf( stderr, "[ERROR] p%d: sums over ghost atoms: the lists are not set up. Terminating...\n",
+                system->my_rank );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+    }
+
+    l.soff = hs_soff[cls];
+    l.roff = hs_roff[cls];
+    l.poff = hs_poff[cls];
+    l.sidx = (int *) hs_sidx[cls];
+    Halo_Direct_Dist( system, mpi_data->comm_mesh3D, HALO_KIND_SUMS, &l, cls, x, s,
+            block_size, sizeof(real) );
 }
 
 

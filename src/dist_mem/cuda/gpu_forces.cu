@@ -782,11 +782,14 @@ GPU_GLOBAL void k_init_cm_qeq_full_fs_pack( vdw_atom const * const pk,
 
 /* Keep, of the far neighbors of atom i, those within sqrt(cut2) = cutoff plus the
  * bond candidate skin, as atom indices in far neighbor list order. Called whenever
- * the bond candidates are collected again, so no pair inside the cutoff is missed. */
+ * the bond candidates are collected again, so no pair inside the cutoff is missed.
+ * first != NULL: the native atoms (with their periodic images, first[j] < n) come before
+ * the ghosts of other ranks, see GPU_ACKS2_Row_Order */
 GPU_GLOBAL void k_build_cm_tight( vdw_atom const * const pk, reax_list far_nbr_list,
-        int n, int * const tight, int * const tight_end, real cut2 )
+        int n, int * const tight, int * const tight_end, real cut2,
+        int const * const first )
 {
-    int j, pj, base, cnt, keep;
+    int j, pj, base, cnt, cnt_g, num, keep, keep_g;
     lane_mask_t mask;
     real dx, dy, dz;
     const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
@@ -803,10 +806,12 @@ GPU_GLOBAL void k_build_cm_tight( vdw_atom const * const pk, reax_list far_nbr_l
     const real yi = pk[i].x[1];
     const real zi = pk[i].x[2];
     cnt = 0;
+    cnt_g = 0;
 
     for ( base = start_i; base < end_i; base += warpSize ) {
         pj = base + lane_id;
         keep = 0;
+        keep_g = 0;
         j = 0;
         if ( pj < end_i ) {
             j = far_nbr_list.far_nbr_list.nbr[pj];
@@ -814,12 +819,33 @@ GPU_GLOBAL void k_build_cm_tight( vdw_atom const * const pk, reax_list far_nbr_l
             dy = pk[j].x[1] - yi;
             dz = pk[j].x[2] - zi;
             keep = (dx * dx + dy * dy + dz * dz <= cut2) ? 1 : 0;
+            if ( first != NULL && keep == 1 && j >= n && first[j] >= n ) {
+                keep = 0;
+                keep_g = 1;
+            }
         }
         mask = __ballot_sync( FULL_WARP_MASK, keep );
         if ( keep ) {
             tight[start_i + cnt + LANE_POPC( mask & LANE_LT_MASK( lane_id ) )] = j;
         }
         cnt += LANE_POPC( mask );
+
+        if ( first != NULL ) {
+            mask = __ballot_sync( FULL_WARP_MASK, keep_g );
+            if ( keep_g ) {
+                tight[end_i - 1 - cnt_g - LANE_POPC( mask & LANE_LT_MASK( lane_id ) )] = j;
+            }
+            cnt_g += LANE_POPC( mask );
+        }
+    }
+
+    if ( cnt_g > 0 ) {
+        __syncwarp( );
+        num = MIN( end_i - start_i - cnt - cnt_g, cnt_g );
+        for ( pj = lane_id; pj < num; pj += warpSize ) {
+            tight[start_i + cnt + pj] = tight[end_i - 1 - pj];
+        }
+        cnt += cnt_g;
     }
 
     if ( lane_id == 0 ) {
@@ -896,7 +922,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_CM) k_init_cm_qeq_full_fs_t
                 j = cand[pj];
 
                 /* a ghost column reads the same value as its native source atom */
-                H.j[cm_top + offset] = (ghost_src != NULL) ? ghost_src[j] : j;
+                H.j[cm_top + offset] = (ghost_src != NULL && j >= H.n) ? ghost_src[j] : j;
 
                 tap = tap_coef_[7] * r_ij + tap_coef_[6];
                 tap = tap * r_ij + tap_coef_[5];
@@ -3343,6 +3369,8 @@ real gpu_bond_cand_tight_skin = -1.0;
 static int *d_cm_tight = NULL, *d_cm_tight_end = NULL;
 static size_t cm_tight_size = 0, cm_tight_end_size = 0;
 static int cm_tight_gen_seen = -1;
+static int const *cm_tight_first = NULL;
+int const *gpu_cm_first = NULL;
 static size_t bond_xref_size = 0;
 static int *d_bond_cand_flag = NULL;
 static real bond_cand_skin = -1.0;
@@ -3826,9 +3854,15 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
              * Verlet buffer (step 52) */
             cudaStreamWaitEvent( control->gpu_streams[5], pack_ev, 0 );
 
-            if ( gpu_bond_cand_tight_skin > 0.0 ) {
+            gpu_cm_first = GPU_ACKS2_Row_Order( system, control );
+
+            if ( gpu_bond_cand_tight_skin > 0.0 || gpu_cm_first != NULL ) {
                 if ( renbr == TRUE || d_cm_tight == NULL
-                        || cm_tight_gen_seen != gpu_bond_cand_gen ) {
+                        || cm_tight_gen_seen != gpu_bond_cand_gen
+                        || cm_tight_first != gpu_cm_first ) {
+                    const real tight_skin = gpu_bond_cand_tight_skin
+                        * ((renbr == TRUE || cm_tight_gen_seen != gpu_bond_cand_gen) ? 1.0 : 2.0);
+
                     sCudaCheckMalloc( (void **) &d_cm_tight, &cm_tight_size,
                             sizeof(int) * Far_Local_Cap( lists[FAR_NBRS] ), __FILE__, __LINE__ );
                     sCudaCheckMalloc( (void **) &d_cm_tight_end, &cm_tight_end_size,
@@ -3838,9 +3872,12 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                                      0, control->gpu_streams[5] >>>
                         ( d_vdw_pack, *(lists[FAR_NBRS]), system->n,
                           d_cm_tight, d_cm_tight_end,
-                          SQR( control->nonb_cut + gpu_bond_cand_tight_skin ) );
+                          SQR( (gpu_bond_cand_tight_skin > 0.0)
+                              ? control->nonb_cut + tight_skin
+                              : 2.0 * control->vlist_cut ), gpu_cm_first );
                     cudaCheckError( );
                     cm_tight_gen_seen = gpu_bond_cand_gen;
+                    cm_tight_first = gpu_cm_first;
                 }
 
                 k_init_cm_qeq_full_fs_tight <<< blocks, control->gpu_block_size,
@@ -3851,9 +3888,10 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                       *(lists[FAR_NBRS]), system->reax_param.num_atom_types,
                       system->d_max_cm_entries, &workspace->d_workspace->realloc[RE_CM],
                       workspace->d_workspace->H.n_max,
-                      (gpu_ghost_src_ok == TRUE) ? gpu_ghost_src : NULL,
+                      (gpu_ghost_src_ok == TRUE) ? gpu_ghost_src : gpu_cm_first,
                       d_cm_tight, d_cm_tight_end );
             } else {
+                cm_tight_gen_seen = -1;
                 k_init_cm_qeq_full_fs_pack <<< blocks, control->gpu_block_size,
                                           sizeof(cub::WarpScan<int>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
                                           control->gpu_streams[5] >>>

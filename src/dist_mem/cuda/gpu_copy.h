@@ -53,6 +53,19 @@ void GPU_Fsai_Src_Setup( reax_system const * const, control_params const * const
 int GPU_Halo_Dist( reax_system const * const, mpi_datatypes * const,
         void * const, int, int, cudaStream_t );
 
+#define HALO_SUMS_CLASSES (2)
+#define HALO_SUMS_NEED (1)
+#define HALO_SUMS_ADD (2)
+
+extern int *gpu_halo_first;
+extern int gpu_halo_first_ok;
+
+int GPU_Halo_Sums_Setup( reax_system const * const, control_params const * const,
+        mpi_datatypes * const, int const * const, int, cudaStream_t );
+
+void GPU_Halo_Sums( reax_system const * const, mpi_datatypes * const, int,
+        real * const, int, cudaStream_t );
+
 int GPU_Halo_Positions( reax_system * const, control_params * const,
         mpi_datatypes * const );
 

@@ -38,6 +38,10 @@ void GPU_ACKS2( reax_system const * const, control_params const * const,
 void GPU_ACKS2_Ghosts( reax_system const * const, control_params const * const,
         storage * const, mpi_datatypes * const, hipStream_t );
 
+int GPU_ACKS2_Large_Domains( reax_system const * const, control_params const * const );
+
+int const * GPU_ACKS2_Row_Order( reax_system const * const, control_params const * const );
+
 real const * GPU_ACKS2_Reference_Charges( reax_system const * const,
         control_params const * const, hipStream_t );
 
