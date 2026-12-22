@@ -63,10 +63,16 @@
  * in the H inner product: CG with H as the preconditioner, one product with H and one
  * with X per iteration, vectors of the native atoms only, and no multipliers to carry.
  * On water_6540 (step 0, zero initial guess, 1e-8) it takes 46 iterations, where GMRES
- * with the Jacobi preconditioner takes 382 products. */
+ * with the Jacobi preconditioner takes 382 products.
+ *
+ * Groups of atoms with a constant total charge (charge_groups.c), for example electrons
+ * (eReaxFF): one multiplier lambda for each group, and q_net / N becomes the charge of
+ * the group divided by the number of its atoms. Only the CG solver has them
+ * (ACKS2_CG_Groups). */
 
 #include "gpu_acks2.h"
 
+#include "gpu_helpers.h"
 #include "gpu_list.h"
 #include "gpu_spar_lin_alg.h"
 #include "gpu_utils.h"
@@ -1928,6 +1934,708 @@ static real ACKS2_Extrap_Host( real const * const h, int order )
 }
 
 
+/* ---- ACKS2 with groups of atoms with a constant total charge, CG ----
+ *
+ * (as ACKS2_CG_Elim_Groups of the shared memory code)
+ *
+ * The charge of an atom which is a group by itself, such as an electron, is known: its
+ * charge row only gives the value of its multiplier. So the unknown of this atom is its
+ * potential. With v = -(chi + u) for these atoms, v = H q + lambda_k for the atoms of
+ * group k, and q0 the charge of the group divided by the number of its atoms, all
+ * potential rows read
+ *
+ *   q - X v = q0 + X chi.
+ *
+ * The matrix of this system (variables: charges and multipliers of the groups with more
+ * than one atom, potentials of the other atoms) is symmetric positive semidefinite, with
+ * the constant shift of all potentials as the zero mode. The preconditioner is H for the
+ * charges, -1 / X_ii for the potentials, and for a multiplier the inverse of the
+ * sum of the X entries between the group and all other atoms. If there is only one group
+ * with more than one atom, its multiplier keeps its initial value, which selects the zero
+ * mode, and no sums over the atoms of the groups are needed in the iterations. The
+ * potentials are shifted to sum u = 0 at the end. */
+
+/* group (index of a group with more than one atom, or -1) of all native and ghost atoms,
+ * and reference charge q0 of the native atoms */
+static int *d_grp = NULL;
+static real *d_q0 = NULL;
+static size_t grp_size = 0, q0_size = 0;
+/* atom ranges of the constraints (charge_groups in reax_types.h) */
+static int *d_grp_first = NULL, *d_grp_last = NULL, *d_grp_range = NULL;
+static real *d_grp_range_q0 = NULL;
+/* one number for each group with more than one atom */
+static real *d_gval = NULL;
+static real *h_gval = NULL;
+/* multipliers of the last four solutions */
+static real *hist_glam = NULL;
+
+
+/* find group and reference charge of each atom */
+GPU_GLOBAL void k_acks2g_groups( reax_atom const * const my_atoms,
+        single_body_parameters const * const sbp, int num_ranges,
+        int const * const first, int const * const last, int const * const range_group,
+        real const * const range_q0, int rest_group, real rest_q0,
+        int * const grp, real * const q0, int n, int N )
+{
+    int lo, hi, mid, g, kind;
+    real q;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= N )
+    {
+        return;
+    }
+
+    const int id = my_atoms[i].orig_id;
+
+    /* atoms without a constraint: electrons, holes, all others */
+    kind = sbp[ my_atoms[i].type ].el_particle;
+    g = (kind == ATOM_P) ? rest_group : -1;
+    q = (kind == ATOM_P) ? rest_q0 : ((kind == ELECTRON_P) ? -1.0 : 1.0);
+
+    /* the last range which begins at or before the atom */
+    lo = 0;
+    hi = num_ranges;
+    while ( lo < hi )
+    {
+        mid = lo + (hi - lo) / 2;
+
+        if ( first[mid] <= id )
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+
+    if ( lo > 0 && id <= last[lo - 1] )
+    {
+        g = range_group[lo - 1];
+        q = range_q0[lo - 1];
+    }
+
+    grp[i] = g;
+    if ( i < n )
+    {
+        q0[i] = q;
+    }
+}
+
+
+/* sums of a over the native atoms of each group */
+GPU_GLOBAL void k_acks2g_sums( int const * const grp, real const * const a,
+        real * const sums, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    if ( grp[i] >= 0 )
+    {
+        atomicAdd( &sums[ grp[i] ], a[i] );
+    }
+}
+
+
+/* sums of the X entries between each group and the atoms of other groups */
+GPU_GLOBAL void k_acks2g_diag( int const * const grp, int const * const xj,
+        real const * const xv, int const * const xcnt, int cap,
+        real * const sums, int n )
+{
+    int k;
+    real sum;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n || grp[i] < 0 )
+    {
+        return;
+    }
+
+    const size_t row = (size_t) i * cap;
+    const int cnt = xcnt[i];
+
+    sum = 0.0;
+    for ( k = 0; k < cnt; ++k )
+    {
+        if ( grp[ xj[row + k] ] != grp[i] )
+        {
+            sum += xv[row + k];
+        }
+    }
+
+    if ( sum != 0.0 )
+    {
+        atomicAdd( &sums[ grp[i] ], sum );
+    }
+}
+
+
+/* q = a, or q0 for atoms with a constant charge */
+GPU_GLOBAL void k_acks2g_start_q( int const * const grp, rvec2 const * const x,
+        real const * const q0, real * const q, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    q[i] = (grp[i] >= 0) ? x[i][0] : q0[i];
+}
+
+
+/* q += shift of the group; t = q - q0 */
+GPU_GLOBAL void k_acks2g_shift_q( int const * const grp, real const * const shift,
+        real const * const q0, real * const q, real * const t, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    if ( grp[i] >= 0 )
+    {
+        q[i] += shift[ grp[i] ];
+    }
+    t[i] = q[i] - q0[i];
+}
+
+
+/* v = H q + lambda for atoms with variable charge (H q in v), else -(chi + u) */
+GPU_GLOBAL void k_acks2g_start_v( reax_atom const * const my_atoms,
+        single_body_parameters const * const sbp, int const * const grp,
+        real const * const lambda, rvec2 const * const x, real * const v, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    if ( grp[i] >= 0 )
+    {
+        v[i] += lambda[ grp[i] ];
+    }
+    else
+    {
+        v[i] = -1.0 * (sbp[ my_atoms[i].type ].chi + x[i][1]);
+    }
+}
+
+
+/* t = r for atoms with variable charge, else 0 */
+GPU_GLOBAL void k_acks2g_mask( int const * const grp, real const * const r,
+        real * const t, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    t[i] = (grp[i] >= 0) ? r[i] : 0.0;
+}
+
+
+/* preconditioned residual: z = H t + rho for atoms with variable charge (H t in z; rho
+ * NULL: 0), else r / (-X_ii) */
+GPU_GLOBAL void k_acks2g_precond( int const * const grp, real const * const xdiag,
+        real const * const rho, real const * const r, real * const z, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    if ( grp[i] < 0 )
+    {
+        z[i] = (xdiag[i] < 0.0) ? -1.0 * r[i] / xdiag[i] : 0.0;
+    }
+    else if ( rho != NULL )
+    {
+        z[i] += rho[ grp[i] ];
+    }
+}
+
+
+/* find the groups of the atoms (the order of the atoms changes with new neighbor lists) */
+static void ACKS2G_Set_Groups( reax_system const * const system,
+        control_params const * const control, hipStream_t s )
+{
+    int blocks;
+    charge_groups const * const groups = &system->q_groups;
+    const int num = MAX( groups->num_ranges, 1 );
+    const int num_multi = MAX( groups->num_multi, 1 );
+
+    if ( d_gval == NULL )
+    {
+        sHipMalloc( (void **) &d_grp_first, sizeof(int) * num, __FILE__, __LINE__ );
+        sHipMalloc( (void **) &d_grp_last, sizeof(int) * num, __FILE__, __LINE__ );
+        sHipMalloc( (void **) &d_grp_range, sizeof(int) * num, __FILE__, __LINE__ );
+        sHipMalloc( (void **) &d_grp_range_q0, sizeof(real) * num, __FILE__, __LINE__ );
+        sHipMalloc( (void **) &d_gval, sizeof(real) * num_multi, __FILE__, __LINE__ );
+        hipHostMalloc( (void **) &h_gval, sizeof(real) * num_multi, hipHostMallocNumaUser | hipHostMallocPortable );
+        hipCheckError( );
+        hist_glam = (real *) scalloc( 4 * num_multi, sizeof(real), __FILE__, __LINE__ );
+
+        if ( groups->num_ranges > 0 )
+        {
+            sHipMemcpyAsync( d_grp_first, groups->range_first, sizeof(int) * num,
+                    hipMemcpyHostToDevice, s, __FILE__, __LINE__ );
+            sHipMemcpyAsync( d_grp_last, groups->range_last, sizeof(int) * num,
+                    hipMemcpyHostToDevice, s, __FILE__, __LINE__ );
+            sHipMemcpyAsync( d_grp_range, groups->range_group, sizeof(int) * num,
+                    hipMemcpyHostToDevice, s, __FILE__, __LINE__ );
+            sHipMemcpyAsync( d_grp_range_q0, groups->range_q0, sizeof(real) * num,
+                    hipMemcpyHostToDevice, s, __FILE__, __LINE__ );
+            hipStreamSynchronize( s );
+            hipCheckError( );
+        }
+    }
+
+    sHipCheckMalloc( (void **) &d_grp, &grp_size,
+            sizeof(int) * MAX( system->total_cap, system->N ), __FILE__, __LINE__ );
+    sHipCheckMalloc( (void **) &d_q0, &q0_size,
+            sizeof(real) * MAX( system->local_cap, system->n ), __FILE__, __LINE__ );
+
+    if ( system->N > 0 )
+    {
+        blocks = (system->N + control->gpu_block_size - 1) / control->gpu_block_size;
+
+        k_acks2g_groups <<< blocks, control->gpu_block_size, 0, s >>>
+            ( system->d_my_atoms, system->reax_param.d_sbp, groups->num_ranges,
+              d_grp_first, d_grp_last, d_grp_range, d_grp_range_q0,
+              groups->rest_group, groups->rest_q0, d_grp, d_q0, system->n, system->N );
+        hipCheckError( );
+    }
+}
+
+
+/* finish sums over the atoms of the groups (in d_gval) and sum them over the ranks */
+static void ACKS2G_Finish_Sums( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        real * const sums, hipStream_t s )
+{
+    int ret;
+    const int num_multi = system->q_groups.num_multi;
+#if defined(LOG_PERFORMANCE)
+    real time;
+#endif
+
+    sHipMemcpyAsync( h_gval, d_gval, sizeof(real) * num_multi, hipMemcpyDeviceToHost,
+            s, __FILE__, __LINE__ );
+    hipStreamSynchronize( s );
+    hipCheckError( );
+    memcpy( sums, h_gval, sizeof(real) * num_multi );
+
+    if ( control->nprocs > 1 )
+    {
+#if defined(LOG_PERFORMANCE)
+        time = Get_Time( );
+#endif
+
+        ret = MPI_Allreduce( MPI_IN_PLACE, sums, num_multi, MPI_DOUBLE, MPI_SUM,
+                MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
+
+#if defined(LOG_PERFORMANCE)
+        Update_Timing_Info( &time, &data->timing.cm_solver_allreduce );
+#endif
+    }
+}
+
+
+/* sums of a over the atoms of each group with more than one atom (all ranks) */
+static void ACKS2G_Sums( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        real const * const a, real * const sums, hipStream_t s )
+{
+    sHipMemsetAsync( d_gval, 0, sizeof(real) * system->q_groups.num_multi, s,
+            __FILE__, __LINE__ );
+
+    if ( system->n > 0 )
+    {
+        k_acks2g_sums <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( d_grp, a, d_gval, system->n );
+        hipCheckError( );
+    }
+
+    ACKS2G_Finish_Sums( system, control, data, sums, s );
+}
+
+
+/* one number for each group with more than one atom to the device (d_gval) */
+static void ACKS2G_Upload( reax_system const * const system, real const * const vals,
+        hipStream_t s )
+{
+    /* the last copy from this buffer is done: every sum waits for the stream */
+    hipStreamSynchronize( s );
+    memcpy( h_gval, vals, sizeof(real) * system->q_groups.num_multi );
+    sHipMemcpyAsync( d_gval, h_gval, sizeof(real) * system->q_groups.num_multi,
+            hipMemcpyHostToDevice, s, __FILE__, __LINE__ );
+}
+
+
+/* CG for groups of atoms with a constant total charge (see above). The initial guess of
+ * the charges and potentials is in x (native rows), on return x holds the solution.
+ * order: extrapolation order of the initial guess
+ * Returns the number of products with H. */
+static int ACKS2_CG_Groups( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data,
+        rvec2 * const x, int order, real tol, hipStream_t s )
+{
+    int i, k, nb, it, max_it, nh, conv;
+    size_t ldv;
+    real bnorm, thr, sum_chi, rr, rr_est, ex2, rz, rz_new, pbp, alpha, beta, lambda_0;
+    real *vq, *vv, *vr, *vz, *vp, *vy, *vbp, *vt;
+    real *h_buf, *ginv, *q_ex, *rho, *lambda, *lambda_p, *sums;
+    dim3 grid;
+    charge_groups const * const groups = &system->q_groups;
+    const int n = system->n;
+    const int num_multi = groups->num_multi;
+    /* sums over the groups in every iteration */
+    const int use_mult = (num_multi > 1) ? TRUE : FALSE;
+    static int warned = 0;
+
+    max_it = MAX( (int) control->cm_solver_max_iters, 1 );
+    ldv = (size_t) MAX( system->total_cap, system->N );
+
+    /* eight vectors of ldv reals in the room of four rvec2 vectors */
+    ACKS2_Alloc( ldv, 4, 4 );
+    vq = (real *) d_V;
+    vv = vq + ldv;
+    vr = vv + ldv;
+    vz = vr + ldv;
+    vp = vz + ldv;
+    vy = vp + ldv;
+    vbp = vy + ldv;
+    vt = vbp + ldv;
+
+    h_buf = (real *) scalloc( 6 * (num_multi + 1), sizeof(real), __FILE__, __LINE__ );
+    ginv = h_buf;
+    q_ex = ginv + num_multi + 1;
+    rho = q_ex + num_multi + 1;
+    lambda = rho + num_multi + 1;
+    lambda_p = lambda + num_multi + 1;
+    sums = lambda_p + num_multi + 1;
+
+    ACKS2G_Set_Groups( system, control, s );
+
+    for ( k = 0; k < num_multi; ++k )
+    {
+        lambda[k] = ACKS2_Extrap_Host( &hist_glam[4 * k], order );
+    }
+
+    /* preconditioner of the multipliers */
+    if ( use_mult == TRUE )
+    {
+        sHipMemsetAsync( d_gval, 0, sizeof(real) * num_multi, s, __FILE__, __LINE__ );
+        if ( n > 0 )
+        {
+            k_acks2g_diag <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( d_grp, d_xj, d_xv, d_xcnt, x_cap, d_gval, n );
+            hipCheckError( );
+        }
+        ACKS2G_Finish_Sums( system, control, data, sums, s );
+        for ( k = 0; k < num_multi; ++k )
+        {
+            ginv[k] = (sums[k] > 0.0) ? 1.0 / sums[k] : 0.0;
+        }
+    }
+
+    /* norm of the right-hand side: sums of chi^2, chi, and q0^2 */
+    nb = (n + ACKS2_RBS - 1) / ACKS2_RBS;
+    nb = MAX( MIN( nb, ACKS2_RMAXB ), 1 );
+    grid.x = nb;
+    grid.y = 3;
+    grid.z = 1;
+    k_acks2e_start_sums <<< grid, ACKS2_RBS, 0, s >>>
+        ( system->d_my_atoms, system->reax_param.d_sbp, x, n, d_part );
+    hipCheckError( );
+    ACKS2E_Finish_Sums( control, data, nb, 3, s );
+    bnorm = h_out[1];
+    sum_chi = h_out[2];
+    ACKS2E_Dots( system, control, data, 1, d_q0, d_q0, NULL, NULL, NULL, NULL, s );
+    bnorm = SQRT( bnorm + h_out[0] );
+    if ( bnorm == 0.0 )
+    {
+        bnorm = 1.0;
+    }
+    thr = SQR( tol * bnorm );
+
+    /* start: charges of the initial guess, shifted to the total charge of each group */
+    if ( n > 0 )
+    {
+        k_acks2g_start_q <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( d_grp, x, d_q0, vq, n );
+        hipCheckError( );
+    }
+    if ( num_multi > 0 )
+    {
+        ACKS2G_Sums( system, control, data, vq, sums, s );
+        for ( k = 0; k < num_multi; ++k )
+        {
+            sums[k] = (groups->charge[k] - sums[k]) / groups->size[k];
+        }
+        ACKS2G_Upload( system, sums, s );
+    }
+    if ( n > 0 )
+    {
+        k_acks2g_shift_q <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( d_grp, d_gval, d_q0, vq, vt, n );
+        hipCheckError( );
+    }
+
+    /* v, and r = q0 - q + X (chi + v) */
+    ACKS2E_Dist( system, control, data, workspace, mpi_data, vq, s );
+    ACKS2E_Hmv( system, control, data, workspace, vq, vv, s );
+    nh = 1;
+    if ( num_multi > 0 )
+    {
+        ACKS2G_Upload( system, lambda, s );
+    }
+    if ( n > 0 )
+    {
+        k_acks2g_start_v <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( system->d_my_atoms, system->reax_param.d_sbp, d_grp, d_gval, x, vv, n );
+        hipCheckError( );
+    }
+    ACKS2E_Dist( system, control, data, workspace, mpi_data, vv, s );
+    if ( n > 0 )
+    {
+        k_acks2e_resid0 <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( system->d_my_atoms, system->reax_param.d_sbp, d_xj, d_xv, d_xcnt, d_xdiag,
+              x_cap, vt, vv, 0.0, vr, n );
+        hipCheckError( );
+    }
+
+    /* The residual of the total charges of the groups (q_ex) also counts for the stopping
+     * test. With one group it is minus the sum of r, as the columns of X have sum 0. */
+    ACKS2E_Dots( system, control, data, 2, vr, vr, vr, NULL, NULL, NULL, s );
+    rr = h_out[0];
+    ex2 = (use_mult == TRUE) ? 0.0 : SQR( h_out[1] );
+
+    it = 0;
+    rz = 0.0;
+    beta = 0.0;
+    conv = (rr + ex2 <= thr) ? TRUE : FALSE;
+
+    while ( conv == FALSE && it < max_it )
+    {
+        /* z = preconditioner times r; r.z and r.r in one reduction */
+        if ( n > 0 )
+        {
+            k_acks2g_mask <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( d_grp, vr, vt, n );
+            hipCheckError( );
+        }
+        ACKS2E_Dist( system, control, data, workspace, mpi_data, vt, s );
+        ACKS2E_Hmv( system, control, data, workspace, vt, vz, s );
+        ++nh;
+
+        if ( use_mult == TRUE )
+        {
+            ACKS2G_Sums( system, control, data, vr, sums, s );
+            for ( k = 0; k < num_multi; ++k )
+            {
+                rho[k] = ginv[k] * (q_ex[k] + sums[k]);
+            }
+            ACKS2G_Upload( system, rho, s );
+        }
+        if ( n > 0 )
+        {
+            k_acks2g_precond <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( d_grp, d_xdiag, (use_mult == TRUE) ? d_gval : NULL, vr, vz, n );
+            hipCheckError( );
+        }
+
+        ACKS2E_Dots( system, control, data, 3, vr, vz, vr, vr, vr, NULL, s );
+        rz_new = h_out[0];
+        rr = h_out[1];
+        if ( use_mult == TRUE )
+        {
+            for ( k = 0; k < num_multi; ++k )
+            {
+                rz_new += rho[k] * q_ex[k];
+            }
+        }
+        else
+        {
+            ex2 = SQR( h_out[2] );
+        }
+        if ( rr + ex2 <= thr )
+        {
+            conv = TRUE;
+            break;
+        }
+
+        /* direction: charges y, multipliers, and v (p) */
+        if ( it > 0 )
+        {
+            beta = rz_new / rz;
+
+            if ( n > 0 )
+            {
+                k_acks2e_update_p <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                    ( beta, vz, vt, vp, vy, n );
+                hipCheckError( );
+            }
+        }
+        else if ( n > 0 )
+        {
+            sHipMemcpyAsync( vp, vz, sizeof(real) * n, hipMemcpyDeviceToDevice,
+                    s, __FILE__, __LINE__ );
+            sHipMemcpyAsync( vy, vt, sizeof(real) * n, hipMemcpyDeviceToDevice,
+                    s, __FILE__, __LINE__ );
+        }
+        rz = rz_new;
+
+        /* bp = y - X p; p.bp, r.bp, bp.bp */
+        ACKS2E_Dist( system, control, data, workspace, mpi_data, vp, s );
+        if ( n > 0 )
+        {
+            k_acks2e_bp <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( d_xj, d_xv, d_xcnt, d_xdiag, x_cap, vp, vy, vbp, n );
+            hipCheckError( );
+        }
+        if ( use_mult == TRUE )
+        {
+            ACKS2G_Sums( system, control, data, vy, sums, s );
+            for ( k = 0; k < num_multi; ++k )
+            {
+                lambda_p[k] = rho[k] + beta * lambda_p[k];
+            }
+        }
+        ACKS2E_Dots( system, control, data, 3, vp, vbp, vr, vbp, vbp, vbp, s );
+        pbp = h_out[0];
+        if ( use_mult == TRUE )
+        {
+            for ( k = 0; k < num_multi; ++k )
+            {
+                pbp -= lambda_p[k] * sums[k];
+            }
+        }
+
+        if ( pbp <= 0.0 )
+        {
+            /* the matrix is positive semidefinite: only rounding gets here */
+            break;
+        }
+        alpha = rz / pbp;
+        /* as in ACKS2_CG */
+        rr_est = rr - 2.0 * alpha * h_out[1] + alpha * alpha * h_out[2];
+
+        if ( n > 0 )
+        {
+            k_acks2e_update_x <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( alpha, vy, vp, vbp, vq, vv, vr, n );
+            hipCheckError( );
+        }
+        if ( use_mult == TRUE )
+        {
+            ex2 = 0.0;
+            for ( k = 0; k < num_multi; ++k )
+            {
+                q_ex[k] += alpha * sums[k];
+                lambda[k] += alpha * lambda_p[k];
+                ex2 += SQR( q_ex[k] );
+            }
+        }
+        ++it;
+
+        if ( rr_est + ((use_mult == TRUE) ? ex2 : 0.0) <= thr )
+        {
+            ACKS2E_Dots( system, control, data, 2, vr, vr, vr, NULL, NULL, NULL, s );
+            rr = h_out[0];
+            if ( use_mult == FALSE )
+            {
+                ex2 = SQR( h_out[1] );
+            }
+            conv = (rr + ex2 <= thr) ? TRUE : FALSE;
+        }
+    }
+
+    if ( conv == FALSE )
+    {
+        if ( system->my_rank == MASTER_NODE && (warned < 10 || warned % 1000 == 0) )
+        {
+            fprintf( stderr, "[WARNING] ACKS2: CG did not converge in %d iterations (step %d, residual %.3e of the right-hand side)\n",
+                    it, data->step, SQRT( MAX( rr + ex2, 0.0 ) ) / bnorm );
+        }
+        ++warned;
+    }
+
+    /* exact group charges */
+    if ( num_multi > 0 )
+    {
+        ACKS2G_Sums( system, control, data, vq, sums, s );
+        for ( k = 0; k < num_multi; ++k )
+        {
+            sums[k] = (groups->charge[k] - sums[k]) / groups->size[k];
+        }
+        ACKS2G_Upload( system, sums, s );
+        if ( n > 0 )
+        {
+            k_acks2g_shift_q <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( d_grp, d_gval, d_q0, vq, vt, n );
+            hipCheckError( );
+        }
+    }
+
+    /* potentials u = -(chi + v) - lambda_0 with sum 0 */
+    ACKS2E_Dots( system, control, data, 1, vv, NULL, NULL, NULL, NULL, NULL, s );
+    lambda_0 = -(sum_chi + h_out[0]) / system->bigN;
+    if ( n > 0 )
+    {
+        k_acks2e_solution <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( system->d_my_atoms, system->reax_param.d_sbp, vq, vv, lambda_0, x, n );
+        hipCheckError( );
+    }
+
+    for ( k = 0; k < num_multi; ++k )
+    {
+        for ( i = 3; i > 0; --i )
+        {
+            hist_glam[4 * k + i] = hist_glam[4 * k + i - 1];
+        }
+        hist_glam[4 * k] = lambda[k] + lambda_0;
+    }
+
+    sfree( h_buf, __FILE__, __LINE__ );
+
+    return nh;
+}
+
+
+/* reference charges of the native atoms for the polarization energy, NULL if all atoms
+ * have the same one (the sum of the potentials is 0) */
+real const * GPU_ACKS2_Reference_Charges( reax_system const * const system,
+        control_params const * const control, hipStream_t s )
+{
+    if ( system->q_groups.active == FALSE )
+    {
+        return NULL;
+    }
+
+    ACKS2G_Set_Groups( system, control, s );
+
+    return d_q0;
+}
+
+
 static void ACKS2_Check_Settings( reax_system const * const system,
         control_params const * const control )
 {
@@ -2075,7 +2783,12 @@ void GPU_ACKS2( reax_system const * const system, control_params const * const c
     xm[0] = ACKS2_Extrap_Host( hist_mu, order );
     xm[1] = ACKS2_Extrap_Host( hist_lam, order );
 
-    if ( control->cm_solver_type == CG_S )
+    if ( system->q_groups.active == TRUE )
+    {
+        iters = ACKS2_CG_Groups( system, control, data, workspace, mpi_data, d_x, order,
+                control->cm_solver_q_err, s );
+    }
+    else if ( control->cm_solver_type == CG_S )
     {
         iters = ACKS2_CG( system, control, data, workspace, mpi_data, d_x, xm,
                 control->cm_solver_q_err, s );

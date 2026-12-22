@@ -180,6 +180,7 @@ void Reset_Energies( simulation_data * const data )
     data->E_vdW = 0.0;
     data->E_Ele = 0.0;
     data->E_Pol = 0.0;
+    data->E_Elec = 0.0;
 }
 
 

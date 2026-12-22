@@ -26,6 +26,8 @@ lib_libpuremd_la_SOURCES = src/shared_mem/allocate.c \
 			   src/shared_mem/charges.h \
 			   src/shared_mem/control.c \
 			   src/shared_mem/control.h \
+			   src/shared_mem/ereaxff.c \
+			   src/shared_mem/ereaxff.h \
 			   src/shared_mem/ffield.c \
 			   src/shared_mem/ffield.h \
 			   src/shared_mem/forces.c \
@@ -129,6 +131,8 @@ lib_libpuremd_openmp_la_SOURCES = src/shared_mem/allocate.c \
 				  src/shared_mem/charges.h \
 				  src/shared_mem/control.c \
 				  src/shared_mem/control.h \
+				  src/shared_mem/ereaxff.c \
+				  src/shared_mem/ereaxff.h \
 				  src/shared_mem/ffield.c \
 				  src/shared_mem/ffield.h \
 				  src/shared_mem/forces.c \
@@ -230,6 +234,8 @@ bin_puremd_mpi_SOURCES = src/dist_mem/allocate.c \
 			 src/dist_mem/bonds.h \
 			 src/dist_mem/box.c \
 			 src/dist_mem/box.h \
+			 src/dist_mem/charge_groups.c \
+			 src/dist_mem/charge_groups.h \
 			 src/dist_mem/charges.c \
 			 src/dist_mem/charges.h \
 			 src/dist_mem/comm_tools.c \
@@ -237,6 +243,8 @@ bin_puremd_mpi_SOURCES = src/dist_mem/allocate.c \
 			 src/dist_mem/control.c \
 			 src/dist_mem/control.h \
 			 src/dist_mem/driver.c \
+			 src/dist_mem/ereaxff.c \
+			 src/dist_mem/ereaxff.h \
 			 src/dist_mem/ffield.c \
 			 src/dist_mem/ffield.h \
 			 src/dist_mem/forces.c \
@@ -315,6 +323,8 @@ bin_puremd_mpi_cuda_SOURCES = src/dist_mem/allocate.c \
 			      src/dist_mem/bonds.h \
 			      src/dist_mem/box.c \
 			      src/dist_mem/box.h \
+			      src/dist_mem/charge_groups.c \
+			      src/dist_mem/charge_groups.h \
 			      src/dist_mem/charges.c \
 			      src/dist_mem/charges.h \
 			      src/dist_mem/comm_tools.c \
@@ -322,6 +332,8 @@ bin_puremd_mpi_cuda_SOURCES = src/dist_mem/allocate.c \
 			      src/dist_mem/control.c \
 			      src/dist_mem/control.h \
 			      src/dist_mem/driver.c \
+			      src/dist_mem/ereaxff.c \
+			      src/dist_mem/ereaxff.h \
 			      src/dist_mem/ffield.c \
 			      src/dist_mem/ffield.h \
 			      src/dist_mem/forces.c \
@@ -392,6 +404,8 @@ bin_puremd_mpi_cuda_SOURCES = src/dist_mem/allocate.c \
 			      src/dist_mem/cuda/gpu_dense_lin_alg.h \
 			      src/dist_mem/cuda/gpu_environment.cu \
 			      src/dist_mem/cuda/gpu_environment.h \
+			      src/dist_mem/cuda/gpu_ereaxff.cu \
+			      src/dist_mem/cuda/gpu_ereaxff.h \
 			      src/dist_mem/cuda/gpu_forces.cu \
 			      src/dist_mem/cuda/gpu_forces.h \
 			      src/dist_mem/cuda/gpu_helpers.h \
@@ -459,6 +473,8 @@ bin_puremd_mpi_hip_SOURCES = src/dist_mem/allocate.c \
 			     src/dist_mem/bonds.h \
 			     src/dist_mem/box.c \
 			     src/dist_mem/box.h \
+			     src/dist_mem/charge_groups.c \
+			     src/dist_mem/charge_groups.h \
 			     src/dist_mem/charges.c \
 			     src/dist_mem/charges.h \
 			     src/dist_mem/comm_tools.c \
@@ -466,6 +482,8 @@ bin_puremd_mpi_hip_SOURCES = src/dist_mem/allocate.c \
 			     src/dist_mem/control.c \
 			     src/dist_mem/control.h \
 			     src/dist_mem/driver.c \
+			     src/dist_mem/ereaxff.c \
+			     src/dist_mem/ereaxff.h \
 			     src/dist_mem/ffield.c \
 			     src/dist_mem/ffield.h \
 			     src/dist_mem/forces.c \
@@ -536,6 +554,8 @@ bin_puremd_mpi_hip_SOURCES = src/dist_mem/allocate.c \
 			     src/dist_mem/hip/gpu_dense_lin_alg.h \
 			     src/dist_mem/hip/gpu_environment.cu \
 			     src/dist_mem/hip/gpu_environment.h \
+			     src/dist_mem/hip/gpu_ereaxff.cu \
+			     src/dist_mem/hip/gpu_ereaxff.h \
 			     src/dist_mem/hip/gpu_forces.cu \
 			     src/dist_mem/hip/gpu_forces.h \
 			     src/dist_mem/hip/gpu_helpers.h \

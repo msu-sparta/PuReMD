@@ -39,8 +39,13 @@
  * id type name x y z vx vy vz */
 #define RESTART_LINE "%10u%4u%8s%24.12f%24.12f%24.12f%24.12f%24.12f%24.12f\n"
 
+/* fields:
+ * first and last atom (1-based), total charge */
+#define RESTART_CONSTRAINT "MOLCHARGE%10u%10u%24.12f\n"
+
 #define READ_RESTART_HEADER " %u %u %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf"
 #define READ_RESTART_LINE " %u %u %s %lf %lf %lf %lf %lf %lf"
+#define READ_RESTART_CONSTRAINT " MOLCHARGE %u %u %lf"
 
 
 typedef struct
@@ -78,10 +83,71 @@ typedef struct
 } restart_atom;
 
 
+/* Number of charge constraints to write: with fixed charges, one for every atom
+ * (charges can come from the geometry file, which a restart does not read) */
+static uint32_t Num_Charge_Constraints( reax_system const * const system,
+        control_params const * const control )
+{
+    return control->charge_method == FIXED_CM ? system->N
+        : system->num_molec_charge_constraints;
+}
+
+
+/* Atom range (1-based) and total charge of a charge constraint to write */
+static void Get_Charge_Constraint( reax_system const * const system,
+        control_params const * const control, uint32_t i, uint32_t * const range,
+        double * const charge )
+{
+    if ( control->charge_method == FIXED_CM ) {
+        range[0] = i + 1;
+        range[1] = i + 1;
+        *charge = system->atoms[i].q;
+    } else {
+        range[0] = system->molec_charge_constraint_ranges[2 * i];
+        range[1] = system->molec_charge_constraint_ranges[2 * i + 1];
+        *charge = system->molec_charge_constraints[i];
+    }
+}
+
+
+/* Add a charge constraint read from a restart file */
+static void Add_Charge_Constraint( reax_system * const system,
+        uint32_t const * const range, double charge )
+{
+    const uint32_t n = system->num_molec_charge_constraints;
+    uint32_t max;
+
+    if ( n >= system->max_num_molec_charge_constraints ) {
+        max = MAX( 2 * n, 64 );
+
+        if ( system->max_num_molec_charge_constraints == 0 ) {
+            system->molec_charge_constraints = smalloc( sizeof(real) * max,
+                    __FILE__, __LINE__ );
+            system->molec_charge_constraint_ranges = smalloc( sizeof(uint32_t) * 2 * max,
+                    __FILE__, __LINE__ );
+        } else {
+            system->molec_charge_constraints = srealloc( system->molec_charge_constraints,
+                    sizeof(real) * max, __FILE__, __LINE__ );
+            system->molec_charge_constraint_ranges = srealloc(
+                    system->molec_charge_constraint_ranges,
+                    sizeof(uint32_t) * 2 * max, __FILE__, __LINE__ );
+        }
+
+        system->max_num_molec_charge_constraints = max;
+    }
+
+    system->molec_charge_constraint_ranges[2 * n] = range[0];
+    system->molec_charge_constraint_ranges[2 * n + 1] = range[1];
+    system->molec_charge_constraints[n] = charge;
+    ++system->num_molec_charge_constraints;
+}
+
+
 static void Write_Binary_Restart( reax_system const * const system, control_params const * const control,
         simulation_data const * const data, static_storage const * const workspace )
 {
-    uint32_t i;
+    uint32_t i, num, range[2];
+    double charge;
     char fname[MAX_STR];
     FILE *fres;
     reax_atom *p_atom;
@@ -113,6 +179,17 @@ static void Write_Binary_Restart( reax_system const * const system, control_para
         fwrite( &res_data, sizeof(restart_atom), 1, fres );
     }
 
+    /* charge constraints (optional last part of the file) */
+    num = Num_Charge_Constraints( system, control );
+    if ( num > 0 ) {
+        fwrite( &num, sizeof(uint32_t), 1, fres );
+        for ( i = 0; i < num; ++i ) {
+            Get_Charge_Constraint( system, control, i, range, &charge );
+            fwrite( range, sizeof(uint32_t), 2, fres );
+            fwrite( &charge, sizeof(double), 1, fres );
+        }
+    }
+
     sfclose( fres, __FILE__, __LINE__ );
 
 #if defined(DEBUG_FOCUS)
@@ -125,7 +202,8 @@ void Read_Binary_Restart( const char * const fname, reax_system * const system,
         control_params * const control, simulation_data * const data,
         static_storage * const workspace )
 {
-    uint32_t i;
+    uint32_t i, num, range[2];
+    double charge;
     FILE *fres;
     reax_atom *p_atom;
     restart_header res_header;
@@ -190,6 +268,20 @@ void Read_Binary_Restart( const char * const fname, reax_system * const system,
         rvec_Copy( p_atom->v, res_data.v );
     }
 
+    /* charge constraints (optional last part of the file) */
+    system->num_molec_charge_constraints = 0;
+    if ( fread( &num, sizeof(uint32_t), 1, fres ) == 1 ) {
+        for ( i = 0; i < num; ++i ) {
+            if ( fread( range, sizeof(uint32_t), 2, fres ) != 2
+                    || fread( &charge, sizeof(double), 1, fres ) != 1 ) {
+                fprintf( stderr, "[ERROR] reading restart file failed\n" \
+                        "  [INFO] reading charge constraints (%u entry)\n", i );
+                exit( INVALID_INPUT );
+            }
+            Add_Charge_Constraint( system, range, charge );
+        }
+    }
+
 #if defined(DEBUG_FOCUS)
     fprintf( stderr, "system->N: %u, i: %u\n", system->N, i );
 #endif
@@ -206,12 +298,13 @@ void Read_Binary_Restart( const char * const fname, reax_system * const system,
 static void Write_ASCII_Restart( reax_system const * const system, control_params const * const control,
         simulation_data const * const data, static_storage const * const workspace )
 {
-    uint32_t i;
+    uint32_t i, range[2];
+    double charge;
     char fname[MAX_STR];
     FILE *fres;
     reax_atom *p_atom;
 
-    snprintf( fname, MAX_STR + 8, "%s.res%u", control->sim_name, data->step );
+    snprintf( fname, MAX_STR, "%.*s.res%u", MAX_STR - 12, control->sim_name, data->step );
     fres = sfopen( fname, "w", __FILE__, __LINE__ );
 
     fprintf( fres, RESTART_HEADER,
@@ -230,6 +323,12 @@ static void Write_ASCII_Restart( reax_system const * const system, control_param
                  p_atom->v[0], p_atom->v[1], p_atom->v[2] );
     }
 
+    /* charge constraints (optional last part of the file) */
+    for ( i = 0; i < Num_Charge_Constraints( system, control ); ++i ) {
+        Get_Charge_Constraint( system, control, i, range, &charge );
+        fprintf( fres, RESTART_CONSTRAINT, range[0], range[1], charge );
+    }
+
     sfclose( fres, __FILE__, __LINE__ );
 
 #if defined(DEBUG_FOCUS)
@@ -242,7 +341,8 @@ void Read_ASCII_Restart( const char * const fname, reax_system * const system,
         control_params * const control, simulation_data * const data,
         static_storage * const workspace )
 {
-    uint32_t i, n;
+    uint32_t i, n, range[2];
+    double charge;
     FILE *fres;
     reax_atom *p_atom;
 
@@ -295,6 +395,12 @@ void Read_ASCII_Restart( const char * const fname, reax_system * const system,
             exit( INVALID_INPUT );
         }
         workspace->map_serials[workspace->orig_id[i]] = i;
+    }
+
+    /* charge constraints (optional last part of the file) */
+    system->num_molec_charge_constraints = 0;
+    while ( fscanf( fres, READ_RESTART_CONSTRAINT, &range[0], &range[1], &charge ) == 3 ) {
+        Add_Charge_Constraint( system, range, charge );
     }
 
     sfclose( fres, __FILE__, __LINE__ );

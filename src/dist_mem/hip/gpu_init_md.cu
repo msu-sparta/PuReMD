@@ -13,8 +13,10 @@
 #include "gpu_utils.h"
 
 #include "../box.h"
+#include "../charge_groups.h"
 #include "../comm_tools.h"
 #include "../control.h"
+#include "../ereaxff.h"
 #include "../grid.h"
 #include "../init_md.h"
 #include "../io_tools.h"
@@ -360,6 +362,12 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
         MPI_Barrier( MPI_COMM_WORLD );
         MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
+
+    if ( control->ereaxff == TRUE )
+    {
+        Input_Error( system->my_rank, "ereaxff = 1 needs a build with GPU_KERNEL_ATOMIC and without"
+                " GPU_ATOMIC_EV and GPU_STREAM_SINGLE_ACCUM (reax_types.h)" );
+    }
 #endif
 
     Init_MPI_Datatypes( system, workspace, mpi_data );
@@ -417,6 +425,17 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
     workspace->realloc = (int *) smalloc( sizeof(int) * RE_N, __FILE__, __LINE__ );
     sHipMalloc( (void **) &workspace->d_workspace->realloc, sizeof(int) * RE_N,
             __FILE__, __LINE__ );
+
+    /* charges of the input files (before the atoms are copied to the device) */
+    Check_eReaxFF_System( system, control );
+    if ( control->charge_method == FIXED_CM )
+    {
+        Set_Fixed_Charges( system, control );
+    }
+    else if ( control->charge_method == ACKS2_CM )
+    {
+        Init_Charge_Groups( system, control );
+    }
 
     GPU_Init_System( system, control, data, workspace, mpi_data );
     /* reset for step 0 */

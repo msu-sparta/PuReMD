@@ -102,6 +102,10 @@ uint32_t ACKS2_CG_Elim( const static_storage * const, const control_params * con
         simulation_data * const, const sparse_matrix * const, const real * const,
         const real, real * const );
 
+uint32_t ACKS2_CG_Elim_Groups( const static_storage * const, const control_params * const,
+        simulation_data * const, const reax_system * const, const sparse_matrix * const,
+        const real * const, const real, real * const );
+
 uint32_t BiCGStab( const static_storage * const, const control_params * const,
         simulation_data * const, const sparse_matrix * const, const real * const,
         const real, real * const, bool );

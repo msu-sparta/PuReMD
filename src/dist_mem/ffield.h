@@ -32,6 +32,8 @@ extern "C" {
 void Read_Force_Field_File( const char * const, reax_interaction * const,
         reax_system * const, control_params * const );
 
+void Set_Valency_Parameters( reax_interaction * const, int, int );
+
 #ifdef __cplusplus
 }
 #endif

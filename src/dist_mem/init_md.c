@@ -29,6 +29,7 @@
 
   #include "allocate.h"
   #include "box.h"
+  #include "charge_groups.h"
   #include "comm_tools.h"
   #include "control.h"
   #include "forces.h"
@@ -397,15 +398,52 @@ void Init_Simulation_Data( reax_system * const system, control_params * const co
 
 
 /************************ initialize workspace ************************/
+/* compute the coefficients of the 7-th order polynomial taper function
+ * and of its derivative
+ *
+ * swa, swb: lower and upper taper radius
+ * tap_coef: coefficients of the taper function (TAPER_COEF_SIZE entries)
+ * dtap_coef: coefficients of its derivative (DTAPER_COEF_SIZE entries) */
+void Set_Taper_Coefficients( real swa, real swb, real * const tap_coef,
+        real * const dtap_coef )
+{
+    real d1, d7;
+    real swa2, swa3;
+    real swb2, swb3;
+
+    d1 = swb - swa;
+    d7 = SEVENTH( d1 );
+    swa2 = SQR( swa );
+    swa3 = CUBE( swa );
+    swb2 = SQR( swb );
+    swb3 = CUBE( swb );
+
+    tap_coef[7] =  20.0 / d7;
+    tap_coef[6] = -70.0 * (swa + swb) / d7;
+    tap_coef[5] =  84.0 * (swa2 + 3.0 * swa * swb + swb2) / d7;
+    tap_coef[4] = -35.0 * (swa3 + 9.0 * swa2 * swb + 9.0 * swa * swb2 + swb3 ) / d7;
+    tap_coef[3] = 140.0 * (swa3 * swb + 3.0 * swa2 * swb2 + swa * swb3 ) / d7;
+    tap_coef[2] = -210.0 * (swa3 * swb2 + swa2 * swb3) / d7;
+    tap_coef[1] = 140.0 * swa3 * swb3 / d7;
+    tap_coef[0] = (-35.0 * swa3 * swb2 * swb2 + 21.0 * swa2 * swb3 * swb2
+            - 7.0 * swa * swb3 * swb3 + swb3 * swb3 * swb ) / d7;
+
+    dtap_coef[6] = 7.0 * tap_coef[7];
+    dtap_coef[5] = 6.0 * tap_coef[6];
+    dtap_coef[4] = 5.0 * tap_coef[5];
+    dtap_coef[3] = 4.0 * tap_coef[4];
+    dtap_coef[2] = 3.0 * tap_coef[3];
+    dtap_coef[1] = 2.0 * tap_coef[2];
+    dtap_coef[0] = tap_coef[1];
+}
+
+
 /* initialize coefficients of taper function and its derivative */
 void Init_Taper( control_params const * const control,  storage * const workspace,
         mpi_datatypes * const mpi_data )
 {
-    real d1, d7;
     const real swa = control->nonb_low;
     const real swb = control->nonb_cut;
-    real swa2, swa3;
-    real swb2, swb3;
 
     if ( FABS( swa ) > 0.01 )
     {
@@ -422,30 +460,7 @@ void Init_Taper( control_params const * const control,  storage * const workspac
         fprintf( stderr, "[WARNING] very low Taper-radius cutoff in force field parameters (%f)\n", swb );
     }
 
-    d1 = swb - swa;
-    d7 = SEVENTH( d1 );
-    swa2 = SQR( swa );
-    swa3 = CUBE( swa );
-    swb2 = SQR( swb );
-    swb3 = CUBE( swb );
-
-    workspace->tap_coef[7] =  20.0 / d7;
-    workspace->tap_coef[6] = -70.0 * (swa + swb) / d7;
-    workspace->tap_coef[5] =  84.0 * (swa2 + 3.0 * swa * swb + swb2) / d7;
-    workspace->tap_coef[4] = -35.0 * (swa3 + 9.0 * swa2 * swb + 9.0 * swa * swb2 + swb3 ) / d7;
-    workspace->tap_coef[3] = 140.0 * (swa3 * swb + 3.0 * swa2 * swb2 + swa * swb3 ) / d7;
-    workspace->tap_coef[2] = -210.0 * (swa3 * swb2 + swa2 * swb3) / d7;
-    workspace->tap_coef[1] = 140.0 * swa3 * swb3 / d7;
-    workspace->tap_coef[0] = (-35.0 * swa3 * swb2 * swb2 + 21.0 * swa2 * swb3 * swb2
-            - 7.0 * swa * swb3 * swb3 + swb3 * swb3 * swb ) / d7;
-
-    workspace->dtap_coef[6] = 7.0 * workspace->tap_coef[7];
-    workspace->dtap_coef[5] = 6.0 * workspace->tap_coef[6];
-    workspace->dtap_coef[4] = 5.0 * workspace->tap_coef[5];
-    workspace->dtap_coef[3] = 4.0 * workspace->tap_coef[4];
-    workspace->dtap_coef[2] = 3.0 * workspace->tap_coef[3];
-    workspace->dtap_coef[1] = 2.0 * workspace->tap_coef[2];
-    workspace->dtap_coef[0] = workspace->tap_coef[1];
+    Set_Taper_Coefficients( swa, swb, workspace->tap_coef, workspace->dtap_coef );
 }
 
 
@@ -780,6 +795,12 @@ void Initialize( reax_system * const system, control_params * const control,
         reax_list ** const lists, output_controls * const out_control,
         mpi_datatypes * const mpi_data )
 {
+    if ( control->ereaxff == TRUE )
+    {
+        Input_Error( system->my_rank, "eReaxFF is not implemented in puremd-mpi; it runs in puremd,"
+                " puremd-openmp, puremd-mpi-cuda, and puremd-mpi-hip" );
+    }
+
     /* EE and ACKS2 are not implemented in this program (their solver parts are
      * empty; version 3.7): they run in the shared memory programs, ACKS2 also in
      * the GPU programs */
@@ -787,7 +808,7 @@ void Initialize( reax_system * const system, control_params * const control,
     {
         if ( system->my_rank == MASTER_NODE )
         {
-            fprintf( stderr, "[ERROR] puremd-mpi computes charges with QEq only (charge_method 0); EE and ACKS2 run in puremd and puremd-openmp, ACKS2 also in puremd-mpi-cuda and puremd-mpi-hip. Terminating...\n" );
+            fprintf( stderr, "[ERROR] puremd-mpi computes charges with QEq only (charge_method 0); EE, ACKS2, and fixed charges run in puremd and puremd-openmp, ACKS2 and fixed charges also in puremd-mpi-cuda and puremd-mpi-hip. Terminating...\n" );
         }
         MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
@@ -900,6 +921,15 @@ static void Finalize_System( reax_system * const system, control_params * const 
     sfree( system->max_bonds, __FILE__, __LINE__ );
     sfree( system->hbonds, __FILE__, __LINE__ );
     sfree( system->max_hbonds, __FILE__, __LINE__ );
+    if ( system->max_num_molec_charge_constraints > 0 )
+    {
+        sfree( system->molec_charge_constraints, __FILE__, __LINE__ );
+        sfree( system->molec_charge_constraint_ranges, __FILE__, __LINE__ );
+        system->max_num_molec_charge_constraints = 0;
+        system->num_molec_charge_constraints = 0;
+    }
+    Finalize_Charge_Groups( system );
+
     sfree( system->cm_entries, __FILE__, __LINE__ );
     sfree( system->max_cm_entries, __FILE__, __LINE__ );
 

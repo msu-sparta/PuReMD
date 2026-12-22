@@ -23,6 +23,7 @@
 
 #include "allocate.h"
 #include "box.h"
+#include "charge_groups.h"
 #include "comm_tools.h"
 #include "tool_box.h"
 #include "vector.h"
@@ -32,7 +33,10 @@ void Write_Binary_Restart_File( reax_system *system, control_params *control,
         simulation_data *data, output_controls *out_control,
         mpi_datatypes *mpi_data )
 {
-    int i, me, np, cnt, top, ret;
+    int i, me, np, cnt, top, ret, num;
+    int *ranges;
+    real *charges;
+    double charge;
     char fname[MAX_STR];
     FILE *fres;
     restart_header res_header;
@@ -104,10 +108,28 @@ void Write_Binary_Restart_File( reax_system *system, control_params *control,
         }
     }
 
+    num = Gather_Charge_Constraints( system, control, &ranges, &charges );
+
     /* master node dumps out the restart file */
     if ( me == MASTER_NODE )
     {
         fwrite( buffer, system->bigN, sizeof(restart_atom), fres );
+
+        /* charge constraints (optional last part of the file) */
+        if ( num > 0 )
+        {
+            fwrite( &num, sizeof(int), 1, fres );
+            for ( i = 0; i < num; ++i )
+            {
+                charge = charges[i];
+                fwrite( &ranges[2 * i], sizeof(int), 2, fres );
+                fwrite( &charge, sizeof(double), 1, fres );
+            }
+
+            sfree( ranges, __FILE__, __LINE__ );
+            sfree( charges, __FILE__, __LINE__ );
+        }
+
         sfclose( fres, __FILE__, __LINE__ );
     }
 
@@ -119,14 +141,16 @@ void Write_Restart_File( reax_system *system, control_params *control,
         simulation_data *data, output_controls *out_control,
         mpi_datatypes *mpi_data )
 {
-    int i, me, np, buffer_len, buffer_req, cnt, ret;
+    int i, me, np, buffer_len, buffer_req, cnt, ret, num;
+    int *ranges;
+    real *charges;
     char fname[MAX_STR], *line, *buffer;
     FILE *fres;
     reax_atom *p_atom;
     MPI_Status status;
 
     fres = NULL;
-    line = smalloc( sizeof(char) * RESTART_LINE_LEN, __FILE__, __LINE__ );
+    line = smalloc( sizeof(char) * (RESTART_LINE_LEN + 1), __FILE__, __LINE__ );
     me = system->my_rank;
     np = control->nprocs;
 
@@ -197,10 +221,26 @@ void Write_Restart_File( reax_system *system, control_params *control,
         buffer[buffer_len] = '\0';
     }
 
+    num = Gather_Charge_Constraints( system, control, &ranges, &charges );
+
     /* master node dumps out the restart file */
     if ( me == MASTER_NODE )
     {
         fprintf( fres, "%s", buffer );
+
+        /* charge constraints (optional last part of the file) */
+        if ( num > 0 )
+        {
+            for ( i = 0; i < num; ++i )
+            {
+                fprintf( fres, RESTART_CONSTRAINT, ranges[2 * i], ranges[2 * i + 1],
+                        charges[i] );
+            }
+
+            sfree( ranges, __FILE__, __LINE__ );
+            sfree( charges, __FILE__, __LINE__ );
+        }
+
         sfclose( fres, __FILE__, __LINE__ );
     }
     sfree( buffer, __FILE__, __LINE__ );
@@ -244,7 +284,8 @@ void Read_Binary_Restart_File( const char * const res_file, reax_system *system,
         control_params *control, simulation_data *data,
         storage *workspace, mpi_datatypes *mpi_data )
 {
-    int i, top;
+    int i, top, num, range[2];
+    double charge;
     FILE *fres;
     restart_header res_header;
     restart_atom res_atom;
@@ -327,6 +368,23 @@ void Read_Binary_Restart_File( const char * const res_file, reax_system *system,
         }
     }
 
+    /* charge constraints (optional last part of the file) */
+    if ( fread( &num, sizeof(int), 1, fres ) == 1 )
+    {
+        for ( i = 0; i < num; ++i )
+        {
+            if ( fread( range, sizeof(int), 2, fres ) != 2
+                    || fread( &charge, sizeof(double), 1, fres ) != 1 )
+            {
+                fprintf( stderr, "[ERROR] reading the charge constraints of the restart file failed"
+                        " (entry %d). Terminating...\n", i );
+                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+            }
+
+            Add_Charge_Constraint( system, range[0], range[1], charge );
+        }
+    }
+
     sfclose( fres, __FILE__, __LINE__ );
 
     data->step = data->prev_steps;
@@ -375,7 +433,8 @@ void Read_Restart_File( const char * const res_file, reax_system *system,
         control_params *control, simulation_data *data,
         storage *workspace, mpi_datatypes *mpi_data )
 {
-    int i, c, top;
+    int i, c, top, range[2];
+    double charge;
     FILE *fres;
     char *s, **tmp;
     int orig_id_temp, type_temp;
@@ -516,6 +575,13 @@ void Read_Restart_File( const char * const res_file, reax_system *system,
             top++;
         }
     }
+
+    /* charge constraints (optional last part of the file) */
+    while ( fscanf( fres, READ_RESTART_CONSTRAINT, &range[0], &range[1], &charge ) == 3 )
+    {
+        Add_Charge_Constraint( system, range[0], range[1], charge );
+    }
+
     sfclose( fres, __FILE__, __LINE__ );
 
     /* free memory allocations at the top */

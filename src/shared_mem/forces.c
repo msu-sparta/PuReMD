@@ -28,6 +28,7 @@
 #include "bond_orders.h"
 #include "bonds.h"
 #include "charges.h"
+#include "ereaxff.h"
 #include "ffield.h"
 #include "hydrogen_bonds.h"
 #if defined(TEST_FORCES)
@@ -74,7 +75,11 @@ void Init_Bonded_Force_Functions( control_params * const control )
 {
     control->intr_funcs[0] = &BO;
     control->intr_funcs[1] = &Bonds;
-    control->intr_funcs[2] = &Atom_Energy;
+    if ( control->ereaxff == TRUE ) {
+        control->intr_funcs[2] = &eReaxFF_Atom_Energy;
+    } else {
+        control->intr_funcs[2] = &Atom_Energy;
+    }
     control->intr_funcs[3] = &Valence_Angles;
     control->intr_funcs[4] = &Torsion_Angles;
     if ( control->hbond_cut > 0.0 ) {
@@ -171,6 +176,10 @@ static void Compute_NonBonded_Forces( reax_system *system, control_params *contr
 
     if ( control->charge_method == ACKS2_CM ) {
         Coulomb_Energy_ACKS2( system, control, data, workspace, lists, out_control );
+    }
+
+    if ( control->ereaxff == TRUE ) {
+        eReaxFF_Electron_Energy( system, control, data, workspace, lists, out_control );
     }
 
     if ( control->polarization_energy_enabled == TRUE ) {
@@ -352,6 +361,43 @@ static inline real Init_Charge_Matrix_Entry( reax_system const * const system,
 }
 
 
+/* Last rows of the ACKS2 matrix (lower triangle): row 2N holds the sum of the potentials,
+ * and row 2N + 1 + k the total charge of group k; the diagonal entries are explicit zeros
+ *
+ * returns: FALSE if the matrix is out of space, TRUE otherwise */
+static bool Init_Charge_Matrix_Constraint_Rows_ACKS2( reax_system const * const system,
+        sparse_matrix * const H )
+{
+    uint32_t i, k, row, top, count;
+
+    for ( row = 2 * system->N; row < system->N_cm; ++row ) {
+        k = row - 2 * system->N - 1;
+        count = row == 2 * system->N ? system->N
+            : system->q_group_start[k + 1] - system->q_group_start[k];
+        top = H->start[row];
+
+        if ( top + count + 1 > H->m ) {
+            return FALSE;
+        }
+
+        for ( i = 0; i < count; ++i ) {
+            H->j[top] = row == 2 * system->N ? system->N + i
+                : system->q_group_atoms[system->q_group_start[k] + i];
+            H->val[top] = 1.0;
+            ++top;
+        }
+
+        H->j[top] = row;
+        H->val[top] = 0.0;
+        ++top;
+
+        H->end[row] = top;
+    }
+
+    return TRUE;
+}
+
+
 static bool Init_Charge_Matrix_Remaining_Entries( reax_system const * const system,
         control_params const * const control, reax_list const * const far_nbr_list,
         sparse_matrix * const H )
@@ -364,6 +410,7 @@ static bool Init_Charge_Matrix_Remaining_Entries( reax_system const * const syst
 
     switch ( control->charge_method ) {
         case QEQ_CM:
+        case FIXED_CM:
             break;
 
         case EE_CM:
@@ -532,12 +579,9 @@ static bool Init_Charge_Matrix_Remaining_Entries( reax_system const * const syst
                 }
             }
 
-            /* second to last row */
-            Htop = H->start[system->N_cm - 2];
-
-            /* place accumulated diagonal entries (needed second to last row marker above before this code) */
+            /* place accumulated diagonal entries */
             for ( i = system->N; i < 2 * system->N; ++i ) {
-                for ( pj = H->start[i]; pj < H->start[i + 1]; ++pj ) {
+                for ( pj = H->start[i]; pj < H->end[i]; ++pj ) {
                     if ( H->j[pj] == i ) {
                         H->val[pj] = X_diag[i - system->N];
                         break;
@@ -545,53 +589,10 @@ static bool Init_Charge_Matrix_Remaining_Entries( reax_system const * const syst
                 }
             }
 
-            /* coupling with the kinetic energy potential */
-            for ( i = 0; i < system->N; ++i ) {
-                if ( Htop < H->m ) {
-                    H->j[Htop] = system->N + i;
-                    H->val[Htop] = 1.0;
-                    ++Htop;
-                } else {
-                    flag = FALSE;
-                    break;
-                }
-            }
-
-            /* explicitly store zero on diagonal */
-            if ( Htop < H->m ) {
-                H->j[Htop] = system->N_cm - 2;
-                H->val[Htop] = 0.0;
-                ++Htop;
-            } else {
+            /* coupling with the kinetic energy potential, and total charge constraints */
+            if ( Init_Charge_Matrix_Constraint_Rows_ACKS2( system, H ) == FALSE ) {
                 flag = FALSE;
             }
-
-            H->end[system->N_cm - 2] = Htop;
-
-            /* last row */
-            Htop = H->start[system->N_cm - 1];
-
-            for ( i = 0; i < system->N; ++i ) {
-                if ( Htop < H->m ) {
-                    H->j[Htop] = i;
-                    H->val[Htop] = 1.0;
-                    ++Htop;
-                } else {
-                    flag = FALSE;
-                    break;
-                }
-            }
-
-            /* explicitly store zero on diagonal */
-            if ( Htop < H->m ) {
-                H->j[Htop] = system->N_cm - 1;
-                H->val[Htop] = 0.0;
-                ++Htop;
-            } else {
-                flag = FALSE;
-            }
-
-            H->end[system->N_cm - 1] = Htop;
 
             sfree( X_diag, __FILE__, __LINE__ );
             break;
@@ -616,6 +617,7 @@ static bool Init_Charge_Matrix_Remaining_Entries2( reax_system const * const sys
 
     switch ( control->charge_method ) {
         case QEQ_CM:
+        case FIXED_CM:
             break;
 
         case EE_CM:
@@ -880,20 +882,16 @@ static bool Init_Charge_Matrix_Remaining_Entries2( reax_system const * const sys
                 }
             }
 
-            /* second to last row */
-            Htop = H->start[system->N_cm - 2];
-            H_sp_top = H_sp->start[system->N_cm - 2];
-
-            /* place accumulated diagonal entries (needed second to last row marker above before this code) */
+            /* place accumulated diagonal entries */
             for ( i = system->N; i < 2 * system->N; ++i ) {
-                for ( pj = H->start[i]; pj < H->start[i + 1]; ++pj ) {
+                for ( pj = H->start[i]; pj < H->end[i]; ++pj ) {
                     if ( H->j[pj] == i ) {
                         H->val[pj] = X_diag[i - system->N];
                         break;
                     }
                 }
 
-                for ( pj = H_sp->start[i]; pj < H_sp->start[i + 1]; ++pj ) {
+                for ( pj = H_sp->start[i]; pj < H_sp->end[i]; ++pj ) {
                     if ( H_sp->j[pj] == i ) {
                         H_sp->val[pj] = X_diag[i - system->N];
                         break;
@@ -901,90 +899,11 @@ static bool Init_Charge_Matrix_Remaining_Entries2( reax_system const * const sys
                 }
             }
 
-            /* coupling with the kinetic energy potential */
-            for ( i = 0; i < system->N; ++i ) {
-                if ( Htop < H->m ) {
-                    H->j[Htop] = system->N + i;
-                    H->val[Htop] = 1.0;
-                    ++Htop;
-                } else {
-                    flag = FALSE;
-                    break;
-                }
-
-                if ( H_sp_top < H_sp->m ) {
-                    H_sp->j[H_sp_top] = system->N + i;
-                    H_sp->val[H_sp_top] = 1.0;
-                    ++H_sp_top;
-                } else {
-                    flag = FALSE;
-                    break;
-                }
-            }
-
-            /* explicitly store zero on diagonal */
-            if ( Htop < H->m ) {
-                H->j[Htop] = system->N_cm - 2;
-                H->val[Htop] = 0.0;
-                ++Htop;
-            } else {
+            /* coupling with the kinetic energy potential, and total charge constraints */
+            if ( Init_Charge_Matrix_Constraint_Rows_ACKS2( system, H ) == FALSE
+                    || Init_Charge_Matrix_Constraint_Rows_ACKS2( system, H_sp ) == FALSE ) {
                 flag = FALSE;
             }
-
-            if ( H_sp_top < H_sp->m ) {
-                H_sp->j[H_sp_top] = system->N_cm - 2;
-                H_sp->val[H_sp_top] = 0.0;
-                ++H_sp_top;
-            } else {
-                flag = FALSE;
-            }
-
-            H->end[system->N_cm - 2] = Htop;
-            H_sp->end[system->N_cm - 2] = H_sp_top;
-
-            /* last row */
-            H->start[system->N_cm - 1] = Htop;
-            H_sp->start[system->N_cm - 1] = H_sp_top;
-
-            for ( i = 0; i < system->N; ++i ) {
-                if ( Htop < H->m ) {
-                    H->j[Htop] = i;
-                    H->val[Htop] = 1.0;
-                    ++Htop;
-                } else {
-                    flag = FALSE;
-                    break;
-                }
-
-                if ( H_sp_top < H_sp->m ) {
-                    H_sp->j[H_sp_top] = i;
-                    H_sp->val[H_sp_top] = 1.0;
-                    ++H_sp_top;
-                } else {
-                    flag = FALSE;
-                    break;
-                }
-            }
-
-            /* explicitly store zero on diagonal */
-            if ( Htop < H->m ) {
-                H->j[Htop] = system->N_cm - 1;
-                H->val[Htop] = 0.0;
-                ++Htop;
-            } else {
-                flag = FALSE;
-            }
-
-            if ( H_sp_top < H_sp->m ) {
-                H_sp->j[H_sp_top] = system->N_cm - 1;
-                H_sp->val[H_sp_top] = 0.0;
-                ++H_sp_top;
-            } else {
-                flag = FALSE;
-            }
-
-            H->end[system->N_cm - 1] = Htop;
-            H_sp->end[system->N_cm - 1] = H_sp_top;
 
             sfree( X_diag, __FILE__, __LINE__ );
             break;
@@ -1895,6 +1814,7 @@ static void Estimate_Storages_CM( reax_system const * const system,
 
     switch ( control->charge_method ) {
         case QEQ_CM:
+        case FIXED_CM:
             break;
 
         case EE_CM:
@@ -1919,8 +1839,11 @@ static void Estimate_Storages_CM( reax_system const * const system,
             for ( k = system->N; k < 2 * system->N; ++k ) {
                 system->cm_entries[k] = system->cm_entries[k - system->N] + 1;
             }
-            system->cm_entries[system->N_cm - 2] = system->N + 1;
-            system->cm_entries[system->N_cm - 2 - 1] = system->N + 1;
+            system->cm_entries[2 * system->N] = system->N + 1;
+            for ( k = 0; k < system->num_q_groups; ++k ) {
+                system->cm_entries[2 * system->N + 1 + k]
+                    = system->q_group_start[k + 1] - system->q_group_start[k] + 1;
+            }
             break;
 
         default:

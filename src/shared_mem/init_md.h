@@ -25,6 +25,8 @@
 #include "reax_types.h"
 
 
+void Set_Taper_Coefficients( real, real, real * const, real * const );
+
 void Initialize( reax_system*, control_params*, simulation_data*,
         static_storage*, reax_list**, output_controls*, evolve_function*,
         bool, bool );

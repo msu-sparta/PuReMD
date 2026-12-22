@@ -234,6 +234,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
             val = atof(tmp[3]);
             reax->sbp[i].p_ovun5 = val;
             val = atof(tmp[4]);
+            reax->sbp[i].p_el_ovun = val;
             val = atof(tmp[5]);
             reax->sbp[i].chi = val;
             val = atof(tmp[6]);
@@ -262,6 +263,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
             val = atof(tmp[1]);
             reax->sbp[i].p_lp2 = val;
             val = atof(tmp[2]);
+            reax->sbp[i].p_el_share = val;
             val = atof(tmp[3]);
             reax->sbp[i].b_o_131 = val;
             val = atof(tmp[4]);
@@ -271,6 +273,7 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
             val = atof(tmp[6]);
             reax->sbp[i].b_s_acks2 = val;
             val = atof(tmp[7]);
+            reax->sbp[i].p_el_alpha = val;
         }
 
         /* line 4  */
@@ -289,8 +292,10 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
             val = atof(tmp[1]);
             reax->sbp[i].p_val3 = val;
             val = atof(tmp[2]);
+            reax->sbp[i].p_el_beta = val;
             val = atof(tmp[3]);
             reax->sbp[i].valency_val = val;
+            reax->sbp[i].valency_val_ff = val;
             val = atof(tmp[4]);
             reax->sbp[i].p_val5 = val;
             val = atof(tmp[5]);
@@ -388,18 +393,6 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
 #if defined(DEBUG_FOCUS)
     fprintf( stderr, "p%d: vdWaals type: %d\n", system->my_rank, reax->gp.vdw_type );
 #endif
-
-    /* Equate vval3 to valf for first-row elements (25/10/2004) */
-    for ( i = 0; i < reax->num_atom_types; i++ )
-    {
-        if ( reax->sbp[i].mass < 21 &&
-                reax->sbp[i].valency_val != reax->sbp[i].valency_boc )
-        {
-            fprintf( stderr, "[WARNING] p%d: changed valency_val to valency_boc for atom type %s\n",
-                    system->my_rank, reax->sbp[i].name );
-            reax->sbp[i].valency_val = reax->sbp[i].valency_boc;
-        }
-    }
 
     for ( i = 0; i < reax->num_atom_types; i++ )
         for ( j = 0; j < reax->num_atom_types; j++ )
@@ -502,6 +495,8 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
             reax->tbp[ index2 ].ovc = val;
 
             val = atof(tmp[7]);
+            reax->tbp[ index1 ].p_el_ovun = val;
+            reax->tbp[ index2 ].p_el_ovun = val;
         }
     }
 
@@ -914,4 +909,41 @@ void Read_Force_Field_File( const char * const ffield_file, reax_interaction * c
     sfree( tor_flag, __FILE__, __LINE__ );
 
     sfclose( fp, __FILE__, __LINE__ );
+}
+
+
+/* Set the valencies which depend on the variant of the force field
+ *
+ * NOTE: the force field file is parsed before the control file,
+ * so this function must be called after both are parsed
+ */
+void Set_Valency_Parameters( reax_interaction * const reax, int my_rank, int ereaxff )
+{
+    int i;
+    single_body_parameters *sbp;
+
+    for ( i = 0; i < reax->num_atom_types; i++ )
+    {
+        sbp = &reax->sbp[i];
+        sbp->valency_val = sbp->valency_val_ff;
+
+        if ( ereaxff == TRUE )
+        {
+            sbp->valency_bo = sbp->valency_val;
+            sbp->valency_coa = sbp->valency_val;
+        }
+        else
+        {
+            /* Equate vval3 to valf for first-row elements (25/10/2004) */
+            if ( sbp->mass < 21 && sbp->valency_val != sbp->valency_boc )
+            {
+                fprintf( stderr, "[WARNING] p%d: changed valency_val to valency_boc for atom type %s\n",
+                        my_rank, sbp->name );
+                sbp->valency_val = sbp->valency_boc;
+            }
+
+            sbp->valency_bo = sbp->valency;
+            sbp->valency_coa = sbp->valency_boc;
+        }
+    }
 }

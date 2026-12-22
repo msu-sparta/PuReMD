@@ -27,7 +27,7 @@
 
 void GPU_Compute_Atom_Energy( reax_system const * const,
         control_params const * const, simulation_data * const, storage * const,
-        reax_list **, output_controls const * const );
+        reax_list **, output_controls const * const, mpi_datatypes * const );
 
 
 #endif

@@ -23,6 +23,7 @@
 
 #include "allocate.h"
 #include "box.h"
+#include "charge_groups.h"
 #include "comm_tools.h"
 #include "tool_box.h"
 #include "vector.h"
@@ -317,7 +318,7 @@ void Read_PDB_File( const char * const pdb_file, reax_system * const system,
     char occupancy[9], temp_factor[9];
     char seg_id[9], element[9], charge[9];
     char alt_loc, chain_id, icode;
-    int i, c, c1, pdb_serial, top;
+    int i, c, c1, pdb_serial, top, atom_index;
     real q;
     rvec x;
     reax_atom *atom;
@@ -372,6 +373,7 @@ void Read_PDB_File( const char * const pdb_file, reax_system * const system,
     c = 0;
     c1 = 0;
     top = 0;
+    atom_index = 0;
 
     s[0] = 0;
     for ( i = 0; i < c1; ++i )
@@ -466,6 +468,8 @@ void Read_PDB_File( const char * const pdb_file, reax_system * const system,
                 ++(system->total_H_atoms);
             }
 
+            ++atom_index;
+
             /* if the point is inside my_box, add it to my lists */
             Make_Point( strtod( &s_x[0], &endptr ),
                     strtod( &s_y[0], &endptr ),
@@ -478,7 +482,9 @@ void Read_PDB_File( const char * const pdb_file, reax_system * const system,
                 /* store orig_id, type, name and coord info of the new atom */
                 atom = &system->my_atoms[top];
                 pdb_serial = (int) strtod( &serial[0], &endptr );
-                atom->orig_id = pdb_serial;
+                /* the original ids must follow the order of the file for
+                 * the charge constraints of a restart file */
+                atom->orig_id = (control->charge_method == FIXED_CM) ? atom_index : pdb_serial;
 
                 atom->type = Get_Atom_Type( &system->reax_param, element, sizeof(element) );
                 strncpy( atom->name, atom_name, sizeof(atom->name) - 1 );
@@ -727,7 +733,7 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
     char element[6], charge[9];
     char chain_id;
     char s_a[12], s_b[12], s_c[12], s_alpha[12], s_beta[12], s_gamma[12];
-    int i, n, atom_cnt, token_cnt, bgf_serial, ratom;
+    int i, n, atom_cnt, token_cnt, bgf_serial, ratom, atom_index, file_order;
     real q;
     rvec x;
 
@@ -752,6 +758,10 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
     /* initialize the simulation environment */
     Setup_Environment( system, control, mpi_data );
 
+    /* the atom ranges of charge constraints (MOLCHARGE lines) count the atoms
+     * in the order of the file; the original ids must follow this order, too */
+    file_order = (control->charge_method == FIXED_CM) ? TRUE : FALSE;
+
     while ( fgets( line, MAX_LINE, bgf ) )
     {
         tokens[0][0] = '\0';
@@ -761,6 +771,10 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
                 || strncmp( tokens[0], "HETATM", 6 ) == 0 )
         {
             ++n;
+        }
+        else if ( strncmp( tokens[0], "MOLCHARGE", 9 ) == 0 )
+        {
+            file_order = TRUE;
         }
 
         line[0] = '\0';
@@ -790,6 +804,7 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
     bgf = sfopen( bgf_file, "r", __FILE__, __LINE__ );
     atom_cnt = 0;
     token_cnt = 0;
+    atom_index = 0;
 
     while ( fgets( line, MAX_LINE, bgf ) )
     {
@@ -846,6 +861,8 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
                 ++(system->total_H_atoms);
             }
 
+            ++atom_index;
+
             Make_Point( strtod( s_x, &endptr ), strtod( s_y, &endptr ),
                         strtod( s_z, &endptr ), &x );
 
@@ -858,7 +875,7 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
                 bgf_serial = strtod( serial, &endptr );
                 Check_Input_Range( bgf_serial, 0, MAX_ATOM_ID, "Invalid bgf serial" );
 //                workspace->map_serials[bgf_serial] = atom_cnt;
-                system->my_atoms[atom_cnt].orig_id = bgf_serial;
+                system->my_atoms[atom_cnt].orig_id = (file_order == TRUE) ? atom_index : bgf_serial;
 
                 errno = 0;
                 q = strtod( charge, &endptr );
@@ -923,6 +940,19 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
 //                    }
 //                }
 //            }
+        }
+        /* charge constraint: first atom, last atom, total charge */
+        else if ( strncmp( tokens[0], "MOLCHARGE", 9 ) == 0 )
+        {
+            if ( token_cnt != 4 )
+            {
+                Input_Error( system->my_rank, "BGF file: a MOLCHARGE line needs three values"
+                        " (first atom, last atom, total charge)" );
+            }
+
+            Add_Charge_Constraint( system, sstrtol( tokens[1], __FILE__, __LINE__ ),
+                    sstrtol( tokens[2], __FILE__, __LINE__ ),
+                    sstrtod( tokens[3], __FILE__, __LINE__ ) );
         }
 
         /* clear previous input line */

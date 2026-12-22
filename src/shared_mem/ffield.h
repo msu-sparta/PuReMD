@@ -35,5 +35,7 @@
 void Read_Force_Field( const char * const, reax_system * const,
         reax_interaction * const );
 
+void Set_Valency_Parameters( reax_interaction * const, bool );
+
 
 #endif

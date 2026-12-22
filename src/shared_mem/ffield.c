@@ -209,6 +209,7 @@ void Read_Force_Field( const char * const ffield_file,
             val = sstrtod( tmp[3], __FILE__, __LINE__ );
             reax->sbp[i].p_ovun5 = val;
             val = sstrtod( tmp[4], __FILE__, __LINE__ );
+            reax->sbp[i].p_el_ovun = val;
             val = sstrtod( tmp[5], __FILE__, __LINE__ );
             reax->sbp[i].chi = val;
             val = sstrtod( tmp[6], __FILE__, __LINE__ );
@@ -233,6 +234,7 @@ void Read_Force_Field( const char * const ffield_file,
             val = sstrtod( tmp[1], __FILE__, __LINE__ );
             reax->sbp[i].p_lp2 = val;
             val = sstrtod( tmp[2], __FILE__, __LINE__ );
+            reax->sbp[i].p_el_share = val;
             val = sstrtod( tmp[3], __FILE__, __LINE__ );
             reax->sbp[i].b_o_131 = val;
             val = sstrtod( tmp[4], __FILE__, __LINE__ );
@@ -242,6 +244,7 @@ void Read_Force_Field( const char * const ffield_file,
             val = sstrtod( tmp[6], __FILE__, __LINE__ );
             reax->sbp[i].b_s_acks2 = val;
             val = sstrtod( tmp[7], __FILE__, __LINE__ );
+            reax->sbp[i].p_el_alpha = val;
 
             /* line 4  */
             if ( fgets( s, MAX_LINE, fp ) == NULL ) {
@@ -256,8 +259,10 @@ void Read_Force_Field( const char * const ffield_file,
             val = sstrtod( tmp[1], __FILE__, __LINE__ );
             reax->sbp[i].p_val3 = val;
             val = sstrtod( tmp[2], __FILE__, __LINE__ );
+            reax->sbp[i].p_el_beta = val;
             val = sstrtod( tmp[3], __FILE__, __LINE__ );
             reax->sbp[i].valency_val = val;
+            reax->sbp[i].valency_val_ff = val;
             val = sstrtod( tmp[4], __FILE__, __LINE__ );
             reax->sbp[i].p_val5 = val;
             val = sstrtod( tmp[5], __FILE__, __LINE__ );
@@ -340,16 +345,6 @@ void Read_Force_Field( const char * const ffield_file,
 #if defined(DEBUG_FOCUS)
         fprintf( stderr, "[INFO] vdWaals type: %d\n", reax->gp.vdw_type );
 #endif
-
-        /* Equate vval3 to valf for first-row elements (25/10/2004) */
-        for ( i = 0; i < reax->num_atom_types; i++ ) {
-            if ( reax->sbp[i].mass < 21.0
-                    && reax->sbp[i].valency_val != reax->sbp[i].valency_boc ) {
-                fprintf( stderr, "[WARNING] changed valency_val to valency_boc for %s\n",
-                         reax->sbp[i].name );
-                reax->sbp[i].valency_val = reax->sbp[i].valency_boc;
-            }
-        }
 
         /* next line is number of two body combination and some comments */
         if ( fgets( s, MAX_LINE, fp ) == NULL ) {
@@ -436,6 +431,8 @@ void Read_Force_Field( const char * const ffield_file,
                 reax->tbp[IDX_TBP(k, j, n)].ovc = val;
 
                 val = sstrtod( tmp[7], __FILE__, __LINE__ );
+                reax->tbp[IDX_TBP(j, k, n)].p_el_ovun = val;
+                reax->tbp[IDX_TBP(k, j, n)].p_el_ovun = val;
             }
         }
 
@@ -797,4 +794,36 @@ void Read_Force_Field( const char * const ffield_file,
     }
 
     sfclose( fp, __FILE__, __LINE__ );
+}
+
+
+/* Set the valencies which depend on the variant of the force field
+ *
+ * NOTE: the force field file is parsed before the control file,
+ * so this function must be called after both are parsed
+ */
+void Set_Valency_Parameters( reax_interaction * const reax, bool ereaxff )
+{
+    uint32_t i;
+    single_body_parameters *sbp;
+
+    for ( i = 0; i < reax->num_atom_types; i++ ) {
+        sbp = &reax->sbp[i];
+        sbp->valency_val = sbp->valency_val_ff;
+
+        if ( ereaxff == TRUE ) {
+            sbp->valency_bo = sbp->valency_val;
+            sbp->valency_coa = sbp->valency_val;
+        } else {
+            /* Equate vval3 to valf for first-row elements (25/10/2004) */
+            if ( sbp->mass < 21.0 && sbp->valency_val != sbp->valency_boc ) {
+                fprintf( stderr, "[WARNING] changed valency_val to valency_boc for %s\n",
+                         sbp->name );
+                sbp->valency_val = sbp->valency_boc;
+            }
+
+            sbp->valency_bo = sbp->valency;
+            sbp->valency_coa = sbp->valency_boc;
+        }
+    }
 }

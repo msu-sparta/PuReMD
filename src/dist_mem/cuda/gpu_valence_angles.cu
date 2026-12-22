@@ -349,7 +349,7 @@ GPU_GLOBAL void k_valence_angles_part1( reax_atom const * const my_atoms,
                             /* calculate valency angle conjugation energy */
                             const real p_coa1 = thbp->p_coa1;
 
-                            exp_coa2 = EXP( p_coa2 * Delta_boc_j );
+                            exp_coa2 = EXP( p_coa2 * (total_bond_order[j] - sbp[type_j].valency_coa) );
                             e_coa = p_coa1
                                 * EXP( -p_coa4 * SQR(BOA_ij - 1.5) )
                                 * EXP( -p_coa4 * SQR(BOA_jk - 1.5) )
@@ -617,7 +617,7 @@ GPU_GLOBAL void k_valence_angles_part1_opt( reax_atom const * const my_atoms,
         /* factors that depend only on atom j */
         const real exp_pen3_j = (j < n) ? EXP( -p_pen3 * Delta_j ) : 0.0;
         const real exp_pen4_j = (j < n) ? EXP(  p_pen4 * Delta_j ) : 0.0;
-        const real exp_coa2_j = (j < n) ? EXP( p_coa2 * Delta_boc_j ) : 0.0;
+        const real exp_coa2_j = (j < n) ? EXP( p_coa2 * (total_bond_order[j] - sbp[type_j].valency_coa) ) : 0.0;
         const real exp_val10_j = (j < n) ? EXP( -p_val10 * (2.0 - SBO2) ) : 0.0;
 
         /* One lane per ordered pair of bonds (pi, pk) of atom j, instead of a serial
@@ -1212,7 +1212,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_VAL_LIST) k_valence_angles_
         /* factors that depend only on atom j */
         const real exp_pen3_j = (j < n) ? EXP( -p_pen3 * Delta_j ) : 0.0;
         const real exp_pen4_j = (j < n) ? EXP(  p_pen4 * Delta_j ) : 0.0;
-        const real exp_coa2_j = (j < n) ? EXP( p_coa2 * Delta_boc_j ) : 0.0;
+        const real exp_coa2_j = (j < n) ? EXP( p_coa2 * (total_bond_order[j] - sbp[type_j].valency_coa) ) : 0.0;
         const real exp_val10_j = (j < n) ? EXP( -p_val10 * (2.0 - SBO2) ) : 0.0;
 
         /* One lane per ordered pair of bonds (pi, pk) of atom j, instead of a serial
@@ -2036,7 +2036,7 @@ GPU_GLOBAL void k_valence_angles_part1_no_cache_opt( reax_atom const * const my_
                                     /* calculate valency angle conjugation energy */
                                     const real p_coa1 = thbp->p_coa1;
 
-                                    exp_coa2 = EXP( p_coa2 * Delta_boc_j );
+                                    exp_coa2 = EXP( p_coa2 * (total_bond_order[j] - sbp[type_j].valency_coa) );
                                     e_coa = p_coa1
                                         * EXP( -p_coa4 * SQR(BOA_ij - 1.5) )
                                         * EXP( -p_coa4 * SQR(BOA_jk - 1.5) )

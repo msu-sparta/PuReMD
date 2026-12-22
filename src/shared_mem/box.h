@@ -37,22 +37,22 @@ void Update_Box_Isotropic( simulation_box*, real );
 void Update_Box_Semi_Isotropic( simulation_box*, rvec );
 
 uint32_t Find_Non_Periodic_Far_Neighbors( rvec, rvec, uint32_t, uint32_t,
-        simulation_box const * const, real, far_neighbor_data * const, uint32_t );
+        simulation_box const * const, real, real, far_neighbor_data * const, uint32_t );
 
 uint32_t Count_Non_Periodic_Far_Neighbors( rvec, rvec, uint32_t, uint32_t,
-        simulation_box const * const , real );
+        simulation_box const * const, real, real );
 
 uint32_t Find_Periodic_Far_Neighbors_Big_Box( rvec, rvec, uint32_t, uint32_t,
-        simulation_box const * const, real, far_neighbor_data * const, uint32_t );
+        simulation_box const * const, real, real, far_neighbor_data * const, uint32_t );
 
 uint32_t Count_Periodic_Far_Neighbors_Big_Box( rvec, rvec, uint32_t, uint32_t,
-        simulation_box const * const, real );
+        simulation_box const * const, real, real );
 
 uint32_t Find_Periodic_Far_Neighbors_Small_Box( rvec, rvec, uint32_t, uint32_t,
-        simulation_box const * const, real, far_neighbor_data * const, uint32_t );
+        simulation_box const * const, real, real, far_neighbor_data * const, uint32_t );
 
 uint32_t Count_Periodic_Far_Neighbors_Small_Box( rvec, rvec, uint32_t, uint32_t,
-        simulation_box const * const, real );
+        simulation_box const * const, real, real );
 
 void Compute_Atom_Distance_Triclinic( control_params *,
         simulation_box *, rvec, rvec, ivec, ivec, ivec, rvec );

@@ -89,16 +89,26 @@ void Init_Output_Files( reax_system *system, control_params *control,
 
 #if !defined(DEBUG) && !defined(DEBUG_FOCUS)
             fprintf( out_control->pot,
-                     "%-6s%14s%14s%14s%14s%14s%14s%14s%14s%14s%14s%14s\n",
+                     "%-6s%14s%14s%14s%14s%14s%14s%14s%14s%14s%14s%14s",
                      "step", "ebond", "eatom", "elp",
                      "eang", "ecoa", "ehb", "etor", "econj",
                      "evdw", "ecoul", "epol" );
+            if ( control->ereaxff == TRUE )
+            {
+                fprintf( out_control->pot, "%14s", "eelec" );
+            }
+            fprintf( out_control->pot, "\n" );
 #else
             fprintf( out_control->pot,
-                     "%-6s%24s%24s%24s%24s%24s%24s%24s%24s%24s%24s%24s\n",
+                     "%-6s%24s%24s%24s%24s%24s%24s%24s%24s%24s%24s%24s",
                      "step", "ebond", "eatom", "elp",
                      "eang", "ecoa", "ehb", "etor", "econj",
                      "evdw", "ecoul", "epol" );
+            if ( control->ereaxff == TRUE )
+            {
+                fprintf( out_control->pot, "%24s", "eelec" );
+            }
+            fprintf( out_control->pot, "\n" );
             fflush( out_control->pot );
 #endif
 
@@ -1260,7 +1270,7 @@ void Output_Results( reax_system *system, control_params *control,
                          system->big_box.V, data->iso_bar.P );
 
                 fprintf( out_control->pot,
-                         "%-6d%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f\n",
+                         "%-6d%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f%14.2f",
                          data->step,
                          data->sys_en[E_BOND],
                          data->sys_en[E_OV] + data->sys_en[E_UN], data->sys_en[E_LP],
@@ -1268,6 +1278,11 @@ void Output_Results( reax_system *system, control_params *control,
                          data->sys_en[E_HB],
                          data->sys_en[E_TOR], data->sys_en[E_CON],
                          data->sys_en[E_VDW], data->sys_en[E_ELE], data->sys_en[E_POL] );
+                if ( control->ereaxff == TRUE )
+                {
+                    fprintf( out_control->pot, "%14.2f", data->sys_en[E_ELEC] );
+                }
+                fprintf( out_control->pot, "\n" );
 #else
                 fprintf( out_control->out,
                         "%-6d%24.15f%24.15f%24.15f%13.5f%16.5f%13.5f\n",
@@ -1276,7 +1291,7 @@ void Output_Results( reax_system *system, control_params *control,
                         system->big_box.V, data->iso_bar.P );
 
                 fprintf( out_control->pot,
-                        "%-6d%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f\n",
+                        "%-6d%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f%24.15f",
                         data->step,
                         data->sys_en[E_BOND],
                         data->sys_en[E_OV] + data->sys_en[E_UN], data->sys_en[E_LP],
@@ -1284,6 +1299,11 @@ void Output_Results( reax_system *system, control_params *control,
                         data->sys_en[E_HB],
                         data->sys_en[E_TOR], data->sys_en[E_CON],
                         data->sys_en[E_VDW], data->sys_en[E_ELE], data->sys_en[E_POL] );
+                if ( control->ereaxff == TRUE )
+                {
+                    fprintf( out_control->pot, "%24.15f", data->sys_en[E_ELEC] );
+                }
+                fprintf( out_control->pot, "\n" );
 
                 fflush( out_control->out );
                 fflush( out_control->pot );

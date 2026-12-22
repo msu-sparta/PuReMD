@@ -163,7 +163,7 @@ GPU_GLOBAL void k_bond_order_part1( reax_atom const * const my_atoms,
 
     /* Calculate Deltaprime, Deltaprime_boc values */
     type_i = my_atoms[i].type;
-    Deltap[i] = total_bond_order[i] - sbp[type_i].valency;
+    Deltap[i] = total_bond_order[i] - sbp[type_i].valency_bo;
     Deltap_boc[i] = total_bond_order[i] - sbp[type_i].valency_val;
     total_bond_order[i] = 0.0; 
 }
@@ -196,7 +196,7 @@ GPU_GLOBAL void k_bond_order_part2( reax_atom const * const my_atoms, real const
 
     /* Corrected Bond Order calculations */
     type_i = my_atoms[i].type;
-    const real val_i = sbp[type_i].valency;
+    const real val_i = sbp[type_i].valency_bo;
     const real Deltap_i = Deltap[i];
     const real Deltap_boc_i = Deltap_boc[i];
     start_i = Start_Index( i, &bond_list );
@@ -230,7 +230,7 @@ GPU_GLOBAL void k_bond_order_part2( reax_atom const * const my_atoms, real const
                 BL.C3dbopi2[pj] = 0.0;
                 BL.C4dbopi2[pj] = 0.0;
             } else {
-                const real val_j = sbp[type_j].valency;
+                const real val_j = sbp[type_j].valency_bo;
 
                 /* on page 1 */
                 if ( tbp[tbp_ij].ovc >= 0.001 ) {
@@ -416,7 +416,7 @@ GPU_GLOBAL void k_bond_order_part2_pre( reax_atom const * const my_atoms, real c
 
     /* Corrected Bond Order calculations */
     type_i = my_atoms[i].type;
-    const real val_i = sbp[type_i].valency;
+    const real val_i = sbp[type_i].valency_bo;
     const real Deltap_i = Deltap[i];
     const real Deltap_boc_i = Deltap_boc[i];
     start_i = Start_Index( i, &bond_list );
@@ -451,7 +451,7 @@ GPU_GLOBAL void k_bond_order_part2_pre( reax_atom const * const my_atoms, real c
                     BL.C3dbopi2[pj] = 0.0;
                     BL.C4dbopi2[pj] = 0.0;
                 } else {
-                    const real val_j = sbp[type_j].valency;
+                    const real val_j = sbp[type_j].valency_bo;
 
                     /* on page 1 */
                     if ( tbp[tbp_ij].ovc >= 0.001 ) {
@@ -632,7 +632,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
 
     /* Corrected Bond Order calculations */
     type_i = ap[i].type;
-    const real val_i = sbp[type_i].valency;
+    const real val_i = sbp[type_i].valency_bo;
     const real Deltap_i = Deltap[i];
     const real Deltap_boc_i = Deltap_boc[i];
     start_i = Start_Index( i, &bond_list );
@@ -675,7 +675,7 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
                     BL.C3dbopi2[pj] = 0.0;
                     BL.C4dbopi2[pj] = 0.0;
                 } else {
-                    const real val_j = sbp[type_j].valency;
+                    const real val_j = sbp[type_j].valency_bo;
 
                     /* on page 1 */
                     if ( P.ovc >= 0.001 ) {

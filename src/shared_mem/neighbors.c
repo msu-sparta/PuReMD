@@ -42,10 +42,10 @@
  * Define the preprocessor definition SMALL_BOX_SUPPORT to enable (in
  * reax_types.h). */
 typedef uint32_t (*count_far_neighbors_function)( rvec, rvec, uint32_t, uint32_t,
-        simulation_box const * const, real );
+        simulation_box const * const, real, real );
 
 typedef uint32_t (*find_far_neighbors_function)( rvec, rvec, uint32_t, uint32_t,
-        simulation_box const * const, real, far_neighbor_data * const, uint32_t );
+        simulation_box const * const, real, real, far_neighbor_data * const, uint32_t );
 
 
 static void Choose_Neighbor_Counter( reax_system const * const system,
@@ -182,7 +182,8 @@ void Estimate_Num_Neighbors( reax_system const * const system,
                                 if ( atom1 >= atom2 ) {
                                     count = Count_Far_Neighbors( system->atoms[atom1].x,
                                                 system->atoms[atom2].x, atom1, atom2, 
-                                                &system->box, control->vlist_cut );
+                                                &system->box, control->vlist_cut,
+                                                control->min_dist_sqr );
 
                                     num_far += count;
                                 }
@@ -272,6 +273,7 @@ int32_t Generate_Neighbor_Lists( reax_system * const system,
                                     count = Find_Far_Neighbors( system->atoms[atom1].x,
                                             system->atoms[atom2].x, atom1, atom2,
                                             &system->box, control->vlist_cut,
+                                            control->min_dist_sqr,
                                             &far_nbrs->far_nbr_list[num_far],
                                             far_nbrs->total_intrs - num_far );
 

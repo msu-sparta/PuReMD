@@ -88,6 +88,7 @@ static void Reset_Energies( real * const en )
     en[E_VDW] = 0.0;
     en[E_ELE] = 0.0;
     en[E_POL] = 0.0;
+    en[E_ELEC] = 0.0;
     en[E_POT] = 0.0;
     en[E_KIN] = 0.0;
     en[E_TOT] = 0.0;

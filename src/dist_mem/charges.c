@@ -754,6 +754,9 @@ void Compute_Charges( reax_system const * const system,
         ACKS2( system, control, data, workspace, out_control, mpi_data );
         break;
 
+    case FIXED_CM:
+        break;
+
     default:
         fprintf( stderr, "[ERROR] Invalid charge method. Terminating...\n" );
         MPI_Abort( MPI_COMM_WORLD, UNKNOWN_OPTION );

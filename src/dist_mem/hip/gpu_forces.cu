@@ -4379,7 +4379,8 @@ int GPU_Init_Forces_No_Charges( reax_system * const system, control_params * con
 
 int GPU_Compute_Bonded_Forces( reax_system * const system, control_params * const control, 
         simulation_data * const data, storage * const workspace, 
-        reax_list ** const lists, output_controls * const out_control )
+        reax_list ** const lists, output_controls * const out_control,
+        mpi_datatypes * const mpi_data )
 {
     int ret;
     static int compute_bonded_part1 = FALSE;
@@ -4394,7 +4395,7 @@ int GPU_Compute_Bonded_Forces( reax_system * const system, control_params * cons
                 out_control );
 
         GPU_Compute_Atom_Energy( system, control, data, workspace, lists,
-                out_control );
+                out_control, mpi_data );
 
         if ( system->total_H_atoms > 0 && control->hbond_cut > 0.0 ) {
             GPU_Compute_Hydrogen_Bonds( system, control, data, workspace,
@@ -4444,10 +4445,12 @@ GPU_GLOBAL void k_self_ghost_coll_rvec( rvec * const f,
  * 2d + 1 - k. The source atoms of one buffer are distinct and are never
  * ghosts of the same dimension, so the adds of one kernel are independent.
  *
+ * f: forces (or other derivatives, three for each atom)
+ *
  * returns: TRUE if the ghost forces were folded back on the device */
 static int GPU_Coll_Forces_Self( reax_system const * const system,
-        control_params const * const control, storage * const workspace,
-        mpi_datatypes * const mpi_data )
+        control_params const * const control, mpi_datatypes * const mpi_data,
+        rvec * const f )
 {
     int d, k, cnt, blocks;
 
@@ -4473,7 +4476,7 @@ static int GPU_Coll_Forces_Self( reax_system const * const system,
             blocks = (cnt + control->gpu_block_size - 1) / control->gpu_block_size;
 
             k_self_ghost_coll_rvec <<< blocks, control->gpu_block_size, 0, control->gpu_streams[0] >>>
-                ( workspace->d_workspace->f, mpi_data->d_out_buffers[2 * d + 1 - k].index,
+                ( f, mpi_data->d_out_buffers[2 * d + 1 - k].index,
                   system->my_nbrs[2 * d + k].atoms_str, cnt );
             hipCheckError( );
         }
@@ -4657,6 +4660,45 @@ static void Ghost_Trim_Compare( reax_system const * const system, control_params
 }
 
 
+/* Add the forces on the ghost atoms (or other derivatives, three for each atom)
+ * to those of their owners, on stream 0
+ *
+ * f: forces of the native and ghost atoms (device) */
+void GPU_Coll_Rvec( reax_system const * const system, control_params const * const control,
+        storage * const workspace, mpi_datatypes * const mpi_data, rvec * const f )
+{
+    /* single rank, periodic: fold the ghost forces back on the device */
+    if ( GPU_Coll_Forces_Self( system, control, mpi_data, f ) == TRUE )
+    {
+        return;
+    }
+
+    /* several ranks: fold the ghost forces back on the device (mgpu step 2a) */
+    if ( GPU_Halo_Coll_Forces( system, mpi_data, f,
+                control->gpu_block_size, control->gpu_streams[0] ) == TRUE )
+    {
+        return;
+    }
+
+    sHipHostMallocCheck( &workspace->scratch[0], &workspace->scratch_size[0],
+            sizeof(rvec) * system->N, hipHostMallocNumaUser | hipHostMallocPortable, TRUE, SAFE_ZONE,
+            __FILE__, __LINE__ );
+    memset( workspace->scratch[0], 0, sizeof(rvec) * system->N );
+
+    sHipMemcpyAsync( workspace->scratch[0], f,
+            sizeof(rvec) * system->N, hipMemcpyDeviceToHost,
+            control->gpu_streams[0], __FILE__, __LINE__ );
+    hipStreamSynchronize( control->gpu_streams[0] );
+
+    Coll( system, mpi_data, workspace->scratch[0], RVEC_PTR_TYPE,
+            mpi_data->mpi_rvec );
+
+    sHipMemcpyAsync( f, workspace->scratch[0],
+            sizeof(rvec) * system->N, hipMemcpyHostToDevice,
+            control->gpu_streams[0], __FILE__, __LINE__ );
+}
+
+
 static void GPU_Compute_Total_Force( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace,
         reax_list ** const lists, mpi_datatypes * const mpi_data )
@@ -4679,41 +4721,11 @@ static void GPU_Compute_Total_Force( reax_system * const system, control_params 
         GPU_Compute_Virial( system, control, workspace, data );
     }
 
-    /* single rank, periodic: fold the ghost forces back on the device */
-    if ( GPU_Coll_Forces_Self( system, control, workspace, mpi_data ) == TRUE )
-    {
-        GPU_Total_Forces_Part2( system, control, workspace );
-        return;
-    }
-
-    /* several ranks: fold the ghost forces back on the device (mgpu step 2a) */
-    if ( GPU_Halo_Coll_Forces( system, mpi_data, workspace->d_workspace->f,
-                control->gpu_block_size, control->gpu_streams[0] ) == TRUE )
-    {
-        GPU_Total_Forces_Part2( system, control, workspace );
-        return;
-    }
-
-    sHipHostMallocCheck( &workspace->scratch[0], &workspace->scratch_size[0],
-            sizeof(rvec) * system->N, hipHostMallocNumaUser | hipHostMallocPortable, TRUE, SAFE_ZONE,
-            __FILE__, __LINE__ );
-    memset( workspace->scratch[0], 0, sizeof(rvec) * system->N );
-
     /* now all forces are computed to their partially-final values
      * based on the neighbors information each processor has had.
      * final values of force on each atom needs to be computed by adding up
      * all partially-final pieces */
-    sHipMemcpyAsync( workspace->scratch[0], workspace->d_workspace->f,
-            sizeof(rvec) * system->N, hipMemcpyDeviceToHost,
-            control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-
-    Coll( system, mpi_data, workspace->scratch[0], RVEC_PTR_TYPE,
-            mpi_data->mpi_rvec );
-
-    sHipMemcpyAsync( workspace->d_workspace->f, workspace->scratch[0],
-            sizeof(rvec) * system->N, hipMemcpyHostToDevice,
-            control->gpu_streams[0], __FILE__, __LINE__ );
+    GPU_Coll_Rvec( system, control, workspace, mpi_data, workspace->d_workspace->f );
 
     GPU_Total_Forces_Part2( system, control, workspace );
 }
@@ -4929,7 +4941,7 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
 
     if ( ret == SUCCESS ) {
         ret = GPU_Compute_Bonded_Forces( system, control, data,
-                workspace, lists, out_control );
+                workspace, lists, out_control, mpi_data );
     }
 
     if ( ret == SUCCESS ) {

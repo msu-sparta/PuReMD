@@ -710,7 +710,7 @@ void BO( reax_system *system, control_params *control,
         for ( i = 0; i < system->N; ++i ) {
             type_i = system->atoms[i].type;
             sbp_i = &system->reax_param.sbp[type_i];
-            workspace->Deltap[i] = workspace->total_bond_order[i] - sbp_i->valency;
+            workspace->Deltap[i] = workspace->total_bond_order[i] - sbp_i->valency_bo;
             workspace->Deltap_boc[i] =
                 workspace->total_bond_order[i] - sbp_i->valency_val;
             workspace->total_bond_order[i] = 0.0;
@@ -728,7 +728,7 @@ void BO( reax_system *system, control_params *control,
         for ( i = 0; i < system->N; ++i ) {
             type_i = system->atoms[i].type;
             sbp_i = &system->reax_param.sbp[type_i];
-            val_i = sbp_i->valency;
+            val_i = sbp_i->valency_bo;
             Deltap_i = workspace->Deltap[i];
             Deltap_boc_i = workspace->Deltap_boc[i];
             start_i = Start_Index(i, bond_list);
@@ -785,7 +785,7 @@ void BO( reax_system *system, control_params *control,
                         top_dbo += 2;
 #endif
                     } else {
-                        val_j = system->reax_param.sbp[type_j].valency;
+                        val_j = system->reax_param.sbp[type_j].valency_bo;
                         Deltap_j = workspace->Deltap[j];
                         Deltap_boc_j = workspace->Deltap_boc[j];
 

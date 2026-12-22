@@ -1,3 +1,17 @@
+3.8 (December 2026): eReaxFF (explicit electrons) on CPUs and GPUs.
+- eReaxFF (3.8.1; M. M. Islam et al., J. Chem. Theory Comput. 12 (2016) 3463) in the
+  shared-memory programs and the GPU programs (CUDA and HIP), keyword ereaxff 1:
+  electrons (element El) and holes (element Ho) with charge -1 and +1, which change the
+  valency and the number of valence electrons of the atoms near them, and the energy
+  eelec of their interactions (column of the .pot file). The core charges and valency
+  changes of the elements are in a table (ereaxff.c). puremd-mpi stops at the start with eReaxFF.
+- Fixed charges (3.8.1, charge_method 3): the charges of the geometry or restart file;
+  the atoms of a MOLCHARGE line share its charge equally.
+- Charge groups for ACKS2 (3.8.1): every electron and hole, and the atoms of each
+  MOLCHARGE line of a BGF file (first atom, last atom, total charge), keep a constant
+  total charge; restart files keep the MOLCHARGE lines. On GPUs these systems need
+  cm_solver_type 2 (CG).
+
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on
   several GPUs. The X block of the linear system (bond softness of the pairs closer than

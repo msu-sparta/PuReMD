@@ -818,28 +818,22 @@ void Read_BGF( const char * const bgf_file, reax_system* system, control_params 
 
     if ( system->prealloc_allocated == FALSE || n > system->N_max ) {
         PreAllocate_Space( system, control, workspace, (uint32_t) CEIL( SAFE_ZONE * n ) );
-
-        if ( system->prealloc_allocated == FALSE && num_mcc > 0 ) {
-            system->molec_charge_constraints = smalloc(
-                    sizeof(real) * num_mcc, __FILE__, __LINE__ );
-            system->molec_charge_constraint_ranges = smalloc(
-                    sizeof(uint32_t) * 2 * num_mcc, __FILE__, __LINE__ );
-
-            system->max_num_molec_charge_constraints = num_mcc;
-        } else if ( num_mcc > system->max_num_molec_charge_constraints ) {
-            if ( system->max_num_molec_charge_constraints > 0 ) {
-                sfree( system->molec_charge_constraints, __FILE__, __LINE__ );
-                sfree( system->molec_charge_constraint_ranges, __FILE__, __LINE__ );
-            }
-
-            system->molec_charge_constraints = smalloc(
-                    sizeof(real) * num_mcc, __FILE__, __LINE__ );
-            system->molec_charge_constraint_ranges = smalloc(
-                    sizeof(uint32_t) * 2 * num_mcc, __FILE__, __LINE__ );
-
-            system->max_num_molec_charge_constraints = num_mcc;
-        }
     }
+
+    if ( num_mcc > system->max_num_molec_charge_constraints ) {
+        if ( system->max_num_molec_charge_constraints > 0 ) {
+            sfree( system->molec_charge_constraints, __FILE__, __LINE__ );
+            sfree( system->molec_charge_constraint_ranges, __FILE__, __LINE__ );
+        }
+
+        system->molec_charge_constraints = smalloc(
+                sizeof(real) * num_mcc, __FILE__, __LINE__ );
+        system->molec_charge_constraint_ranges = smalloc(
+                sizeof(uint32_t) * 2 * num_mcc, __FILE__, __LINE__ );
+
+        system->max_num_molec_charge_constraints = num_mcc;
+    }
+
     system->N = n;
     system->num_molec_charge_constraints = num_mcc;
     num_mcc = 0;
@@ -1028,7 +1022,7 @@ void Read_BGF( const char * const bgf_file, reax_system* system, control_params 
 
             system->molec_charge_constraint_ranges[2 * num_mcc] = sstrtol( tokens[1], __FILE__, __LINE__ );
             system->molec_charge_constraint_ranges[2 * num_mcc + 1] = sstrtol( tokens[2], __FILE__, __LINE__ );
-            system->molec_charge_constraints[num_mcc] = sstrtoul( tokens[3], __FILE__, __LINE__ );
+            system->molec_charge_constraints[num_mcc] = sstrtod( tokens[3], __FILE__, __LINE__ );
 
 #if defined(DEBUG_FOCUS)
             fprintf( stderr,

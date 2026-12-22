@@ -24,9 +24,6 @@
 #include "tool_box.h"
 #include "vector.h"
 
-/* min. distance between neighboring atoms */
-#define MIN_NBR_DIST (0.01)
-
 
 void Make_Consistent( simulation_box* box )
 {
@@ -454,7 +451,7 @@ real Metric_Product( rvec x1, rvec x2, simulation_box* box )
  * vlist_cut.  If so, this neighborhood is added to the list of far neighbors.
  * Note: Periodic boundary conditions do not apply. */
 uint32_t Find_Non_Periodic_Far_Neighbors( rvec x1, rvec x2, uint32_t atom, uint32_t nbr_atom,
-        simulation_box const * const box, real vlist_cut,
+        simulation_box const * const box, real vlist_cut, real min_dist_sqr,
         far_neighbor_data * const data, uint32_t max )
 {
     uint32_t count;
@@ -464,7 +461,7 @@ uint32_t Find_Non_Periodic_Far_Neighbors( rvec x1, rvec x2, uint32_t atom, uint3
     rvec_ScaledSum( dvec, 1.0, x2, -1.0, x1 );
     norm_sqr = rvec_Norm_Sqr( dvec );
 
-    if ( norm_sqr <= SQR( vlist_cut ) && norm_sqr >= MIN_NBR_DIST ) {
+    if ( norm_sqr <= SQR( vlist_cut ) && norm_sqr >= min_dist_sqr ) {
         if ( max > 0 ) {
             data->nbr = nbr_atom;
             ivec_MakeZero( data->rel_box );
@@ -484,7 +481,7 @@ uint32_t Find_Non_Periodic_Far_Neighbors( rvec x1, rvec x2, uint32_t atom, uint3
 /* Similar to Find_Non_Periodic_Far_Neighbors but does not
  * update the far neighbors list */
 uint32_t Count_Non_Periodic_Far_Neighbors( rvec x1, rvec x2, uint32_t atom, uint32_t nbr_atom,
-        simulation_box const * const box, real vlist_cut )
+        simulation_box const * const box, real vlist_cut, real min_dist_sqr )
 {
     uint32_t count;
     real norm_sqr;
@@ -493,7 +490,7 @@ uint32_t Count_Non_Periodic_Far_Neighbors( rvec x1, rvec x2, uint32_t atom, uint
     rvec_ScaledSum( d, 1.0, x2, -1.0, x1 );
     norm_sqr = rvec_Norm_Sqr( d );
 
-    if ( norm_sqr <= SQR( vlist_cut ) && norm_sqr >= MIN_NBR_DIST ) {
+    if ( norm_sqr <= SQR( vlist_cut ) && norm_sqr >= min_dist_sqr ) {
         count = 1;
     } else {
         count = 0;
@@ -508,7 +505,7 @@ uint32_t Count_Non_Periodic_Far_Neighbors( rvec x1, rvec x2, uint32_t atom, uint
  * If the periodic distance between x1 and x2 is less than vlist_cut, this
  * neighborhood is added to the list of far neighbors. */
 uint32_t Find_Periodic_Far_Neighbors_Big_Box( rvec x1, rvec x2, uint32_t atom, uint32_t nbr_atom,
-        simulation_box const * const box, real vlist_cut,
+        simulation_box const * const box, real vlist_cut, real min_dist_sqr,
         far_neighbor_data * const data, uint32_t max )
 {
     uint32_t i, count;
@@ -543,7 +540,7 @@ uint32_t Find_Periodic_Far_Neighbors_Big_Box( rvec x1, rvec x2, uint32_t atom, u
         }
     }
 
-    if ( norm_sqr <= sqr_vlist_cut && norm_sqr >= MIN_NBR_DIST ) {
+    if ( norm_sqr <= sqr_vlist_cut && norm_sqr >= min_dist_sqr ) {
         if ( max > 0 ) {
             data->nbr = nbr_atom;
             ivec_Copy( data->rel_box, rel_box );
@@ -563,7 +560,7 @@ uint32_t Find_Periodic_Far_Neighbors_Big_Box( rvec x1, rvec x2, uint32_t atom, u
 /* Similar to Find_Periodic_Far_Neighbors_Big_Box but does not
  * update the far neighbors list */
 uint32_t Count_Periodic_Far_Neighbors_Big_Box( rvec x1, rvec x2, uint32_t atom, uint32_t nbr_atom,
-        simulation_box const * const box, real vlist_cut )
+        simulation_box const * const box, real vlist_cut, real min_dist_sqr )
 {
     uint32_t i, count;
     real norm_sqr, d, tmp;
@@ -587,7 +584,7 @@ uint32_t Count_Periodic_Far_Neighbors_Big_Box( rvec x1, rvec x2, uint32_t atom, 
         }
     }
 
-    if ( norm_sqr <= SQR( vlist_cut ) && norm_sqr >= MIN_NBR_DIST ) {
+    if ( norm_sqr <= SQR( vlist_cut ) && norm_sqr >= min_dist_sqr ) {
         count = 1;
     } else {
         count = 0;
@@ -606,7 +603,7 @@ uint32_t Count_Periodic_Far_Neighbors_Big_Box( rvec x1, rvec x2, uint32_t atom, 
  * might get too small (such as <5 A!). In this case we have to consider the
  * periodic images of x2 that are two boxs away!!! */
 uint32_t Find_Periodic_Far_Neighbors_Small_Box( rvec x1, rvec x2, uint32_t atom, uint32_t nbr_atom,
-        simulation_box const * const box, real vlist_cut,
+        simulation_box const * const box, real vlist_cut, real min_dist_sqr,
         far_neighbor_data * const data, uint32_t max )
 {
     int32_t i, j, k;
@@ -639,7 +636,7 @@ uint32_t Find_Periodic_Far_Neighbors_Small_Box( rvec x1, rvec x2, uint32_t atom,
 
                 sqr_norm = sqr_d_i + sqr_d_j + sqr_d_k;
 
-                if ( sqr_norm <= sqr_vlist_cut && sqr_norm >= MIN_NBR_DIST ) {
+                if ( sqr_norm <= sqr_vlist_cut && sqr_norm >= min_dist_sqr ) {
                     if ( count < max ) {
                         data[count].nbr = nbr_atom;
 
@@ -692,7 +689,7 @@ uint32_t Find_Periodic_Far_Neighbors_Small_Box( rvec x1, rvec x2, uint32_t atom,
 /* Similar to Find_Periodic_Far_Neighbors_Small_Box but does not
  * update the far neighbors list */
 uint32_t Count_Periodic_Far_Neighbors_Small_Box( rvec x1, rvec x2, uint32_t atom, uint32_t nbr_atom,
-        simulation_box const * const box, real vlist_cut )
+        simulation_box const * const box, real vlist_cut, real min_dist_sqr )
 {
     int32_t i, j, k;
     uint32_t count;
@@ -723,7 +720,7 @@ uint32_t Count_Periodic_Far_Neighbors_Small_Box( rvec x1, rvec x2, uint32_t atom
 
                 sqr_norm = sqr_d_i + sqr_d_j + sqr_d_k;
 
-                if ( sqr_norm <= sqr_vlist_cut && sqr_norm >= MIN_NBR_DIST ) {
+                if ( sqr_norm <= sqr_vlist_cut && sqr_norm >= min_dist_sqr ) {
                     ++count;
                 }
             }

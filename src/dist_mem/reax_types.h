@@ -429,14 +429,16 @@ enum energy_data
     E_ELE = 11,
     /* polarization energy */
     E_POL = 12,
+    /* eReaxFF: energy between electrons (holes) and atom cores and between electrons */
+    E_ELEC = 13,
     /* kinetic energy */
-    E_KIN = 13,
+    E_KIN = 14,
     /* potential energy */
-    E_POT = 14,
+    E_POT = 15,
     /* total energy */
-    E_TOT = 15,
+    E_TOT = 16,
     /* total number of energy terms */
-    E_N = 16,
+    E_N = 17,
 };
 
 
@@ -582,6 +584,16 @@ enum charge_method
     QEQ_CM = 0,
     EE_CM = 1,
     ACKS2_CM = 2,
+    /* charges held at the values of the geometry file */
+    FIXED_CM = 3,
+};
+
+/* kind of particle in eReaxFF */
+enum ereaxff_particle
+{
+    ATOM_P = 0,
+    ELECTRON_P = 1,
+    HOLE_P = 2,
 };
 
 /* linear solver type used in charge method */
@@ -761,6 +773,7 @@ typedef struct grid grid;
 typedef struct neighbor_proc neighbor_proc;
 typedef struct bound_estimate bound_estimate;
 typedef struct boundary_cutoff boundary_cutoff;
+typedef struct charge_groups charge_groups;
 typedef struct reax_system reax_system;
 typedef struct control_params control_params;
 typedef struct thermostat thermostat;
@@ -1033,7 +1046,7 @@ struct mpi_datatypes
  * l[34] = b_s_acks2 (ACKS2 bond softness)
  * l[35] = N/A
  * l[36] = N/A
- * l[37] = N/A
+ * l[37] = upper taper radius of the interaction with electrons and holes (eReaxFF)
  * l[38] = p_coa3
  * */
 struct global_parameters
@@ -1133,6 +1146,40 @@ struct single_body_parameters
     /* count of the number of four body parameters for this atom type
      * where this atom is a central atom (j) in an i-j-k-l interaction */
     int fbp_cnt_j;
+
+    /* valencies which depend on the variant of the force field,
+     * set after the control file is read (see Set_Valency_Parameters) */
+    /* valency_val as given in the force field file */
+    real valency_val_ff;
+    /* valency in the overcoordination correction of the bond orders */
+    real valency_bo;
+    /* valency in the three body conjugation energy */
+    real valency_coa;
+
+    /* eReaxFF parameters (explicit electrons and holes) */
+    /* exponent for the share of an electron or a hole on this atom, in 1 / A^2 */
+    real p_el_share;
+    /* exponent of the Gaussian charge distribution, in 1 / A^2 */
+    real p_el_alpha;
+    /* prefactor for the interaction with electrons and holes */
+    real p_el_beta;
+    /* damping of the overcoordination by electron shares */
+    real p_el_ovun;
+    /* charge of the core seen by electrons and holes */
+    real el_core_charge;
+    /* change of the valency by one electron / one hole */
+    real el_valency_e;
+    real el_valency_h;
+    /* change of the number of valence electrons by one electron / one hole */
+    real el_lp_e;
+    real el_lp_h;
+    /* value above which the valency decreases again with more electrons
+     * (0.0: no such value for this element) */
+    real el_valency_max;
+    /* atom, electron, or hole (values correspond to ereaxff_particle enum above) */
+    int el_particle;
+    /* TRUE if the element has eReaxFF parameters, FALSE otherwise */
+    int el_is_valid;
 };
 
 
@@ -1208,6 +1255,8 @@ struct two_body_parameters
     /* count of the number of four body parameters for these atom types where
      * atoms j and k are central atoms in an i-j-k-l interaction */
     int fbp_cnt_jk;
+    /* eReaxFF: damping of the overcoordination by electron shares */
+    real p_el_ovun;
 };
 
 
@@ -1522,6 +1571,37 @@ struct boundary_cutoff
 };
 
 
+/* Groups of atoms with a constant total charge (ACKS2), from the charge constraints,
+ * the electrons and holes, and all other atoms (Init_Charge_Groups). Every rank holds the
+ * groups of the whole system; the group of an atom follows from its original number and
+ * its type (electron, hole, or atom), so it does not have to migrate with the atom. */
+struct charge_groups
+{
+    /* FALSE: all atoms are in one group with the charge of the system (cm_q_net),
+     * the usual case without electrons and MOLCHARGE lines */
+    int active;
+    /* number of groups */
+    int num;
+    /* number of groups with more than one atom (the charge of an atom in one of the
+     * other groups, for example an electron, is constant) */
+    int num_multi;
+    /* total charge and number of atoms of the groups with more than one atom */
+    real *charge;
+    int *size;
+    /* atom ranges of the constraints, in ascending order:
+     * first and last atom, group (-1: single atom), and charge per atom */
+    int num_ranges;
+    int *range_first;
+    int *range_last;
+    int *range_group;
+    real *range_q0;
+    /* the atoms without a constraint which are neither electrons nor holes:
+     * group (-1: single atom), and charge per atom */
+    int rest_group;
+    real rest_q0;
+};
+
+
 /**/
 struct reax_system
 {
@@ -1596,6 +1676,18 @@ struct reax_system
     int *max_cm_entries;
     /* total num. matrix entries (sum over max) */
     int total_cm_entries;
+
+    /* charge constraints on ranges of atoms (MOLCHARGE lines of BGF files, or the last
+     * part of a restart file), on every rank those of the whole system:
+     * number of constraints, and room for constraints in the arrays */
+    int num_molec_charge_constraints;
+    int max_num_molec_charge_constraints;
+    /* first and last atom (original atom numbers) of each constraint */
+    int *molec_charge_constraint_ranges;
+    /* total charge of the atoms in each range */
+    real *molec_charge_constraints;
+    /* groups of atoms with a constant total charge (ACKS2) */
+    charge_groups q_groups;
 
     /* total num. three body list indices */
     int total_thbodies_indices;
@@ -1683,6 +1775,8 @@ struct control_params
     int geo_format;
     /* 1 if run from a restart file, 0 otherwise */
     int restart;
+    /* force field variant: 0 = ReaxFF, 1 = eReaxFF (explicit electrons and holes) */
+    int ereaxff;
     /**/
     int restrict_bonds;
     /* flag to control if center of mass velocity is removed */

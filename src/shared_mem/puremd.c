@@ -25,6 +25,7 @@
 #include "analyze.h"
 #include "box.h"
 #include "control.h"
+#include "ereaxff.h"
 #include "ffield.h"
 #include "forces.h"
 #include "init_md.h"
@@ -112,6 +113,9 @@ static void Read_Input_Files( const char * const geo_file,
         Set_Control_Derived_Values( system, control );
     }
 
+    Set_Valency_Parameters( &system->reax_param, control->ereaxff );
+    Set_eReaxFF_Parameters( system, control );
+
     if ( geo_file != NULL ) {
         if ( control->geo_format == CUSTOM ) {
             Read_Geo( geo_file, system, control, data, workspace );
@@ -173,6 +177,9 @@ static void Initialize_Top_Level_Structs( puremd_handle * handle )
     handle->system->ffield_params_allocated = FALSE;
     handle->system->g.allocated = FALSE;
     handle->system->N_max = 0;
+    handle->system->max_num_q_groups = 0;
+    handle->system->num_q_groups = 0;
+    handle->system->num_q_groups_multi = 0;
     handle->system->max_num_molec_charge_constraints = 0;
     handle->system->num_molec_charge_constraints = 0;
     handle->system->max_num_custom_charge_constraints = 0;

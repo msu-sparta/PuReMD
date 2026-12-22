@@ -365,6 +365,16 @@ enum charge_method_t
     QEQ_CM = 0,
     EE_CM = 1,
     ACKS2_CM = 2,
+    /* charges held at the values of the geometry file */
+    FIXED_CM = 3,
+};
+
+/* kind of particle in eReaxFF */
+enum ereaxff_particle_t
+{
+    ATOM_P = 0,
+    ELECTRON_P = 1,
+    HOLE_P = 2,
 };
 
 /* iterative linear solver used for computing atomic charges */
@@ -636,6 +646,40 @@ struct single_body_parameters
     real ecore2;
     /**/
     real acore2;
+
+    /* valencies which depend on the variant of the force field,
+     * set after the control file is read (see Set_Valency_Parameters) */
+    /* valency_val as given in the force field file */
+    real valency_val_ff;
+    /* valency in the overcoordination correction of the bond orders */
+    real valency_bo;
+    /* valency in the three body conjugation energy */
+    real valency_coa;
+
+    /* eReaxFF parameters (explicit electrons and holes) */
+    /* exponent for the share of an electron or a hole on this atom, in 1 / A^2 */
+    real p_el_share;
+    /* exponent of the Gaussian charge distribution, in 1 / A^2 */
+    real p_el_alpha;
+    /* prefactor for the interaction with electrons and holes */
+    real p_el_beta;
+    /* damping of the overcoordination by electron shares */
+    real p_el_ovun;
+    /* charge of the core seen by electrons and holes */
+    real el_core_charge;
+    /* change of the valency by one electron / one hole */
+    real el_valency_e;
+    real el_valency_h;
+    /* change of the number of valence electrons by one electron / one hole */
+    real el_lp_e;
+    real el_lp_h;
+    /* value above which the valency decreases again with more electrons
+     * (0.0: no such value for this element) */
+    real el_valency_max;
+    /* atom, electron, or hole (values correspond to ereaxff_particle_t enum above) */
+    uint8_t el_particle;
+    /* TRUE if the element has eReaxFF parameters, FALSE otherwise */
+    bool el_is_valid;
 };
 
 
@@ -710,6 +754,8 @@ struct two_body_parameters
     real v13cor;
     /**/
     real ovc;
+    /* eReaxFF: damping of the overcoordination by electron shares */
+    real p_el_ovun;
 };
 
 
@@ -941,10 +987,12 @@ struct reax_system
     /* max. dimension of the N x N sparse charge method matrix H across all simulations */
     uint32_t N_cm_max;
     /* molecular charge constraints
-     * NOTE: these constraints are currently only supported in BGF files using EEM */
+     * NOTE: these constraints are currently only supported in BGF files using EEM, ACKS2,
+     * and fixed charges */
     real *molec_charge_constraints;
     /* molecular charge constraints encoded as pairs of 1-based atom numbers indicating a range of atoms
-     * NOTE: these constraints are currently only supported in BGF files using EEM */
+     * NOTE: these constraints are currently only supported in BGF files using EEM, ACKS2,
+     * and fixed charges */
     uint32_t *molec_charge_constraint_ranges;
     /* num. of charge constraints on groups of atoms (i.e., molecules) */
     uint32_t num_molec_charge_constraints;
@@ -968,6 +1016,23 @@ struct reax_system
     real *custom_charge_constraint_coeff;
     /* right-hand side (RHS) constant values for each custom charge constraint */
     real *custom_charge_constraint_rhs;
+    /* groups of atoms with a constant total charge (ACKS2 only);
+     * every atom belongs to exactly one group, and the groups with more than one atom
+     * come first */
+    uint32_t num_q_groups;
+    /* num. of groups with more than one atom; the charge of an atom in one of
+     * the other groups (e.g., an electron) is constant */
+    uint32_t num_q_groups_multi;
+    /* max. num. of groups */
+    uint32_t max_num_q_groups;
+    /* group of each atom */
+    uint32_t *q_group;
+    /* start of each group in the list of atoms below (num_q_groups + 1 entries) */
+    uint32_t *q_group_start;
+    /* atoms (0-based) sorted by group */
+    uint32_t *q_group_atoms;
+    /* total charge of each group */
+    real *q_group_charge;
     /* atomic interaction parameters */
     reax_interaction reax_param;
     /* grid specifying domain (i.e., spatial) decompisition
@@ -1034,6 +1099,10 @@ struct control_params
     /* cutoff (in Angstroms) used for for constructing the
      * long range interaction Verlet list (a.k.a. far neighbor list) */
     real vlist_cut;
+    /* square of the smallest distance (in Angstroms) between two atoms
+     * in the Verlet list; close to zero for eReaxFF, since an electron
+     * may sit on an atom */
+    real min_dist_sqr;
     /* bonded interaction cutoff (in Angstroms) */
     real bond_cut;
     /* nonbonded interaction cutoff (in Angstroms),
@@ -1052,6 +1121,8 @@ struct control_params
     real thb_cut;
     /* hydrogen bonding cutoff (in Angstroms) */
     real hbond_cut;
+    /* force field variant: 0 = ReaxFF, 1 = eReaxFF (explicit electrons and holes) */
+    bool ereaxff;
     /* initial temperature of atomic system (in K) */
     real T_init;
     /* target (final) temperature of atomic system (in K) */
@@ -1370,6 +1441,11 @@ struct simulation_data
 
     /* struct containing timing of various simulation functions */
     reax_timing timing;
+
+    /* eReaxFF: energy between electrons (holes) and atom cores
+     * and between electrons, in kcal / mol
+     * (last member: tools/driver.py mirrors the members above) */
+    real E_Elec;
 };
 
 
@@ -1731,6 +1807,19 @@ struct static_storage
     real tap_coef[8];
     /* coefficients of 6-th order polynomial taper derivative function (charges, Coulomb, van der Waals) */
     real dtap_coef[7];
+
+    /* eReaxFF: sum of the electron (hole) shares of an atom */
+    real *el_share;
+    real *ho_share;
+    /* eReaxFF: derivative of the energy with respect to these sums */
+    real *CdEl;
+    real *CdHo;
+    /* eReaxFF: temporary storage per atom */
+    real *el_buffer;
+    /* eReaxFF: coefficients of the taper function for the interaction
+     * with electrons and holes, and of its derivative */
+    real el_tap_coef[8];
+    real el_dtap_coef[7];
 
     bool *mark;
     bool *old_mark;  // storage for analysis

@@ -402,6 +402,7 @@ void Allocate_Workspace_Part2( reax_system * const system, control_params * cons
     switch ( control->charge_method )
     {
         case QEQ_CM:
+        case FIXED_CM:
             system->n_cm = system->N;
             break;
         case EE_CM:

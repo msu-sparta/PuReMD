@@ -40,6 +40,10 @@
 #define READ_RESTART_HEADER " %d %d %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf"
 #define READ_RESTART_LINE " %d %d %s %lf %lf %lf %lf %lf %lf"
 
+/* first and last atom (1-based), total charge */
+#define RESTART_CONSTRAINT "MOLCHARGE%10d%10d%24.12f\n"
+#define READ_RESTART_CONSTRAINT " MOLCHARGE %d %d %lf"
+
 
 #ifdef __cplusplus
 extern "C"  {

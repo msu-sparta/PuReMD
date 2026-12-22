@@ -701,6 +701,18 @@ static void Compute_Preconditioner_EE( const reax_system * const system,
 }
 
 
+/* Set the diagonal entries (last in each row) of the constraint rows in the ACKS2 matrix */
+static void Set_Constraint_Diagonal_ACKS2( const reax_system * const system,
+        sparse_matrix * const H, real val )
+{
+    uint32_t i;
+
+    for ( i = 2 * system->N; i < system->N_cm; ++i ) {
+        H->val[H->end[i] - 1] = val;
+    }
+}
+
+
 /* Compute preconditioner for ACKS2
  */
 static void Compute_Preconditioner_ACKS2( const reax_system * const system,
@@ -722,8 +734,7 @@ static void Compute_Preconditioner_ACKS2( const reax_system * const system,
 
     if ( control->cm_solver_pre_comp_type == ILUT_PC
             || control->cm_solver_pre_comp_type == FG_ILUT_PC ) {
-        Hptr->val[Hptr->start[system->N_cm - 1] - 1] = 1.0;
-        Hptr->val[Hptr->start[system->N_cm] - 1] = 1.0;
+        Set_Constraint_Diagonal_ACKS2( system, Hptr, 1.0 );
     }
 
     time = Get_Time( );
@@ -803,8 +814,7 @@ static void Compute_Preconditioner_ACKS2( const reax_system * const system,
 
     if ( control->cm_solver_pre_comp_type == ILUT_PC
             || control->cm_solver_pre_comp_type == FG_ILUT_PC ) {
-        Hptr->val[Hptr->start[system->N_cm - 1] - 1] = 0.0;
-        Hptr->val[Hptr->start[system->N_cm] - 1] = 0.0;
+        Set_Constraint_Diagonal_ACKS2( system, Hptr, 0.0 );
     }
 
 #if defined(DEBUG)
@@ -1091,14 +1101,12 @@ static void Setup_Preconditioner_ACKS2( const reax_system * const system,
         case ILUT_PC:
             if ( control->cm_solver_pre_comp_droptol > 0.0 ) {
                 /* replace zeros on diagonal with non-zero values */
-                Hptr->val[Hptr->start[system->N_cm - 1] - 1] = 1.0;
-                Hptr->val[Hptr->start[system->N_cm] - 1] = 1.0;
+                Set_Constraint_Diagonal_ACKS2( system, Hptr, 1.0 );
 
                 Calculate_Droptol( Hptr, workspace->droptol, control->cm_solver_pre_comp_droptol );
 
                 /* put zeros back */
-                Hptr->val[Hptr->start[system->N_cm - 1] - 1] = 0.0;
-                Hptr->val[Hptr->start[system->N_cm] - 1] = 0.0;
+                Set_Constraint_Diagonal_ACKS2( system, Hptr, 0.0 );
             }
 
             if ( workspace->L.allocated == FALSE ) {
@@ -1117,14 +1125,12 @@ static void Setup_Preconditioner_ACKS2( const reax_system * const system,
         case ILUTP_PC:
         case FG_ILUT_PC:
             /* replace zeros on diagonal with non-zero values */
-            Hptr->val[Hptr->start[system->N_cm - 1] - 1] = 1.0;
-            Hptr->val[Hptr->start[system->N_cm] - 1] = 1.0;
+            Set_Constraint_Diagonal_ACKS2( system, Hptr, 1.0 );
 
             Calculate_Droptol( Hptr, workspace->droptol, control->cm_solver_pre_comp_droptol );
 
             /* put zeros back */
-            Hptr->val[Hptr->start[system->N_cm - 1] - 1] = 0.0;
-            Hptr->val[Hptr->start[system->N_cm] - 1] = 0.0;
+            Set_Constraint_Diagonal_ACKS2( system, Hptr, 0.0 );
 
             if ( workspace->L.allocated == FALSE ) {
                 /* safest storage estimate is ILU(0) (same as
@@ -1553,8 +1559,13 @@ static void ACKS2( reax_system * const system, control_params * const control,
         fprintf( stderr, "[ERROR] ACKS2 with cm_solver_type 2 (CG with the potentials eliminated) is not available with QM/MM. Terminating...\n" );
         exit( INVALID_INPUT );
 #else
-        iters = ACKS2_CG_Elim( workspace, control, data, &workspace->H, workspace->b_s,
-                control->cm_solver_q_err, workspace->s[0] );
+        if ( system->num_q_groups == 1 ) {
+            iters = ACKS2_CG_Elim( workspace, control, data, &workspace->H, workspace->b_s,
+                    control->cm_solver_q_err, workspace->s[0] );
+        } else {
+            iters = ACKS2_CG_Elim_Groups( workspace, control, data, system, &workspace->H,
+                    workspace->b_s, control->cm_solver_q_err, workspace->s[0] );
+        }
 #endif
         break;
 

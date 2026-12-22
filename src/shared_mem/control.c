@@ -97,6 +97,8 @@ int32_t Set_Control_Parameter( const char * const keyword,
     } else if ( strncmp(keyword, "hbond_cutoff", MAX_LINE) == 0 ) {
         val = sstrtod( values[0], __FILE__, __LINE__ );
         control->hbond_cut = val;
+    } else if ( strncmp(keyword, "ereaxff", MAX_LINE) == 0 ) {
+        control->ereaxff = (bool) sstrtoul( values[0], __FILE__, __LINE__ );
     } else if ( strncmp(keyword, "charge_method", MAX_LINE) == 0 ) {
         control->charge_method = (uint8_t) sstrtoul( values[0], __FILE__, __LINE__ );
     } else if ( strncmp(keyword, "charge_freq", MAX_LINE) == 0 ) {
@@ -333,6 +335,7 @@ void Set_Control_Defaults( reax_system * const system,
     control->bo_cut = 0.01 * system->reax_param.gp.l[29];
     control->thb_cut = 0.001;
     control->hbond_cut = 0.0;
+    control->ereaxff = FALSE;
 
     control->T_init = 0.0;
     control->T_final = 300.0;
@@ -491,7 +494,14 @@ void Set_Control_Derived_Values( reax_system * const system,
         control->update_atom_position = &Update_Atom_Position_Non_Periodic;
     }
 
+    /* charges stay at their input values */
+    if ( control->charge_method == FIXED_CM ) {
+        control->charge_freq = 0;
+        control->polarization_energy_enabled = FALSE;
+    }
+
     /* derived cutoffs */
+    control->min_dist_sqr = control->ereaxff == TRUE ? 1.0e-20 : 0.01;
     control->nonb_sp_cut = control->nonb_cut * control->cm_domain_sparsity;
 
     system->g.cell_size = control->vlist_cut / 2.0;

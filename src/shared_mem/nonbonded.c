@@ -72,8 +72,11 @@ void Compute_Polarization_Energy( reax_system* system,
             e_pol += KCALpMOL_to_EV * (system->reax_param.sbp[ type_i ].chi * q
                     + (system->reax_param.sbp[ type_i ].eta / 2.0) * SQR( q ));
 
-            /* energy due to coupling with kinetic energy potential */
-            e_pol += KCALpMOL_to_EV * system->atoms[i].q * workspace->s[0][ system->N + i ];
+            /* energy due to coupling with kinetic energy potential, relative to the
+             * reference charge (the total charge of the group of atom i divided by
+             * the number of its atoms) */
+            e_pol += KCALpMOL_to_EV * (q - workspace->b_s[ system->N + i ])
+                * workspace->s[0][ system->N + i ];
 #if defined(QMMM)
             }
 #endif
@@ -610,7 +613,7 @@ void vdW_Coulomb_Energy_Type3( reax_system *system, control_params *control,
                     dr3gamij_1 = r_ij * r_ij * r_ij + twbp->gamma;
                     dr3gamij_3 = CBRT( dr3gamij_1 );
                     e_clb = C_ELE * (system->atoms[i].q * system->atoms[j].q) / dr3gamij_3;
-                    e_ele = self_coef * (e_clb * tap);
+                    e_ele += self_coef * (e_clb * tap);
 
                     de_clb = -C_ELE * (system->atoms[i].q * system->atoms[j].q)
                             * (r_ij * r_ij) / POW( dr3gamij_1, 4.0 / 3.0);

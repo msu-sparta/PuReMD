@@ -38,6 +38,8 @@ void Estimate_NT_Atoms( reax_system * const, mpi_datatypes * const );
 
 void Check_MPI_Error( int, const char * const, int );
 
+void Input_Error( int, const char * const, ... );
+
 void Setup_Comm( reax_system * const, control_params * const, mpi_datatypes * const );
 
 void Update_Comm( reax_system * const );

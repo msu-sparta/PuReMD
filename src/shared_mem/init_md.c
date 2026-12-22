@@ -23,6 +23,7 @@
 
 #include "allocate.h"
 #include "box.h"
+#include "ereaxff.h"
 #include "ffield.h"
 #include "forces.h"
 #include "grid.h"
@@ -94,6 +95,223 @@ static void Generate_Initial_Velocities( reax_system * const system,
 }
 
 
+/* Charge of an electron or a hole (0 for atoms) */
+static real Particle_Charge( reax_system const * const system,
+        control_params const * const control, uint32_t i )
+{
+    real ret;
+
+    ret = 0.0;
+    if ( control->ereaxff == TRUE ) {
+        switch ( system->reax_param.sbp[ system->atoms[i].type ].el_particle ) {
+            case ELECTRON_P:
+                ret = -1.0;
+                break;
+            case HOLE_P:
+                ret = 1.0;
+                break;
+            default:
+                break;
+        }
+    }
+
+    return ret;
+}
+
+
+/* Check the ranges of the charge constraints on groups of atoms */
+static void Check_Charge_Constraints( reax_system const * const system )
+{
+    uint32_t i;
+
+    for ( i = 0; i < system->num_molec_charge_constraints; ++i ) {
+        if ( system->molec_charge_constraint_ranges[2 * i] < 1
+                || system->molec_charge_constraint_ranges[2 * i]
+                    > system->molec_charge_constraint_ranges[2 * i + 1]
+                || system->molec_charge_constraint_ranges[2 * i + 1] > system->N ) {
+            fprintf( stderr, "[ERROR] invalid atom range (%u to %u) of charge constraint %u"
+                    " (MOLCHARGE). Terminating...\n",
+                    system->molec_charge_constraint_ranges[2 * i],
+                    system->molec_charge_constraint_ranges[2 * i + 1], i + 1 );
+            exit( INVALID_INPUT );
+        }
+    }
+}
+
+
+/* Set the charges for charge_method 3 (fixed charges)
+ *
+ * The charge of a group of atoms (MOLCHARGE line in the geometry file)
+ * is divided equally among its atoms. All other atoms keep the charge
+ * of the geometry file, except for electrons and holes without a charge
+ * there (-1 and +1). */
+static void Set_Fixed_Charges( reax_system * const system,
+        control_params const * const control )
+{
+    uint32_t i, j, start, end;
+    real q_abs;
+
+    Check_Charge_Constraints( system );
+
+    for ( i = 0; i < system->N; ++i ) {
+        if ( system->atoms[i].q == 0.0 ) {
+            system->atoms[i].q = Particle_Charge( system, control, i );
+        }
+    }
+
+    for ( i = 0; i < system->num_molec_charge_constraints; ++i ) {
+        start = system->molec_charge_constraint_ranges[2 * i];
+        end = system->molec_charge_constraint_ranges[2 * i + 1];
+
+        for ( j = start; j <= end; ++j ) {
+            system->atoms[j - 1].q = system->molec_charge_constraints[i]
+                / (real) (end - start + 1);
+        }
+    }
+
+    q_abs = 0.0;
+    for ( i = 0; i < system->N; ++i ) {
+        q_abs += FABS( system->atoms[i].q );
+    }
+
+    if ( q_abs == 0.0 ) {
+        fprintf( stderr, "[WARNING] fixed charges (charge_method 3): all charges are zero\n" );
+    }
+}
+
+
+/* Divide the atoms into groups with a constant total charge (ACKS2)
+ *
+ * The groups are
+ *  - the MOLCHARGE lines of the geometry file (or the constraints set by a driver),
+ *  - every other electron (charge -1) and hole (charge +1) by itself,
+ *  - all other atoms, which hold the rest of the system charge (cm_q_net).
+ * Groups with more than one atom come first. */
+static void Init_Charge_Groups( reax_system * const system,
+        control_params const * const control )
+{
+    const uint32_t none = UINT32_MAX;
+    uint32_t i, j, k, n, num_mcc, num, rest, max_num;
+    uint32_t *size, *id;
+    real q_sum;
+    real *q;
+
+    Check_Charge_Constraints( system );
+
+    /* at most one group for every atom, only needed with electrons */
+    num_mcc = system->num_molec_charge_constraints;
+    max_num = (control->ereaxff == TRUE ? system->N_max : num_mcc) + 1;
+
+    if ( max_num > system->max_num_q_groups ) {
+        if ( system->max_num_q_groups > 0 ) {
+            sfree( system->q_group, __FILE__, __LINE__ );
+            sfree( system->q_group_start, __FILE__, __LINE__ );
+            sfree( system->q_group_atoms, __FILE__, __LINE__ );
+            sfree( system->q_group_charge, __FILE__, __LINE__ );
+        }
+
+        system->max_num_q_groups = max_num;
+        system->q_group = smalloc( sizeof(uint32_t) * system->N_max, __FILE__, __LINE__ );
+        system->q_group_start = smalloc( sizeof(uint32_t) * (max_num + 1), __FILE__, __LINE__ );
+        system->q_group_atoms = smalloc( sizeof(uint32_t) * system->N_max, __FILE__, __LINE__ );
+        system->q_group_charge = smalloc( sizeof(real) * max_num, __FILE__, __LINE__ );
+    }
+
+    n = num_mcc + system->N + 1;
+    size = scalloc( n, sizeof(uint32_t), __FILE__, __LINE__ );
+    id = smalloc( n * sizeof(uint32_t), __FILE__, __LINE__ );
+    q = scalloc( n, sizeof(real), __FILE__, __LINE__ );
+
+    for ( i = 0; i < system->N; ++i ) {
+        system->q_group[i] = none;
+    }
+
+    num = 0;
+    q_sum = 0.0;
+
+    for ( i = 0; i < num_mcc; ++i ) {
+        for ( j = system->molec_charge_constraint_ranges[2 * i] - 1;
+                j < system->molec_charge_constraint_ranges[2 * i + 1]; ++j ) {
+            if ( system->q_group[j] != none ) {
+                fprintf( stderr, "[ERROR] ACKS2: atom %u is in more than one charge constraint"
+                        " (MOLCHARGE). Terminating...\n", j + 1 );
+                exit( INVALID_INPUT );
+            }
+            system->q_group[j] = num;
+            ++size[num];
+        }
+        q[num] = system->molec_charge_constraints[i];
+        q_sum += q[num];
+        ++num;
+    }
+
+    rest = none;
+    for ( i = 0; i < system->N; ++i ) {
+        if ( system->q_group[i] == none ) {
+            if ( Particle_Charge( system, control, i ) != 0.0 ) {
+                system->q_group[i] = num;
+                ++size[num];
+                q[num] = Particle_Charge( system, control, i );
+                q_sum += q[num];
+                ++num;
+            } else {
+                if ( rest == none ) {
+                    rest = num;
+                    ++num;
+                }
+                system->q_group[i] = rest;
+                ++size[rest];
+            }
+        }
+    }
+
+    if ( rest != none ) {
+        q[rest] = control->cm_q_net - q_sum;
+    } else if ( FABS( q_sum - control->cm_q_net ) > 1.0e-6 ) {
+        fprintf( stderr, "[WARNING] ACKS2: the charge constraints (MOLCHARGE) of all atoms add up"
+                " to %.4f, which is used instead of cm_q_net (%.4f)\n", q_sum, control->cm_q_net );
+    }
+
+    /* new order: groups with more than one atom first */
+    k = 0;
+    for ( i = 0; i < num; ++i ) {
+        if ( size[i] > 1 ) {
+            id[i] = k;
+            ++k;
+        }
+    }
+    system->num_q_groups_multi = k;
+    for ( i = 0; i < num; ++i ) {
+        if ( size[i] == 1 ) {
+            id[i] = k;
+            ++k;
+        }
+    }
+    system->num_q_groups = num;
+
+    /* list of atoms, sorted by group */
+    for ( i = 0; i < num; ++i ) {
+        system->q_group_charge[id[i]] = q[i];
+        system->q_group_start[id[i] + 1] = size[i];
+    }
+    system->q_group_start[0] = 0;
+    for ( i = 0; i < num; ++i ) {
+        system->q_group_start[i + 1] += system->q_group_start[i];
+        size[i] = system->q_group_start[i];
+    }
+    for ( i = 0; i < system->N; ++i ) {
+        k = id[system->q_group[i]];
+        system->q_group[i] = k;
+        system->q_group_atoms[size[k]] = i;
+        ++size[k];
+    }
+
+    sfree( size, __FILE__, __LINE__ );
+    sfree( id, __FILE__, __LINE__ );
+    sfree( q, __FILE__, __LINE__ );
+}
+
+
 static void Init_System( reax_system * const system, control_params * const control,
         simulation_data * const data, static_storage * const workspace, bool realloc )
 {
@@ -101,6 +319,13 @@ static void Init_System( reax_system * const system, control_params * const cont
     rvec dx;
 
     system->allocated = TRUE;
+
+    Check_eReaxFF_System( system, control );
+    if ( control->charge_method == FIXED_CM ) {
+        Set_Fixed_Charges( system, control );
+    } else if ( control->charge_method == ACKS2_CM ) {
+        Init_Charge_Groups( system, control );
+    }
 
     Compute_Total_Mass( system, data );
     Compute_Center_of_Mass( system, data );
@@ -279,13 +504,51 @@ static void Init_Simulation_Data( reax_system * const system,
 }
 
 
+/* Compute the coefficients of the 7-th order polynomial taper function
+ * and of its derivative
+ *
+ * swa, swb: lower and upper taper radius
+ * tap_coef: coefficients of the taper function (8 entries)
+ * dtap_coef: coefficients of its derivative (7 entries) */
+void Set_Taper_Coefficients( real swa, real swb, real * const tap_coef,
+        real * const dtap_coef )
+{
+    real d1, d7;
+    real swa2, swa3;
+    real swb2, swb3;
+
+    d1 = swb - swa;
+    d7 = SEVENTH( d1 );
+    swa2 = SQR( swa );
+    swa3 = swa2 * swa;
+    swb2 = SQR( swb );
+    swb3 = swb2 * swb;
+
+    tap_coef[7] =  20.0 / d7;
+    tap_coef[6] = -70.0 * (swa + swb) / d7;
+    tap_coef[5] =  84.0 * (swa2 + 3.0 * swa * swb + swb2) / d7;
+    tap_coef[4] = -35.0 * (swa3 + 9.0 * swa2 * swb + 9.0 * swa * swb2 + swb3 ) / d7;
+    tap_coef[3] = 140.0 * (swa3 * swb + 3.0 * swa2 * swb2 + swa * swb3 ) / d7;
+    tap_coef[2] = -210.0 * (swa3 * swb2 + swa2 * swb3) / d7;
+    tap_coef[1] = 140.0 * swa3 * swb3 / d7;
+    tap_coef[0] = (-35.0 * swa3 * swb2 * swb2 + 21.0 * swa2 * swb3 * swb2
+            - 7.0 * swa * swb3 * swb3 + swb3 * swb3 * swb ) / d7;
+
+    dtap_coef[6] = 7.0 * tap_coef[7];
+    dtap_coef[5] = 6.0 * tap_coef[6];
+    dtap_coef[4] = 5.0 * tap_coef[5];
+    dtap_coef[3] = 4.0 * tap_coef[4];
+    dtap_coef[2] = 3.0 * tap_coef[3];
+    dtap_coef[1] = 2.0 * tap_coef[2];
+    dtap_coef[0] = tap_coef[1];
+}
+
+
 /* Initialize taper function applied to van der Waals and Coulomb interactions */
 static void Init_Taper( control_params const * const control,
         static_storage * const workspace )
 {
-    real d1, d7;
-    real swa, swa2, swa3;
-    real swb, swb2, swb3;
+    real swa, swb;
 
     swa = control->nonb_low;
     swb = control->nonb_cut;
@@ -301,30 +564,7 @@ static void Init_Taper( control_params const * const control,
         fprintf( stderr, "[WARNING] very low Taper-radius cutoff in force field parameters (%f)\n", swb );
     }
 
-    d1 = swb - swa;
-    d7 = SEVENTH( d1 );
-    swa2 = SQR( swa );
-    swa3 = swa2 * swa;
-    swb2 = SQR( swb );
-    swb3 = swb2 * swb;
-
-    workspace->tap_coef[7] =  20.0 / d7;
-    workspace->tap_coef[6] = -70.0 * (swa + swb) / d7;
-    workspace->tap_coef[5] =  84.0 * (swa2 + 3.0 * swa * swb + swb2) / d7;
-    workspace->tap_coef[4] = -35.0 * (swa3 + 9.0 * swa2 * swb + 9.0 * swa * swb2 + swb3 ) / d7;
-    workspace->tap_coef[3] = 140.0 * (swa3 * swb + 3.0 * swa2 * swb2 + swa * swb3 ) / d7;
-    workspace->tap_coef[2] = -210.0 * (swa3 * swb2 + swa2 * swb3) / d7;
-    workspace->tap_coef[1] = 140.0 * swa3 * swb3 / d7;
-    workspace->tap_coef[0] = (-35.0 * swa3 * swb2 * swb2 + 21.0 * swa2 * swb3 * swb2
-            - 7.0 * swa * swb3 * swb3 + swb3 * swb3 * swb ) / d7;
-
-    workspace->dtap_coef[6] = 7.0 * workspace->tap_coef[7];
-    workspace->dtap_coef[5] = 6.0 * workspace->tap_coef[6];
-    workspace->dtap_coef[4] = 5.0 * workspace->tap_coef[5];
-    workspace->dtap_coef[3] = 4.0 * workspace->tap_coef[4];
-    workspace->dtap_coef[2] = 3.0 * workspace->tap_coef[3];
-    workspace->dtap_coef[1] = 2.0 * workspace->tap_coef[2];
-    workspace->dtap_coef[0] = workspace->tap_coef[1];
+    Set_Taper_Coefficients( swa, swb, workspace->tap_coef, workspace->dtap_coef );
 }
 
 
@@ -371,11 +611,32 @@ static void Init_Workspace( reax_system * const system,
                __FILE__, __LINE__ );
         workspace->vlpex = smalloc( system->N_max * sizeof( real ),
                __FILE__, __LINE__ );
+
+        /* eReaxFF (allocated below) */
+        workspace->el_share = NULL;
+        workspace->ho_share = NULL;
+        workspace->CdEl = NULL;
+        workspace->CdHo = NULL;
+        workspace->el_buffer = NULL;
+    }
+
+    if ( control->ereaxff == TRUE && workspace->el_share == NULL ) {
+        workspace->el_share = smalloc( system->N_max * sizeof( real ),
+               __FILE__, __LINE__ );
+        workspace->ho_share = smalloc( system->N_max * sizeof( real ),
+               __FILE__, __LINE__ );
+        workspace->CdEl = smalloc( system->N_max * sizeof( real ),
+               __FILE__, __LINE__ );
+        workspace->CdHo = smalloc( system->N_max * sizeof( real ),
+               __FILE__, __LINE__ );
+        workspace->el_buffer = smalloc( 10 * system->N_max * sizeof( real ),
+               __FILE__, __LINE__ );
     }
 
     /* charge method storage */
     switch ( control->charge_method ) {
         case QEQ_CM:
+        case FIXED_CM:
             system->N_cm = system->N;
             if ( realloc == TRUE || system->N_cm > system->N_cm_max ) {
                 system->N_cm_max = system->N_max;
@@ -394,9 +655,14 @@ static void Init_Workspace( reax_system * const system,
             }
             break;
         case ACKS2_CM:
-            system->N_cm = 2 * system->N + 2;
+            /* charges, potentials, sum of the potentials, and total charge of each group */
+            system->N_cm = 2 * system->N + 1 + system->num_q_groups;
             if ( realloc == TRUE || system->N_cm > system->N_cm_max ) {
-                system->N_cm_max = 2 * system->N_max + 2;
+                if ( realloc == FALSE ) {
+                    fprintf( stderr, "[ERROR] ACKS2: more charge constraints than in the first simulation of this handle. Terminating...\n" );
+                    exit( INVALID_INPUT );
+                }
+                system->N_cm_max = 2 * system->N_max + 1 + system->max_num_q_groups;
             }
             break;
         default:
@@ -494,18 +760,27 @@ static void Init_Workspace( reax_system * const system,
 
             /* Non-zero total charge can lead to unphysical results.
              * As such, set the ACKS2 reference charge of every atom
-             * to the total charge divided by the number of atoms.
-             * Except for trivial cases, this leads to fractional
+             * to the total charge of its group divided by the number of atoms
+             * in the group (by default, all atoms are in one group with the
+             * system charge). Except for trivial cases, this leads to fractional
              * reference charges, which is usually not desirable. */
 #if defined(_OPENMP)
             #pragma omp parallel for schedule(dynamic,32) shared(system, workspace) private(i)
 #endif
             for ( i = 0; i < system->N; ++i ) {
-                workspace->b_s[system->N + i] = control->cm_q_net / system->N;
+                workspace->b_s[system->N + i] = system->q_group_charge[system->q_group[i]]
+                    / (system->q_group_start[system->q_group[i] + 1]
+                            - system->q_group_start[system->q_group[i]]);
             }
 
-            /* system charge defines the total charge constraint */
-            workspace->b_s[system->N_cm - 1] = control->cm_q_net;
+            /* the charges of the groups define the total charge constraints */
+            workspace->b_s[2 * system->N] = 0.0;
+            for ( i = 0; i < system->num_q_groups; ++i ) {
+                workspace->b_s[2 * system->N + 1 + i] = system->q_group_charge[i];
+            }
+            break;
+
+        case FIXED_CM:
             break;
 
         default:
@@ -781,6 +1056,9 @@ static void Init_Workspace( reax_system * const system,
     Reset_Workspace( system, workspace );
 
     Init_Taper( control, workspace );
+    if ( control->ereaxff == TRUE ) {
+        Init_eReaxFF_Taper( system, workspace );
+    }
 }
 
 
@@ -994,9 +1272,13 @@ static void Init_Out_Controls( reax_system *system, control_params *control,
         strcat( temp, ".pot" );
         out_control->pot = sfopen( temp, "w", __FILE__, __LINE__ );
         fprintf( out_control->pot,
-                 "%-6s%13s%13s%13s%13s%13s%13s%13s%13s%13s%13s%13s\n",
+                 "%-6s%13s%13s%13s%13s%13s%13s%13s%13s%13s%13s%13s",
                  "step", "ebond", "eatom", "elp", "eang", "ecoa", "ehb",
                  "etor", "econj", "evdw", "ecoul", "epol" );
+        if ( control->ereaxff == TRUE ) {
+            fprintf( out_control->pot, "%13s", "eelec" );
+        }
+        fprintf( out_control->pot, "\n" );
         fflush( out_control->pot );
 
         strncpy( temp, control->sim_name, TEMP_SIZE - 5 );
@@ -1270,6 +1552,16 @@ static void Finalize_System( reax_system *system, control_params *control,
         sfree( system->custom_charge_constraint_coeff, __FILE__, __LINE__ );
     }
 
+    if ( system->max_num_q_groups > 0 ) {
+        sfree( system->q_group, __FILE__, __LINE__ );
+        sfree( system->q_group_start, __FILE__, __LINE__ );
+        sfree( system->q_group_atoms, __FILE__, __LINE__ );
+        sfree( system->q_group_charge, __FILE__, __LINE__ );
+    }
+
+    system->max_num_q_groups = 0;
+    system->num_q_groups = 0;
+    system->num_q_groups_multi = 0;
     system->max_num_molec_charge_constraints = 0;
     system->num_molec_charge_constraints = 0;
     system->max_num_custom_charge_constraints = 0;
@@ -1339,6 +1631,14 @@ static void Finalize_Workspace( reax_system *system, control_params *control,
         sfree( workspace->Clp, __FILE__, __LINE__ );
         sfree( workspace->CdDelta, __FILE__, __LINE__ );
         sfree( workspace->vlpex, __FILE__, __LINE__ );
+
+        if ( workspace->el_share != NULL ) {
+            sfree( workspace->el_share, __FILE__, __LINE__ );
+            sfree( workspace->ho_share, __FILE__, __LINE__ );
+            sfree( workspace->CdEl, __FILE__, __LINE__ );
+            sfree( workspace->CdHo, __FILE__, __LINE__ );
+            sfree( workspace->el_buffer, __FILE__, __LINE__ );
+        }
 
         if ( workspace->H.allocated == TRUE ) {
             Deallocate_Matrix( &workspace->H );

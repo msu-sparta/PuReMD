@@ -25,6 +25,7 @@
 #include "analyze.h"
 #include "comm_tools.h"
 #include "control.h"
+#include "ereaxff.h"
 #include "ffield.h"
 #include "forces.h"
 #include "geo_tools.h"
@@ -70,6 +71,9 @@ static void Read_Config_Files( const char * const geo_file,
     Read_Force_Field_File( ffield_file, &system->reax_param, system, control );
 
     Read_Control_File( control_file, control, out_control );
+
+    Set_Valency_Parameters( &system->reax_param, system->my_rank, control->ereaxff );
+    Set_eReaxFF_Parameters( system, control );
 
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
     /* the GPU of this rank is set before the geometry file is read: the atom array is
@@ -206,6 +210,9 @@ void* setup( const char * const geo_file, const char * const ffield_file,
 
     /* second-level allocations */
     pmd_handle->system = smalloc( sizeof(reax_system), __FILE__, __LINE__ );
+    pmd_handle->system->num_molec_charge_constraints = 0;
+    pmd_handle->system->max_num_molec_charge_constraints = 0;
+    memset( &pmd_handle->system->q_groups, 0, sizeof(charge_groups) );
     pmd_handle->control = smalloc( sizeof(control_params), __FILE__, __LINE__ );
     pmd_handle->data = smalloc( sizeof(simulation_data), __FILE__, __LINE__ );
     pmd_handle->workspace = smalloc( sizeof(storage), __FILE__, __LINE__ );

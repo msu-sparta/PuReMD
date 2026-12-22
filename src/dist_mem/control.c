@@ -267,6 +267,7 @@ void Read_Control_File( const char * const control_file, control_params * const 
     control->thb_cut = 0.001;
     control->hbond_cut = 0.0;
     control->reaxff_smooth = 0;
+    control->ereaxff = FALSE;
     control->gpu_exchange_auto = 0;
     for ( i = 0; i < 3; ++i )
     {
@@ -608,6 +609,11 @@ void Read_Control_File( const char * const control_file, control_params * const 
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
                 control->tabulate = ival;
             }
+            else if ( strncmp(tmp[0], "ereaxff", MAX_LINE) == 0 )
+            {
+                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
+                control->ereaxff = (ival != 0) ? TRUE : FALSE;
+            }
             else if ( strncmp(tmp[0], "charge_method", MAX_LINE) == 0 )
             {
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
@@ -916,6 +922,13 @@ void Read_Control_File( const char * const control_file, control_params * const 
     else
     {
         control->T = control->T_init;
+    }
+
+    /* charges stay at their input values */
+    if ( control->charge_method == FIXED_CM )
+    {
+        control->charge_freq = 0;
+        control->polarization_energy_enabled = FALSE;
     }
 
     /* free memory allocations at the top */

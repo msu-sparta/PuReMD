@@ -501,6 +501,9 @@ void GPU_Allocate_Simulation_Data( simulation_data * const data, cudaStream_t s 
             sizeof(rvec), __FILE__, __LINE__ );
     sCudaMalloc( (void **) &data->d_my_en,
             sizeof(real) * E_N, __FILE__, __LINE__ );
+    /* the energies which a run does not compute (for example the polarization
+     * energy with compute_polarization_energy 0) stay at zero */
+    sCudaMemsetAsync( data->d_my_en, 0, sizeof(real) * E_N, s, __FILE__, __LINE__ );
     cudaStreamSynchronize( s );
 }
 

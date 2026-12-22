@@ -21,6 +21,7 @@
 
 #include "gpu_multi_body.h"
 
+#include "gpu_ereaxff.h"
 #include "gpu_helpers.h"
 #include "gpu_list.h"
 #if !defined(GPU_ATOMIC_EV)
@@ -612,7 +613,7 @@ GPU_GLOBAL void k_atom_energy_part3( reax_list bond_list, real * const CdDelta, 
 void GPU_Compute_Atom_Energy( reax_system const * const system,
         control_params const * const control, simulation_data * const data,
         storage * const workspace, reax_list ** lists,
-        output_controls const * const out_control )
+        output_controls const * const out_control, mpi_datatypes * const mpi_data )
 {
 #if !defined(GPU_ATOMIC_EV)
     int update_energy;
@@ -622,6 +623,20 @@ void GPU_Compute_Atom_Energy( reax_system const * const system,
 #if defined(LOG_PERFORMANCE)
     cudaEventRecord( control->gpu_time_events[TE_LPOVUN_START], control->gpu_streams[0] );
 #endif
+
+    if ( control->ereaxff == TRUE )
+    {
+        /* the same energies with valencies changed by electrons and holes,
+         * and the energy of the electrons */
+        GPU_Compute_eReaxFF_Energy( system, control, data, workspace, lists,
+                out_control, mpi_data );
+
+#if defined(LOG_PERFORMANCE)
+        cudaEventRecord( control->gpu_time_events[TE_LPOVUN_STOP], control->gpu_streams[0] );
+#endif
+
+        return;
+    }
 
 #if defined(GPU_ATOMIC_EV)
     sCudaMemsetAsync( &data->d_my_en[E_OV], 0, sizeof(real) * 3,

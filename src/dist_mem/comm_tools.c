@@ -27,6 +27,7 @@
 #include "vector.h"
 
 #include <limits.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -211,6 +212,32 @@ void Check_MPI_Error( int code, const char * const filename, int line )
 
         MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
+}
+
+
+/* End the run because of an error in the input files
+ *
+ * my_rank: the master rank prints the message
+ * format, ...: message, as for printf
+ *
+ * NOTE: must be called by all ranks */
+void Input_Error( int my_rank, const char * const format, ... )
+{
+    va_list args;
+
+    if ( my_rank == MASTER_NODE )
+    {
+        fprintf( stderr, "[ERROR] " );
+        va_start( args, format );
+        vfprintf( stderr, format, args );
+        va_end( args );
+        fprintf( stderr, ". Terminating...\n" );
+        fflush( stderr );
+    }
+
+    /* all ranks wait for the message of the master rank before they end the run */
+    MPI_Barrier( MPI_COMM_WORLD );
+    MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
 }
 
 

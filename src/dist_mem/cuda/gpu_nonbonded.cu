@@ -109,10 +109,12 @@ static vdw_pp *d_vdw_pp = NULL;
 
 
 /* acks2: ACKS2 charge model, which adds the coupling q u of the charge with the potential
- * of the kinetic energy term (in t[0] of the atom record, gpu_acks2.cu) */
+ * of the kinetic energy term (in t[0] of the atom record, gpu_acks2.cu)
+ * q0: reference charges, the coupling is then (q - q0) u; NULL if they are the same for
+ * all atoms (then they add nothing, as the sum of the potentials is 0) */
 GPU_GLOBAL void k_compute_polarization_energy( reax_atom const * const my_atoms, 
         single_body_parameters const * const sbp, int n, real * const e_pol_g, real scale,
-        int acks2 )
+        int acks2, real const * const q0 )
 {
     int i, type_i;
     real e;
@@ -127,7 +129,7 @@ GPU_GLOBAL void k_compute_polarization_energy( reax_atom const * const my_atoms,
 
     e = sbp[type_i].chi * my_atoms[i].q + (sbp[type_i].eta / 2.0) * SQR(my_atoms[i].q);
     if ( acks2 == TRUE ) {
-        e += my_atoms[i].q * my_atoms[i].t[0];
+        e += ((q0 == NULL) ? my_atoms[i].q : my_atoms[i].q - q0[i]) * my_atoms[i].t[0];
     }
 
 #if defined(GPU_ATOMIC_EV)
@@ -1560,7 +1562,9 @@ static void GPU_Compute_Polarization_Energy( reax_system const * const system,
 #endif
           /* smooth variants: the energy that the dynamics conserve (smooth.h) */
           (control->reaxff_smooth > 0) ? SMOOTH_EPOL_SCALE : 1.0,
-          (control->charge_method == ACKS2_CM) ? TRUE : FALSE );
+          (control->charge_method == ACKS2_CM) ? TRUE : FALSE,
+          (control->charge_method == ACKS2_CM)
+              ? GPU_ACKS2_Reference_Charges( system, control, control->gpu_streams[5] ) : NULL );
     cudaCheckError( );
 
 #if !defined(GPU_ATOMIC_EV)

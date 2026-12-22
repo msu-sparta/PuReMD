@@ -3685,6 +3685,318 @@ uint32_t ACKS2_CG_Elim( const static_storage * const workspace, const control_pa
 }
 
 
+/* Residual norm and preconditioner of ACKS2_CG_Elim_Groups: z = H~ r + D sums,
+ * with H~ the charge matrix of the atoms with variable charge
+ *
+ * rho: sums of the residual over the groups (plus the excess charge q_ex), times ginv
+ * returns: inner product of the residual and z */
+static real acks2_groups_precond( const static_storage * const workspace,
+        const reax_system * const system, const sparse_matrix * const H,
+        const real * const dinv, const real * const ginv, const real * const q_ex,
+        const real * const r, real * const z, real * const work, real * const rho )
+{
+    const uint32_t N = system->N, num_multi = system->num_q_groups_multi;
+    const uint32_t * const group = system->q_group;
+    uint32_t i, k;
+    real rz;
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        work[i] = group[i] < num_multi ? r[i] : 0.0;
+    }
+
+#if defined(_OPENMP)
+    #pragma omp parallel
+#endif
+    sparse_matvec( workspace, H, work, z );
+
+    rz = 0.0;
+    for ( k = 0; k < num_multi; ++k ) {
+        rho[k] = q_ex[k];
+        if ( ginv[k] > 0.0 ) {
+            for ( i = system->q_group_start[k]; i < system->q_group_start[k + 1]; ++i ) {
+                rho[k] += r[system->q_group_atoms[i]];
+            }
+        }
+        rho[k] *= ginv[k];
+        rz += rho[k] * q_ex[k];
+    }
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) reduction(+: rz)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        z[i] = group[i] < num_multi ? z[i] + rho[group[i]] : dinv[i] * r[i];
+        rz += r[i] * z[i];
+    }
+
+    return rz;
+}
+
+
+/* ACKS2 with the potentials eliminated, for several groups of atoms with a constant
+ * total charge each (e.g., electrons with charge -1 in eReaxFF)
+ *
+ * As in ACKS2_CG_Elim, the potentials of the atoms follow from the charges,
+ * u = -(chi + H q + lambda_k) with one multiplier lambda_k for every group k.
+ * Atoms that are alone in a group have a constant charge, and their potential is the
+ * unknown instead (with -(chi + u) in place of H q + lambda in the vectors below).
+ * With v = H q + lambda_k (or -(chi + u)), the equations are
+ *     q - q0 = X (chi + v) for all atoms, and the total charge of each group,
+ * which are symmetric positive semidefinite in the unknowns (H q, lambda, u): the
+ * energy of a direction with charges y and potentials p is y.H y - p.X p. The one zero
+ * mode (the same shift of all potentials) does not change the charges.
+ * Preconditioner: H for the charges (as in ACKS2_CG_Elim), and the inverse diagonal
+ * of -X for the multipliers and potentials.
+ *
+ * K: ACKS2 matrix (SYM_HALF_MATRIX, 2N + 1 + number of groups rows), b: right-hand side
+ * (-chi, reference charges, 0, group charges), tol: tolerance on the residual relative
+ * to the norm of the first 2N entries of b, x: initial guess on entry, solution (charges,
+ * potentials, 0, multipliers of the groups with more than one atom) on return.
+ * Work vectors: d, r, q, p of the CG solver (at least 2N entries each).
+ * Returns the number of products with H. */
+uint32_t ACKS2_CG_Elim_Groups( const static_storage * const workspace,
+        const control_params * const control, simulation_data * const data,
+        const reax_system * const system, const sparse_matrix * const K,
+        const real * const b, const real tol, real * const x )
+{
+    const uint32_t N = system->N, num_multi = system->num_q_groups_multi;
+    const uint32_t * const group = system->q_group;
+    const uint32_t * const start = system->q_group_start;
+    const uint32_t * const atoms = system->q_group_atoms;
+    uint32_t i, j, k, pj, it, nh, max_it;
+    bool conv;
+    sparse_matrix Hv;
+    real bnorm, thr, sum, rr, rz, rz_new, pbp, alpha, beta, shift, t_start;
+    real *dinv, *ginv, *q_ex, *rho, *lambda, *lambda_p, *y_sum;
+    real * const vq = workspace->d;
+    real * const vv = workspace->d + N;
+    real * const vr = workspace->r;
+    real * const vz = workspace->r + N;
+    real * const vp = workspace->q;
+    real * const vy = workspace->q + N;
+    real * const vbp = workspace->p;
+    real * const vt = workspace->p + N;
+
+    t_start = Get_Time( );
+
+    /* the charge block H: rows 0 .. N - 1 of K, which hold charge columns only */
+    Hv = *K;
+    Hv.n = N;
+    max_it = MAX( control->cm_solver_max_iters, 1 );
+
+    dinv = smalloc( sizeof(real) * N, __FILE__, __LINE__ );
+    ginv = scalloc( 6 * (num_multi + 1), sizeof(real), __FILE__, __LINE__ );
+    q_ex = ginv + num_multi + 1;
+    rho = q_ex + num_multi + 1;
+    lambda = rho + num_multi + 1;
+    lambda_p = lambda + num_multi + 1;
+    y_sum = lambda_p + num_multi + 1;
+
+    /* diagonal of -X for the potentials (0: atom without X entries) */
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        dinv[i] = K->val[K->end[N + i] - 1] < 0.0
+            ? -1.0 / K->val[K->end[N + i] - 1] : 0.0;
+    }
+
+    /* diagonal of -X for the multipliers: entries between different groups. With one
+     * group, its multiplier stays at the initial value, which selects the zero mode */
+    if ( num_multi > 1 ) {
+        for ( i = 0; i < N; ++i ) {
+            for ( pj = K->start[N + i]; pj < K->end[N + i]; ++pj ) {
+                j = K->j[pj];
+
+                if ( j >= N && group[i] != group[j - N] ) {
+                    if ( group[i] < num_multi ) {
+                        ginv[group[i]] += K->val[pj];
+                    }
+                    if ( group[j - N] < num_multi ) {
+                        ginv[group[j - N]] += K->val[pj];
+                    }
+                }
+            }
+        }
+        for ( k = 0; k < num_multi; ++k ) {
+            ginv[k] = ginv[k] > 0.0 ? 1.0 / ginv[k] : 0.0;
+        }
+    }
+
+    bnorm = 0.0;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) reduction(+: bnorm)
+#endif
+    for ( i = 0; i < 2 * N; ++i ) {
+        bnorm += SQR( b[i] );
+    }
+    bnorm = bnorm > 0.0 ? SQRT( bnorm ) : 1.0;
+    thr = SQR( tol * bnorm );
+
+    /* start: charges of the initial guess, shifted to the total charge of each group */
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        vq[i] = group[i] < num_multi ? x[i] : b[N + i];
+    }
+    for ( k = 0; k < num_multi; ++k ) {
+        sum = 0.0;
+        for ( i = start[k]; i < start[k + 1]; ++i ) {
+            sum += vq[atoms[i]];
+        }
+        shift = (system->q_group_charge[k] - sum) / (start[k + 1] - start[k]);
+        for ( i = start[k]; i < start[k + 1]; ++i ) {
+            vq[atoms[i]] += shift;
+        }
+        lambda[k] = x[2 * N + 1 + k];
+    }
+
+    /* v and r = q0 - q + X (chi + v) */
+#if defined(_OPENMP)
+    #pragma omp parallel
+#endif
+    sparse_matvec( workspace, &Hv, vq, vv );
+    nh = 1;
+
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        vv[i] = group[i] < num_multi ? vv[i] + lambda[group[i]] : b[i] - x[N + i];
+        vz[i] = vv[i] - b[i];
+    }
+
+#if defined(_OPENMP)
+    #pragma omp parallel
+#endif
+    acks2_x_matvec( workspace, K, N, vz, vbp );
+
+    rr = 0.0;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) reduction(+: rr)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        vr[i] = b[N + i] - vq[i] + vbp[i];
+        rr += SQR( vr[i] );
+    }
+
+    it = 0;
+    rz = 0.0;
+    beta = 0.0;
+    conv = rr <= thr ? TRUE : FALSE;
+
+    while ( conv == FALSE && it < max_it ) {
+        rz_new = acks2_groups_precond( workspace, system, &Hv, dinv, ginv, q_ex,
+                vr, vz, vt, rho );
+        ++nh;
+        if ( it > 0 ) {
+            beta = rz_new / rz;
+        }
+        rz = rz_new;
+
+        /* direction: charges y, multipliers, and v (p) */
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static)
+#endif
+        for ( i = 0; i < N; ++i ) {
+            vp[i] = it > 0 ? vz[i] + beta * vp[i] : vz[i];
+            vy[i] = group[i] < num_multi
+                ? (it > 0 ? vr[i] + beta * vy[i] : vr[i]) : 0.0;
+        }
+        for ( k = 0; k < num_multi; ++k ) {
+            lambda_p[k] = rho[k] + beta * lambda_p[k];
+            y_sum[k] = 0.0;
+            for ( i = start[k]; i < start[k + 1]; ++i ) {
+                y_sum[k] += vy[atoms[i]];
+            }
+        }
+
+#if defined(_OPENMP)
+        #pragma omp parallel
+#endif
+        acks2_x_matvec( workspace, K, N, vp, vbp );
+
+        pbp = 0.0;
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) reduction(+: pbp)
+#endif
+        for ( i = 0; i < N; ++i ) {
+            vbp[i] = vy[i] - vbp[i];
+            pbp += vp[i] * vbp[i];
+        }
+        for ( k = 0; k < num_multi; ++k ) {
+            pbp -= lambda_p[k] * y_sum[k];
+        }
+
+        if ( pbp <= 0.0 ) {
+            /* only rounding gets here */
+            break;
+        }
+        alpha = rz / pbp;
+
+        rr = 0.0;
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(static) reduction(+: rr)
+#endif
+        for ( i = 0; i < N; ++i ) {
+            vq[i] += alpha * vy[i];
+            vv[i] += alpha * vp[i];
+            vr[i] -= alpha * vbp[i];
+            rr += SQR( vr[i] );
+        }
+        for ( k = 0; k < num_multi; ++k ) {
+            q_ex[k] += alpha * y_sum[k];
+            lambda[k] += alpha * lambda_p[k];
+            rr += SQR( q_ex[k] );
+        }
+        ++it;
+
+        conv = rr <= thr ? TRUE : FALSE;
+    }
+
+    if ( conv == FALSE ) {
+        fprintf( stderr, "[WARNING] ACKS2: CG did not converge in %u iterations (step %u, residual %.3e of the right-hand side)\n",
+                it, data->step, SQRT( rr ) / bnorm );
+    }
+
+    /* exact group charges; potentials with sum 0 */
+    sum = 0.0;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) reduction(+: sum)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        x[i] = vq[i];
+        if ( group[i] < num_multi ) {
+            x[i] -= q_ex[group[i]] / (start[group[i] + 1] - start[group[i]]);
+        }
+        x[N + i] = b[i] - vv[i];
+        sum += x[N + i];
+    }
+    shift = sum / N;
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static)
+#endif
+    for ( i = 0; i < N; ++i ) {
+        x[N + i] -= shift;
+    }
+    x[2 * N] = 0.0;
+    for ( k = 0; k < system->num_q_groups; ++k ) {
+        x[2 * N + 1 + k] = k < num_multi ? lambda[k] + shift : 0.0;
+    }
+
+    sfree( dinv, __FILE__, __LINE__ );
+    sfree( ginv, __FILE__, __LINE__ );
+
+    data->timing.cm_solver_spmv += Get_Timing_Info( t_start );
+
+    return nh;
+}
+
+
 /* Bi-conjugate gradient stabalized method with left preconditioning for
  * solving nonsymmetric linear systems
  *

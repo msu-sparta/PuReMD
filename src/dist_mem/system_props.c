@@ -113,7 +113,7 @@ void Compute_Total_Energy( reax_system const * const system,
         control_params const * const control, simulation_data * const data, MPI_Comm comm )
 {
     int ret;
-    real my_en[14], sys_en[14];
+    real my_en[15], sys_en[15];
 
     //TODO: remove this is an UGLY fix
     my_en[13] = data->my_en[E_KIN];
@@ -136,15 +136,17 @@ void Compute_Total_Energy( reax_system const * const system,
     my_en[11] = data->my_en[E_ELE];
     my_en[12] = data->my_en[E_POL];
 //    my_en[13] = data->my_en[E_KIN];
+    my_en[14] = data->my_en[E_ELEC];
 
-    ret = MPI_Reduce( my_en, sys_en, 14, MPI_DOUBLE, MPI_SUM, MASTER_NODE, comm );
+    ret = MPI_Reduce( my_en, sys_en, 15, MPI_DOUBLE, MPI_SUM, MASTER_NODE, comm );
     Check_MPI_Error( ret, __FILE__, __LINE__ );
 
     data->my_en[E_POT] = data->my_en[E_BOND]
         + data->my_en[E_OV] + data->my_en[E_UN] + data->my_en[E_LP]
         + data->my_en[E_ANG] + data->my_en[E_PEN] + data->my_en[E_COA]
         + data->my_en[E_HB] + data->my_en[E_TOR] + data->my_en[E_CON]
-        + data->my_en[E_VDW] + data->my_en[E_ELE] + data->my_en[E_POL];
+        + data->my_en[E_VDW] + data->my_en[E_ELE] + data->my_en[E_POL]
+        + data->my_en[E_ELEC];
 
     data->my_en[E_TOT] = data->my_en[E_POT] + data->my_en[E_KIN];
 
@@ -163,12 +165,14 @@ void Compute_Total_Energy( reax_system const * const system,
         data->sys_en[E_ELE] = sys_en[11];
         data->sys_en[E_POL] = sys_en[12];
         data->sys_en[E_KIN] = sys_en[13];
+        data->sys_en[E_ELEC] = sys_en[14];
 
         data->sys_en[E_POT] = data->sys_en[E_BOND]
             + data->sys_en[E_OV] + data->sys_en[E_UN] + data->sys_en[E_LP]
             + data->sys_en[E_ANG] + data->sys_en[E_PEN] + data->sys_en[E_COA]
             + data->sys_en[E_HB] + data->sys_en[E_TOR] + data->sys_en[E_CON]
-            + data->sys_en[E_VDW] + data->sys_en[E_ELE] + data->sys_en[E_POL];
+            + data->sys_en[E_VDW] + data->sys_en[E_ELE] + data->sys_en[E_POL]
+            + data->sys_en[E_ELEC];
 
         data->sys_en[E_TOT] = data->sys_en[E_POT] + data->sys_en[E_KIN];
     }
@@ -329,6 +333,12 @@ void Check_Energy( simulation_data* data )
     if ( !isfinite(data->my_en[E_POL]) )
     {
         fprintf( stderr, "[ERROR] NaN or infinite detected for polarization energy. Terminating...\n" );
+        MPI_Abort( MPI_COMM_WORLD, NUMERIC_BREAKDOWN );
+    }
+
+    if ( !isfinite(data->my_en[E_ELEC]) )
+    {
+        fprintf( stderr, "[ERROR] NaN detected for electron energy (eReaxFF). Terminating...\n" );
         MPI_Abort( MPI_COMM_WORLD, NUMERIC_BREAKDOWN );
     }
 
