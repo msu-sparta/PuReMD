@@ -14,6 +14,11 @@
 - 3.8.2: element test for hydrogen, counts of the three-body parameters, virial of the
   electron terms, order of the atoms of a restart file; ACKS2 with charge groups
   eliminates the Lagrange multipliers of the groups with an inner CG on X.
+- 3.8.3: faster ACKS2 solver for electrons with a constant charge: free electrons,
+  one reduction per iteration, initial guess of order 4 (default of
+  cm_init_guess_extrap1 with eReaxFF and ACKS2), several groups start from the last
+  multipliers. Measured: AlN slab with 73,728 particles, ACKS2 with electrons, 70 -> 21 ms
+  per step on one A100 and 42 -> 15 ms on one MI300A.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on

@@ -213,10 +213,11 @@ void Read_Control_File( const char * const control_file, control_params * const 
     FILE *fp;
     char *s, **tmp;
     char const *p;
-    int c, i, ival;
+    int c, i, ival, extrap1_set;
     real val;
 
     fp = sfopen( control_file, "r", __FILE__, __LINE__ );
+    extrap1_set = FALSE;
 
     /* assign default values */
     strncpy( control->sim_name, "default.sim", sizeof(control->sim_name) - 1 );
@@ -662,6 +663,7 @@ void Read_Control_File( const char * const control_file, control_params * const 
             {
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
                 control->cm_init_guess_extrap1 = ival;
+                extrap1_set = TRUE;
             }
             else if ( strncmp(tmp[0], "cm_init_guess_extrap2", MAX_LINE) == 0 )
             {
@@ -929,6 +931,13 @@ void Read_Control_File( const char * const control_file, control_params * const 
     {
         control->charge_freq = 0;
         control->polarization_energy_enabled = FALSE;
+    }
+
+    /* the ACKS2 solver for electrons keeps more solutions for the initial guess */
+    if ( extrap1_set == FALSE && control->ereaxff == TRUE
+            && control->charge_method == ACKS2_CM )
+    {
+        control->cm_init_guess_extrap1 = 4;
     }
 
     /* free memory allocations at the top */

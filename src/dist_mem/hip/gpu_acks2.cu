@@ -68,7 +68,10 @@
  * Groups of atoms with a constant total charge (charge_groups.c), for example electrons
  * (eReaxFF): one multiplier lambda for each group, and q_net / N becomes the charge of
  * the group divided by the number of its atoms. Only the CG solver has them
- * (ACKS2_CG_Groups). */
+ * (ACKS2_CG_Groups).
+ *
+ * Version 3.8.3: a faster solver for the usual case of eReaxFF, electrons with a constant
+ * charge and one group of all other atoms (ACKS2_CG_Reduced). */
 
 #include "gpu_acks2.h"
 
@@ -81,6 +84,7 @@
 #include "../tool_box.h"
 
 #include <hipcub/block/block_reduce.hpp>
+#include <hipcub/device/device_scan.hpp>
 #include <hipcub/warp/warp_reduce.hpp>
 
 #include <math.h>
@@ -100,6 +104,10 @@ extern int gpu_ghost_src_ok;
 /* BiCGStab restarts after a breakdown at most */
 #define ACKS2_BICG_RESTARTS (10)
 
+#define ACKS2R_HIST (7)
+#define ACKS2R_CUT (0.8)
+#define ACKS2_WEAK (0.1)
+
 /* X block: rows of the native atoms with x_cap entries each */
 static int x_cap = 0;
 static int x_rows = 0;
@@ -111,6 +119,21 @@ static real *d_xdiag = NULL;
 static int *d_xmax = NULL;
 static int *h_xmax = NULL;
 static size_t xj_size = 0, xjp_size = 0, xv_size = 0, xcnt_size = 0, xdiag_size = 0;
+static int xf_cap = 0;
+static int *d_xfj = NULL;
+static float *d_xf = NULL;
+static int2 *d_xfcnt = NULL;
+static real *d_xfdiag = NULL, *d_xfsum = NULL;
+static size_t xfj_size = 0, xf_size = 0, xfcnt_size = 0, xfdiag_size = 0, xfsum_size = 0;
+static int xf_num_a = 0, xf_num_e = 0;
+static int *d_rows_a = NULL, *d_rows_e = NULL, *d_rows_pos = NULL, *d_hcnt = NULL;
+static void *d_rows_temp = NULL;
+static size_t rows_a_size = 0, rows_e_size = 0, rows_pos_size = 0, rows_temp_size = 0;
+static size_t hcnt_size = 0;
+static int xf_h_full = FALSE;
+static int *d_grp = NULL;
+static real *d_q0 = NULL;
+static size_t grp_size = 0, q0_size = 0;
 /* the far neighbor list of the last build, for a second build after an overflow */
 static reax_list x_far;
 static int x_far_ok = FALSE;
@@ -126,20 +149,26 @@ static int h_cap = 0;
 /* mu and lambda of the last four solutions */
 static real hist_mu[4] = { 0.0, 0.0, 0.0, 0.0 };
 static real hist_lam[4] = { 0.0, 0.0, 0.0, 0.0 };
-/* number of solutions of this run in the histories (at most 4) */
 static int hist_n = 0;
 
 
-/* X entries of the row of native atom i (one warp per row) */
+static void ACKS2G_Set_Groups( reax_system const * const,
+        control_params const * const, hipStream_t );
+
+static int ACKS2R_Used( reax_system const * const );
+
 GPU_GLOBAL void k_acks2_build_x( reax_atom const * const my_atoms,
         single_body_parameters const * const sbp, real l34, reax_list far_nbr_list,
         int n, int const * const ghost_src, int cap,
         int * const xj, int * const xjp, real * const xv, int * const xcnt,
-        real * const xdiag, int * const xmax )
+        real * const xdiag, int * const xmax, int const * const grp, int f_cap,
+        int * const xfj, float * const xf, int2 * const xfcnt, real * const xfdiag,
+        real * const xfsum )
 {
     extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
-    int j, pj, base, cnt, keep, pos;
-    lane_mask_t mask;
+    int j, pj, base, cnt, cnt_f, cnt_b, keep, keep_f, keep_b, pos;
+    lane_mask_t mask, mask_f, mask_b;
+    real sum_f, sum_b;
     real dx, dy, dz, r, xcut, d, bs, sum;
     const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
     const int i = thread_id / WARP_SIZE;
@@ -158,14 +187,22 @@ GPU_GLOBAL void k_acks2_build_x( reax_atom const * const my_atoms,
     const real zi = my_atoms[i].x[2];
     const real bsi = sbp[ my_atoms[i].type ].b_s_acks2;
     const size_t row = (size_t) i * cap;
+    const size_t row_f = (size_t) i * f_cap;
+    const int grp_i = (grp != NULL) ? grp[i] : 0;
 
     cnt = 0;
+    cnt_f = 0;
+    cnt_b = 0;
     sum = 0.0;
+    sum_f = 0.0;
+    sum_b = 0.0;
 
     for ( base = start_i; base < end_i; base += WARP_SIZE )
     {
         pj = base + lane;
         keep = 0;
+        keep_f = 0;
+        keep_b = 0;
         j = 0;
         bs = 0.0;
 
@@ -183,6 +220,13 @@ GPU_GLOBAL void k_acks2_build_x( reax_atom const * const my_atoms,
                 d = r / xcut;
                 bs = l34 * CUBE( d ) * SIXTH( 1.0 - d );
                 keep = (bs > 0.0) ? 1 : 0;
+
+                if ( grp != NULL && keep
+                        && (d < ACKS2R_CUT || (grp_i >= 0 && grp[j] >= 0)) )
+                {
+                    keep_b = (grp_i < 0 && grp[j] >= 0) ? 1 : 0;
+                    keep_f = 1 - keep_b;
+                }
             }
         }
 
@@ -203,15 +247,58 @@ GPU_GLOBAL void k_acks2_build_x( reax_atom const * const my_atoms,
         }
 
         cnt += LANE_POPC( mask );
+
+        if ( grp != NULL )
+        {
+            mask_f = __ballot_sync( FULL_LANE_MASK, keep_f );
+            mask_b = __ballot_sync( FULL_LANE_MASK, keep_b );
+
+            if ( keep_f || keep_b )
+            {
+                pos = (keep_f) ? cnt_f + LANE_POPC( mask_f & LANE_LT_MASK( lane ) )
+                    : cnt_b + LANE_POPC( mask_b & LANE_LT_MASK( lane ) );
+
+                if ( pos < f_cap )
+                {
+                    pos = (keep_f) ? pos : f_cap - 1 - pos;
+                    xfj[row_f + pos] = (ghost_src != NULL && j >= n) ? ghost_src[j] : j;
+                    xf[row_f + pos] = (float) bs;
+                }
+
+                sum_f += bs;
+                sum_b += (keep_b) ? bs : 0.0;
+            }
+
+            cnt_f += LANE_POPC( mask_f );
+            cnt_b += LANE_POPC( mask_b );
+        }
     }
 
     sum = hipcub::WarpReduce<double>(temp_storage[wb]).Sum( sum );
+
+    if ( grp != NULL )
+    {
+        sum_f = hipcub::WarpReduce<double>(temp_storage[wb]).Sum( sum_f );
+        sum_b = hipcub::WarpReduce<double>(temp_storage[wb]).Sum( sum_b );
+    }
 
     if ( lane == 0 )
     {
         xcnt[i] = MIN( cnt, cap );
         xdiag[i] = -sum;
-        atomicMax( xmax, cnt );
+        atomicMax( &xmax[0], cnt );
+
+        if ( grp != NULL )
+        {
+            xfsum[i] = sum_b;
+        }
+        if ( xfcnt != NULL )
+        {
+            xfdiag[i] = (sum_f > 0.5 * sum) ? -sum_f : -sum;
+            xfcnt[i].x = MIN( cnt_f, f_cap );
+            xfcnt[i].y = MIN( cnt_b, f_cap );
+            atomicMax( &xmax[1], cnt_f + cnt_b );
+        }
     }
 }
 
@@ -467,9 +554,10 @@ GPU_DEVICE static inline real acks2_extrap( real const * const h, int order )
 
 
 /* initial guess of the native rows from the last solutions (charges in s, potentials
- * in t of the atom records) */
-GPU_GLOBAL void k_acks2_guess( reax_atom const * const my_atoms, int order,
-        rvec2 * const x, int n )
+ * in t of the atom records); grp, xfsum: with charge groups, else NULL (see ACKS2_WEAK);
+ * xfsum == NULL with groups: all atoms with constant charge start from their last potential */
+GPU_GLOBAL void k_acks2_guess( reax_atom const * const my_atoms, int const * const grp,
+        real const * const xfsum, int order, rvec2 * const x, int n )
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -479,7 +567,9 @@ GPU_GLOBAL void k_acks2_guess( reax_atom const * const my_atoms, int order,
     }
 
     x[i][0] = acks2_extrap( my_atoms[i].s, order );
-    x[i][1] = acks2_extrap( my_atoms[i].t, order );
+    x[i][1] = acks2_extrap( my_atoms[i].t,
+            (grp != NULL && grp[i] < 0 && (xfsum == NULL || xfsum[i] < ACKS2_WEAK))
+            ? MIN( order, 0 ) : order );
 }
 
 
@@ -660,15 +750,111 @@ static void ACKS2_Dist( reax_system const * const system,
 }
 
 
+GPU_GLOBAL void k_acks2r_row_flags( int const * const grp, int * const pos, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i > n )
+    {
+        return;
+    }
+
+    pos[i] = (i < n && grp[i] >= 0) ? 1 : 0;
+}
+
+GPU_GLOBAL void k_acks2r_rows( int const * const grp, int const * const pos,
+        int * const rows_a, int * const rows_e, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    if ( grp[i] >= 0 )
+    {
+        rows_a[ pos[i] ] = i;
+    }
+    else
+    {
+        rows_e[ i - pos[i] ] = i;
+    }
+}
+
+static int ACKS2R_Blocks( control_params const * const control, int nr )
+{
+    return (nr * WARP_SIZE + control->gpu_block_size - 1) / control->gpu_block_size;
+}
+
+static size_t ACKS2R_Shared( control_params const * const control )
+{
+    return sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE);
+}
+
+static void ACKS2R_Launch_Rows( reax_system const * const system,
+        control_params const * const control, hipStream_t s )
+{
+    int blocks;
+    size_t bytes;
+    const int n = system->n;
+    const int bs = control->gpu_block_size;
+    const size_t rows = (size_t) MAX( system->local_cap, n ) + 1;
+
+    sHipCheckMalloc( (void **) &d_rows_a, &rows_a_size, sizeof(int) * rows, __FILE__, __LINE__ );
+    sHipCheckMalloc( (void **) &d_rows_e, &rows_e_size, sizeof(int) * rows, __FILE__, __LINE__ );
+    sHipCheckMalloc( (void **) &d_rows_pos, &rows_pos_size, sizeof(int) * 2 * rows,
+            __FILE__, __LINE__ );
+
+    blocks = (n + 1 + bs - 1) / bs;
+
+    k_acks2r_row_flags <<< blocks, bs, 0, s >>>
+        ( d_grp, d_rows_pos, n );
+    hipCheckError( );
+
+    bytes = 0;
+    hipcub::DeviceScan::ExclusiveSum( NULL, bytes, d_rows_pos, d_rows_pos + rows, n + 1, s );
+    sHipCheckMalloc( &d_rows_temp, &rows_temp_size, bytes, __FILE__, __LINE__ );
+    hipcub::DeviceScan::ExclusiveSum( d_rows_temp, bytes, d_rows_pos, d_rows_pos + rows, n + 1, s );
+    hipCheckError( );
+
+    k_acks2r_rows <<< blocks, bs, 0, s >>>
+        ( d_grp, d_rows_pos + rows, d_rows_a, d_rows_e, n );
+    hipCheckError( );
+
+    sHipMemcpyAsync( &h_xmax[2], d_rows_pos + rows + n, sizeof(int), hipMemcpyDeviceToHost,
+            s, __FILE__, __LINE__ );
+}
+
 static void ACKS2_Launch_Build_X( reax_system const * const system,
         control_params const * const control, hipStream_t s )
 {
     int blocks;
     const size_t rows = (size_t) MAX( system->n, 1 );
+    const int groups = system->q_groups.active;
+    const int reduced = ACKS2R_Used( system );
 
     if ( x_cap <= 0 )
     {
         x_cap = 32;
+        xf_cap = 32;
+    }
+
+    if ( reduced == TRUE )
+    {
+        sHipCheckMalloc( (void **) &d_xfj, &xfj_size, sizeof(int) * rows * xf_cap,
+                __FILE__, __LINE__ );
+        sHipCheckMalloc( (void **) &d_xf, &xf_size, sizeof(float) * rows * xf_cap,
+                __FILE__, __LINE__ );
+        sHipCheckMalloc( (void **) &d_xfcnt, &xfcnt_size, sizeof(int2) * rows,
+                __FILE__, __LINE__ );
+        sHipCheckMalloc( (void **) &d_xfdiag, &xfdiag_size, sizeof(real) * rows,
+                __FILE__, __LINE__ );
+    }
+    if ( groups == TRUE )
+    {
+        sHipCheckMalloc( (void **) &d_xfsum, &xfsum_size, sizeof(real) * rows,
+                __FILE__, __LINE__ );
     }
 
     sHipCheckMalloc( (void **) &d_xj, &xj_size, sizeof(int) * rows * x_cap,
@@ -681,14 +867,8 @@ static void ACKS2_Launch_Build_X( reax_system const * const system,
             __FILE__, __LINE__ );
     sHipCheckMalloc( (void **) &d_xdiag, &xdiag_size, sizeof(real) * rows,
             __FILE__, __LINE__ );
-    if ( d_xmax == NULL )
-    {
-        sHipMalloc( (void **) &d_xmax, sizeof(int), __FILE__, __LINE__ );
-        hipHostMalloc( (void **) &h_xmax, sizeof(int), hipHostMallocNumaUser | hipHostMallocPortable );
-        hipCheckError( );
-    }
 
-    sHipMemsetAsync( d_xmax, 0, sizeof(int), s, __FILE__, __LINE__ );
+    sHipMemsetAsync( d_xmax, 0, sizeof(int) * 2, s, __FILE__, __LINE__ );
 
     if ( system->n > 0 )
     {
@@ -698,11 +878,13 @@ static void ACKS2_Launch_Build_X( reax_system const * const system,
                         sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE), s >>>
             ( system->d_my_atoms, system->reax_param.d_sbp, system->reax_param.gp.l[34],
               x_far, system->n, (gpu_ghost_src_ok == TRUE) ? gpu_ghost_src : NULL, x_cap,
-              d_xj, d_xjp, d_xv, d_xcnt, d_xdiag, d_xmax );
+              d_xj, d_xjp, d_xv, d_xcnt, d_xdiag, d_xmax,
+              (groups == TRUE) ? d_grp : NULL, (reduced == TRUE) ? xf_cap : 0, d_xfj, d_xf,
+              (reduced == TRUE) ? d_xfcnt : NULL, d_xfdiag, d_xfsum );
         hipCheckError( );
     }
 
-    sHipMemcpyAsync( h_xmax, d_xmax, sizeof(int), hipMemcpyDeviceToHost, s,
+    sHipMemcpyAsync( h_xmax, d_xmax, sizeof(int) * 2, hipMemcpyDeviceToHost, s,
             __FILE__, __LINE__ );
 
     x_rows = system->n;
@@ -717,6 +899,23 @@ void GPU_ACKS2_Build_X( reax_system const * const system,
 {
     x_far = *far_nbr_list;
     x_far_ok = TRUE;
+    xf_h_full = TRUE;
+
+    if ( d_xmax == NULL )
+    {
+        sHipMalloc( (void **) &d_xmax, sizeof(int) * 2, __FILE__, __LINE__ );
+        hipHostMalloc( (void **) &h_xmax, sizeof(int) * 3, hipHostMallocNumaUser | hipHostMallocPortable );
+        hipCheckError( );
+    }
+
+    if ( system->q_groups.active == TRUE )
+    {
+        ACKS2G_Set_Groups( system, control, s );
+    }
+    if ( ACKS2R_Used( system ) == TRUE )
+    {
+        ACKS2R_Launch_Rows( system, control, s );
+    }
 
     ACKS2_Launch_Build_X( system, control, s );
 }
@@ -732,13 +931,26 @@ void GPU_ACKS2_Check_X( reax_system const * const system,
         return;
     }
 
-    while ( *h_xmax > x_cap )
+    while ( h_xmax[0] > x_cap || h_xmax[1] > xf_cap )
     {
-        x_cap = (int) (1.25 * (*h_xmax)) + 8;
+        if ( h_xmax[0] > x_cap )
+        {
+            x_cap = (int) (1.25 * h_xmax[0]) + 8;
+        }
+        if ( h_xmax[1] > xf_cap )
+        {
+            xf_cap = (int) (1.15 * h_xmax[1]) + 8;
+        }
 
         ACKS2_Launch_Build_X( system, control, s );
         hipStreamSynchronize( s );
         hipCheckError( );
+    }
+
+    if ( ACKS2R_Used( system ) == TRUE )
+    {
+        xf_num_a = h_xmax[2];
+        xf_num_e = system->n - xf_num_a;
     }
 }
 
@@ -1640,11 +1852,8 @@ static void ACKS2E_Finish_Sums( control_params const * const control,
 #endif
 
     k_acks2_sums_final <<< nd, ACKS2_RBS, 0, s >>>
-        ( d_part, nb, d_out );
+        ( d_part, nb, h_out );
     hipCheckError( );
-
-    sHipMemcpyAsync( h_out, d_out, sizeof(real) * nd, hipMemcpyDeviceToHost,
-            s, __FILE__, __LINE__ );
     hipStreamSynchronize( s );
     hipCheckError( );
 
@@ -1974,11 +2183,6 @@ static real ACKS2_Extrap_Host( real const * const h, int order )
 #define ACKS2G_MAX_ITERS (1000)
 #define ACKS2G_RESTART (200)
 
-/* group (index of a group with more than one atom, or -1) of all native and ghost atoms,
- * and reference charge q0 of the native atoms */
-static int *d_grp = NULL;
-static real *d_q0 = NULL;
-static size_t grp_size = 0, q0_size = 0;
 /* atom ranges of the constraints (charge_groups in reax_types.h) */
 static int *d_grp_first = NULL, *d_grp_last = NULL, *d_grp_range = NULL;
 static real *d_grp_range_q0 = NULL;
@@ -2603,7 +2807,8 @@ static int ACKS2_CG_Groups( reax_system const * const system,
 
     for ( k = 0; k < num_multi; ++k )
     {
-        lambda[k] = ACKS2_Extrap_Host( &hist_glam[4 * k], order );
+        lambda[k] = ACKS2_Extrap_Host( &hist_glam[4 * k],
+                (use_mult == TRUE) ? MIN( order, 0 ) : order );
     }
 
     /* inverse diagonal of G for the groups with more than one atom */
@@ -2965,6 +3170,991 @@ static int ACKS2_CG_Groups( reax_system const * const system,
 }
 
 
+#define ACKS2R_RED (0.03)
+#define ACKS2R_FIN (0.5)
+#define ACKS2R_MAX_CYCLES (100)
+#define ACKS2R_RHO (3.0)
+#define ACKS2R_SCALE (3)
+#define ACKS2R_SCALE_START (5)
+#define ACKS2R_SLOW (2)
+#define ACKS2R_EXACT (50)
+#define ACKS2R_TRUST (1.0e10)
+
+GPU_HOST_DEVICE static inline real acks2r_extrap( real const * const h, int order )
+{
+    int k;
+    real r, c;
+
+    r = 0.0;
+    c = order + 1;
+    for ( k = 0; k <= order; ++k )
+    {
+        r += c * h[k];
+        c *= -1.0 * (real) (order - k) / (real) (k + 2);
+    }
+
+    return r;
+}
+
+GPU_GLOBAL void k_acks2r_guess( reax_atom const * const my_atoms, int const * const grp,
+        real const * const xfsum, real const * const q0, int order, real * const q,
+        real * const w, int n )
+{
+    int k;
+    real h[ACKS2R_HIST], val;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    for ( k = 0; k < 4; ++k )
+    {
+        h[k] = my_atoms[i].s[k];
+    }
+    for ( k = 1; k < 4; ++k )
+    {
+        h[3 + k] = my_atoms[i].t[k];
+    }
+    val = acks2r_extrap( h, (grp[i] < 0 && xfsum[i] < ACKS2_WEAK) ? MIN( order, 0 ) : order );
+
+    q[i] = (grp[i] >= 0) ? val : q0[i];
+    w[i] = (grp[i] >= 0) ? 0.0 : val;
+}
+
+GPU_GLOBAL void k_acks2r_start_sums( reax_atom const * const my_atoms,
+        single_body_parameters const * const sbp, int const * const grp,
+        real const * const q, real const * const q0, int n, real * const part )
+{
+    typedef hipcub::BlockReduce<double, ACKS2_RBS> BlockReduce;
+    __shared__ BlockReduce::TempStorage temp;
+    int i;
+    real acc;
+    const int y = blockIdx.y;
+
+    acc = 0.0;
+    for ( i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x )
+    {
+        if ( y == 0 )
+        {
+            acc += (grp[i] >= 0) ? q[i] : 0.0;
+        }
+        else
+        {
+            acc += SQR( sbp[ my_atoms[i].type ].chi ) + SQR( q0[i] );
+        }
+    }
+
+    acc = BlockReduce( temp ).Sum( acc );
+
+    if ( threadIdx.x == 0 )
+    {
+        part[(size_t) y * gridDim.x + blockIdx.x] = acc;
+    }
+}
+
+GPU_GLOBAL void k_acks2r_shift( int const * const rows, real shift, real * const q, int nr )
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( idx >= nr )
+    {
+        return;
+    }
+
+    q[ rows[idx] ] += shift;
+}
+
+GPU_GLOBAL void k_acks2r_compact_h( int single, int const * const rows, int const * const grp,
+        reax_atom const * const my_atoms, single_body_parameters const * const sbp,
+        int const * const h_start, int const * const h_end,
+        int * const h_j, real * const h_val, int * const hcnt,
+        real const * const q, real * const w, int nr )
+{
+    extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
+    int i, j, pj, base, cnt, keep, pos, start, end;
+    lane_mask_t mask;
+    real val, sum;
+    float *row_val;
+    const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int idx = thread_id / WARP_SIZE;
+    const int lane = thread_id % WARP_SIZE;
+    const int wb = threadIdx.x / WARP_SIZE;
+
+    if ( idx >= nr )
+    {
+        return;
+    }
+
+    i = rows[idx];
+    start = h_start[i];
+    end = h_end[i];
+    row_val = (float *) &h_val[start];
+    cnt = 0;
+    sum = 0.0;
+
+    for ( base = start; base < end; base += WARP_SIZE )
+    {
+        pj = base + lane;
+        keep = 0;
+        j = 0;
+        val = 0.0;
+
+        if ( pj < end )
+        {
+            j = h_j[pj];
+            val = h_val[pj];
+            sum += val * q[j];
+            keep = (grp[j] >= 0) ? 1 : 0;
+        }
+
+        __syncwarp( );
+        mask = __ballot_sync( FULL_LANE_MASK, keep );
+
+        if ( keep )
+        {
+            pos = cnt + LANE_POPC( mask & LANE_LT_MASK( lane ) );
+            h_j[start + pos] = j;
+            if ( single == TRUE )
+            {
+                row_val[pos] = (float) val;
+            }
+            else
+            {
+                h_val[start + pos] = val;
+            }
+        }
+        __syncwarp( );
+
+        cnt += LANE_POPC( mask );
+    }
+
+    sum = hipcub::WarpReduce<double>(temp_storage[wb]).Sum( sum );
+
+    if ( lane == 0 )
+    {
+        w[i] = sbp[ my_atoms[i].type ].chi + sum;
+        hcnt[i] = cnt;
+    }
+}
+
+GPU_GLOBAL void k_acks2r_resid( int const * const xj, real const * const xv,
+        int const * const xcnt, real const * const xdiag, int cap,
+        real const * const q0, real const * const q, real const * const w,
+        real * const r, int n )
+{
+    extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
+    int k;
+    real sum;
+    const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = thread_id / WARP_SIZE;
+    const int lane = thread_id % WARP_SIZE;
+    const int wb = threadIdx.x / WARP_SIZE;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    const size_t row = (size_t) i * cap;
+    const int cnt = xcnt[i];
+
+    sum = 0.0;
+    for ( k = lane; k < cnt; k += WARP_SIZE )
+    {
+        sum += xv[row + k] * w[ xj[row + k] ];
+    }
+
+    sum = hipcub::WarpReduce<double>(temp_storage[wb]).Sum( sum );
+
+    if ( lane == 0 )
+    {
+        r[i] = q0[i] - q[i] + sum + xdiag[i] * w[i];
+    }
+}
+
+GPU_GLOBAL void k_acks2r_resid_sums( real const * const r, real const * const r_0,
+        real const * const w, int n, real * const part )
+{
+    typedef hipcub::BlockReduce<double, ACKS2_RBS> BlockReduce;
+    __shared__ BlockReduce::TempStorage temp;
+    int i;
+    real acc;
+    const int y = blockIdx.y;
+
+    acc = 0.0;
+    for ( i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x )
+    {
+        if ( y < 2 )
+        {
+            acc += r[i] * ((y == 0) ? r[i] : r_0[i]);
+        }
+        else
+        {
+            acc += (y == 2) ? r[i] : w[i];
+        }
+    }
+
+    acc = BlockReduce( temp ).Sum( acc );
+
+    if ( threadIdx.x == 0 )
+    {
+        part[(size_t) y * gridDim.x + blockIdx.x] = acc;
+    }
+}
+
+GPU_GLOBAL void k_acks2r_cycle( real omega, real * const r, real * const w, real * const q,
+        real * const r_0, real * const w_0, real * const q_0, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    if ( omega != 1.0 )
+    {
+        r[i] = r_0[i] + omega * (r[i] - r_0[i]);
+        w[i] = w_0[i] + omega * (w[i] - w_0[i]);
+        q[i] = q_0[i] + omega * (q[i] - q_0[i]);
+    }
+    r_0[i] = r[i];
+    w_0[i] = w[i];
+    q_0[i] = q[i];
+}
+
+GPU_GLOBAL void k_acks2r_dots( int const * const rows, real const * const r,
+        real const * const z, real const * const bz, real const * const p,
+        real const * const bp, int nr, real * const part )
+{
+    typedef hipcub::BlockReduce<double, ACKS2_RBS> BlockReduce;
+    __shared__ BlockReduce::TempStorage temp;
+    int idx;
+    real acc;
+    const int y = blockIdx.y;
+    real const * const a = (y == 0 || y == 1 || y == 3 || y == 8) ? r
+        : ((y == 2 || y == 5) ? z : ((y == 4 || y == 9) ? bz : ((y == 10) ? bp : p)));
+    real const * const b = (y == 0) ? z
+        : ((y == 1) ? r : ((y == 2 || y == 3 || y == 4 || y == 6) ? bz : bp));
+
+    acc = 0.0;
+    for ( idx = blockIdx.x * blockDim.x + threadIdx.x; idx < nr; idx += gridDim.x * blockDim.x )
+    {
+        acc += a[ rows[idx] ] * b[ rows[idx] ];
+    }
+
+    acc = BlockReduce( temp ).Sum( acc );
+
+    if ( threadIdx.x == 0 )
+    {
+        part[(size_t) y * gridDim.x + blockIdx.x] = acc;
+    }
+}
+
+GPU_GLOBAL void k_acks2r_hmv( int single, int const * const rows, int const * const h_start,
+        int const * const hcnt, int const * const h_j, real const * const h_val,
+        real const * const r, real * const z, int nr )
+{
+    extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
+    int k;
+    real sum;
+    const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int idx = thread_id / WARP_SIZE;
+    const int lane = thread_id % WARP_SIZE;
+    const int wb = threadIdx.x / WARP_SIZE;
+
+    if ( idx >= nr )
+    {
+        return;
+    }
+
+    const int i = rows[idx];
+    const int start = h_start[i];
+    const int cnt = hcnt[i];
+    float const * const row_val = (float const *) &h_val[start];
+
+    sum = 0.0;
+    if ( single == TRUE )
+    {
+        for ( k = lane; k < cnt; k += WARP_SIZE )
+        {
+            sum += (double) row_val[k] * r[ h_j[start + k] ];
+        }
+    }
+    else
+    {
+        for ( k = lane; k < cnt; k += WARP_SIZE )
+        {
+            sum += h_val[start + k] * r[ h_j[start + k] ];
+        }
+    }
+
+    sum = hipcub::WarpReduce<double>(temp_storage[wb]).Sum( sum );
+
+    if ( lane == 0 )
+    {
+        z[i] = sum;
+    }
+}
+
+GPU_GLOBAL void k_acks2r_average_1( int const * const rows, int const * const xfj,
+        float const * const xf, int2 const * const xfcnt, real const * const xdiag, int cap,
+        real const * const scale, real const * const z, real * const d, int nr )
+{
+    extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
+    int k;
+    real sum;
+    const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int idx = thread_id / WARP_SIZE;
+    const int lane = thread_id % WARP_SIZE;
+    const int wb = threadIdx.x / WARP_SIZE;
+
+    if ( idx >= nr )
+    {
+        return;
+    }
+
+    const int i = rows[idx];
+    const size_t last = (size_t) i * cap + cap - 1;
+    const int cnt = xfcnt[i].y;
+
+    sum = 0.0;
+    for ( k = lane; k < cnt; k += WARP_SIZE )
+    {
+        sum += (double) xf[last - k] * z[ xfj[last - k] ];
+    }
+
+    sum = hipcub::WarpReduce<double>(temp_storage[wb]).Sum( sum );
+
+    if ( lane == 0 )
+    {
+        d[i] = (xdiag[i] < 0.0) ? -1.0 * scale[i] * sum / xdiag[i] : 0.0;
+    }
+}
+
+GPU_GLOBAL void k_acks2r_average_1g( int const * const grp, real const * const xdiag,
+        real const * const scale, real const * const g, real * const z, real * const d, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    if ( grp[i] < 0 )
+    {
+        d[i] = (xdiag[i] < 0.0) ? -1.0 * scale[i] * g[i] / xdiag[i] : 0.0;
+    }
+    else
+    {
+        d[i] = 0.0;
+        if ( z != NULL )
+        {
+            z[i] = 0.0;
+        }
+    }
+}
+
+GPU_GLOBAL void k_acks2r_average_2( int const * const rows, int const * const xfj,
+        float const * const xf, int2 const * const xfcnt, real const * const xdiag, int cap,
+        real const * const scale, real const * const d, real * const z, int nr )
+{
+    extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
+    int k;
+    real sum;
+    const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int idx = thread_id / WARP_SIZE;
+    const int lane = thread_id % WARP_SIZE;
+    const int wb = threadIdx.x / WARP_SIZE;
+
+    if ( idx >= nr )
+    {
+        return;
+    }
+
+    const int i = rows[idx];
+    const size_t row = (size_t) i * cap;
+    const int cnt = xfcnt[i].x;
+
+    sum = 0.0;
+    for ( k = lane; k < cnt; k += WARP_SIZE )
+    {
+        sum += (double) xf[row + k] * d[ xfj[row + k] ];
+    }
+
+    sum = hipcub::WarpReduce<double>(temp_storage[wb]).Sum( sum );
+
+    if ( lane == 0 )
+    {
+        sum = (xdiag[i] < 0.0) ? -1.0 * ACKS2R_RHO * sum / xdiag[i] : 0.0;
+        z[i] = scale[i] * (d[i] + sum);
+    }
+}
+
+GPU_GLOBAL void k_acks2r_scale( int const * const rows, real const * const sums,
+        real * const scale, int nr )
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( idx >= nr )
+    {
+        return;
+    }
+
+    const int i = rows[idx];
+
+    if ( sums == NULL )
+    {
+        scale[i] = 1.0;
+    }
+    else if ( sums[i] > 0.0 )
+    {
+        scale[i] /= SQRT( sums[i] );
+    }
+}
+
+GPU_GLOBAL void k_acks2r_xmv( int const * const rows, int const * const xfj,
+        float const * const xf, int2 const * const xfcnt, real const * const xdiag, int cap,
+        real const * const y, real const * const p, real * const bp, int nr )
+{
+    extern __shared__ hipcub::WarpReduce<double>::TempStorage temp_storage[];
+    int k;
+    real sum;
+    const int thread_id = blockIdx.x * blockDim.x + threadIdx.x;
+    const int idx = thread_id / WARP_SIZE;
+    const int lane = thread_id % WARP_SIZE;
+    const int wb = threadIdx.x / WARP_SIZE;
+
+    if ( idx >= nr )
+    {
+        return;
+    }
+
+    const int i = rows[idx];
+    const size_t row = (size_t) i * cap;
+    const int cnt = xfcnt[i].x;
+
+    sum = 0.0;
+    for ( k = lane; k < cnt; k += WARP_SIZE )
+    {
+        sum += (double) xf[row + k] * p[ xfj[row + k] ];
+    }
+
+    sum = hipcub::WarpReduce<double>(temp_storage[wb]).Sum( sum );
+
+    if ( lane == 0 )
+    {
+        bp[i] = ((y != NULL) ? y[i] : 0.0) - (sum + xdiag[i] * p[i]);
+    }
+}
+
+GPU_GLOBAL void k_acks2r_correct( int const * const grp, real const * const z,
+        real const * const bp, real * const w, real * const r, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    if ( grp[i] < 0 )
+    {
+        w[i] += z[i];
+    }
+    else
+    {
+        r[i] -= bp[i];
+    }
+}
+
+GPU_GLOBAL void k_acks2r_update( int const * const grp, real alpha, real beta,
+        real const * const z, real const * const bz, real * const p, real * const y,
+        real * const bp, real * const q, real * const w, real * const r, int n )
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    p[i] = (beta != 0.0) ? z[i] + beta * p[i] : z[i];
+    w[i] += alpha * p[i];
+
+    if ( grp[i] >= 0 )
+    {
+        y[i] = (beta != 0.0) ? r[i] + beta * y[i] : r[i];
+        bp[i] = (beta != 0.0) ? bz[i] + beta * bp[i] : bz[i];
+        q[i] += alpha * y[i];
+        r[i] -= alpha * bp[i];
+    }
+}
+
+GPU_GLOBAL void k_acks2r_store( reax_atom * const my_atoms, int const * const grp,
+        real const * const q, real const * const w, real shift, real lambda_0,
+        rvec2 * const x, int n )
+{
+    int k;
+    real q_i;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+
+    if ( i >= n )
+    {
+        return;
+    }
+
+    q_i = (grp[i] >= 0) ? q[i] + shift : q[i];
+    x[i][0] = q_i;
+    x[i][1] = -1.0 * w[i] - lambda_0;
+
+    for ( k = 3; k > 1; --k )
+    {
+        my_atoms[i].t[k] = my_atoms[i].t[k - 1];
+    }
+    my_atoms[i].t[1] = my_atoms[i].s[3];
+    for ( k = 3; k > 0; --k )
+    {
+        my_atoms[i].s[k] = my_atoms[i].s[k - 1];
+    }
+    my_atoms[i].s[0] = (grp[i] >= 0) ? q_i : w[i];
+
+    my_atoms[i].t[0] = x[i][1];
+    my_atoms[i].q = q_i;
+}
+
+static int ACKS2R_Used( reax_system const * const system )
+{
+    return (system->q_groups.active == TRUE && system->q_groups.num_multi == 1
+            && system->q_groups.size[0] < system->bigN) ? TRUE : FALSE;
+}
+
+static void ACKS2R_Scale( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data, int steps,
+        real * const scale, real * const d, real * const sums, hipStream_t s )
+{
+    int k;
+    const int blocks_e = (xf_num_e + control->gpu_block_size - 1) / control->gpu_block_size;
+
+    if ( xf_num_e > 0 )
+    {
+        k_acks2r_scale <<< blocks_e, control->gpu_block_size, 0, s >>>
+            ( d_rows_e, NULL, scale, xf_num_e );
+        hipCheckError( );
+    }
+
+    for ( k = 0; k < steps; ++k )
+    {
+        if ( system->n > 0 )
+        {
+            k_acks2r_average_1g <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( d_grp, d_xfdiag, scale, d_xfsum, NULL, d, system->n );
+            hipCheckError( );
+        }
+        ACKS2E_Dist( system, control, data, workspace, mpi_data, d, s );
+        if ( xf_num_e > 0 )
+        {
+            k_acks2r_average_2 <<< ACKS2R_Blocks( control, xf_num_e ), control->gpu_block_size,
+                               ACKS2R_Shared( control ), s >>>
+                ( d_rows_e, d_xfj, d_xf, d_xfcnt, d_xfdiag, xf_cap, scale, d, sums, xf_num_e );
+            hipCheckError( );
+            k_acks2r_scale <<< blocks_e, control->gpu_block_size, 0, s >>>
+                ( d_rows_e, sums, scale, xf_num_e );
+            hipCheckError( );
+        }
+    }
+}
+
+static void ACKS2R_Potentials( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data, int exact, real thr,
+        real const * const scale, real const * const r, real * const z, real * const d,
+        real * const g, real * const xe, hipStream_t s )
+{
+    real dummy[2];
+    const int n = system->n;
+
+    if ( exact == TRUE )
+    {
+        if ( r == NULL )
+        {
+            if ( n > 0 )
+            {
+                k_acks2g_mask <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                    ( d_grp, z, z, n );
+                hipCheckError( );
+            }
+            ACKS2E_Dist( system, control, data, workspace, mpi_data, z, s );
+            ACKS2G_Xmv( system, control, data, d_grp, NULL, z, g, s );
+        }
+        else
+        {
+            sHipMemsetAsync( z, 0, sizeof(real) * n, s, __FILE__, __LINE__ );
+        }
+        if ( n > 0 )
+        {
+            k_acks2g_solve_start <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( d_grp, d_xdiag, (r != NULL) ? 1.0 : -1.0, (r != NULL) ? r : g, g, xe, n );
+            hipCheckError( );
+        }
+        ACKS2G_Solve( system, control, data, workspace, mpi_data, FALSE, NULL, NULL,
+                &dummy[0], &dummy[1], NULL, thr, g, z, d, xe, NULL, s );
+        return;
+    }
+
+    if ( r != NULL )
+    {
+        if ( n > 0 )
+        {
+            k_acks2r_average_1g <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( d_grp, d_xfdiag, scale, r, z, d, n );
+            hipCheckError( );
+        }
+    }
+    else
+    {
+        ACKS2E_Dist( system, control, data, workspace, mpi_data, z, s );
+        if ( xf_num_e > 0 )
+        {
+            k_acks2r_average_1 <<< ACKS2R_Blocks( control, xf_num_e ), control->gpu_block_size,
+                               ACKS2R_Shared( control ), s >>>
+                ( d_rows_e, d_xfj, d_xf, d_xfcnt, d_xfdiag, xf_cap, scale, z, d, xf_num_e );
+            hipCheckError( );
+        }
+    }
+
+    ACKS2E_Dist( system, control, data, workspace, mpi_data, d, s );
+    if ( xf_num_e > 0 )
+    {
+        k_acks2r_average_2 <<< ACKS2R_Blocks( control, xf_num_e ), control->gpu_block_size,
+                           ACKS2R_Shared( control ), s >>>
+            ( d_rows_e, d_xfj, d_xf, d_xfcnt, d_xfdiag, xf_cap, scale, d, z, xf_num_e );
+        hipCheckError( );
+    }
+}
+
+static void ACKS2R_Xmv( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data, int exact,
+        real const * const y, real * const p, real * const bp, hipStream_t s )
+{
+    ACKS2E_Dist( system, control, data, workspace, mpi_data, p, s );
+
+    if ( exact == TRUE )
+    {
+        ACKS2G_Xmv( system, control, data, NULL, y, p, bp, s );
+    }
+    else if ( xf_num_a > 0 )
+    {
+        k_acks2r_xmv <<< ACKS2R_Blocks( control, xf_num_a ), control->gpu_block_size,
+                     ACKS2R_Shared( control ), s >>>
+            ( d_rows_a, d_xfj, d_xf, d_xfcnt, d_xfdiag, xf_cap, y, p, bp, xf_num_a );
+        hipCheckError( );
+    }
+}
+
+static void ACKS2R_Dots( control_params const * const control, simulation_data * const data,
+        int first, real const * const r, real const * const z, real const * const bz,
+        real const * const p, real const * const bp, hipStream_t s )
+{
+    int nb;
+    dim3 grid;
+    const int nd = (first == TRUE) ? 5 : 11;
+
+    nb = (xf_num_a + ACKS2_RBS - 1) / ACKS2_RBS;
+    nb = MAX( MIN( nb, ACKS2_RMAXB ), 1 );
+    grid.x = nb;
+    grid.y = nd;
+    grid.z = 1;
+
+    k_acks2r_dots <<< grid, ACKS2_RBS, 0, s >>>
+        ( d_rows_a, r, z, bz, p, bp, xf_num_a, d_part );
+    hipCheckError( );
+
+    ACKS2E_Finish_Sums( control, data, nb, nd, s );
+}
+
+static void ACKS2R_Resid_Sums( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        real const * const r, real const * const r_0, real const * const w, hipStream_t s )
+{
+    int nb;
+    dim3 grid;
+
+    nb = (system->n + ACKS2_RBS - 1) / ACKS2_RBS;
+    nb = MAX( MIN( nb, ACKS2_RMAXB ), 1 );
+    grid.x = nb;
+    grid.y = 4;
+    grid.z = 1;
+
+    k_acks2r_resid_sums <<< grid, ACKS2_RBS, 0, s >>>
+        ( r, r_0, w, system->n, d_part );
+    hipCheckError( );
+
+    ACKS2E_Finish_Sums( control, data, nb, 4, s );
+}
+
+static int ACKS2_CG_Reduced( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, mpi_datatypes * const mpi_data,
+        rvec2 * const x, int order, real tol, hipStream_t s )
+{
+    int nb, nh, it, max_it, cycle, slow, conv, exact, single;
+    size_t ldv;
+    real thr, thr_g, thr_c, bnorm, shift, lambda_0, omega, tmp;
+    real rt, rt_0, rt_1, sum_r, sum_r0, sum_w, sum_w0;
+    real rr, rr_est, rz, rz_new, pbp, rbp, bpbp, alpha, beta;
+    real *vq, *vw, *vr, *vz, *vbz, *vp, *vy, *vbp, *vg, *vd, *vscale, *vr0, *vw0, *vq0;
+    dim3 grid;
+    charge_groups const * const groups = &system->q_groups;
+    sparse_matrix * const H = &workspace->d_workspace->H;
+    const int n = system->n;
+    static int warned = 0;
+    static int exact_left = 0;
+
+    if ( xf_h_full != TRUE )
+    {
+        fprintf( stderr, "[ERROR] p%d: ACKS2: the charge matrix was not built for this step. Terminating...\n",
+                system->my_rank );
+        MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
+    }
+
+    max_it = MAX( (int) control->cm_solver_max_iters, 1 );
+    ldv = (size_t) MAX( system->total_cap, system->N );
+
+    ACKS2_Alloc( ldv, 7, 11 );
+    vq = (real *) d_V;
+    vw = vq + ldv;
+    vr = vw + ldv;
+    vz = vr + ldv;
+    vbz = vz + ldv;
+    vp = vbz + ldv;
+    vy = vp + ldv;
+    vbp = vy + ldv;
+    vg = vbp + ldv;
+    vd = vg + ldv;
+    vscale = vd + ldv;
+    vr0 = vscale + ldv;
+    vw0 = vr0 + ldv;
+    vq0 = vw0 + ldv;
+    sHipCheckMalloc( (void **) &d_hcnt, &hcnt_size,
+            sizeof(int) * MAX( system->local_cap, MAX( n, 1 ) ), __FILE__, __LINE__ );
+
+    if ( n > 0 )
+    {
+        k_acks2r_guess <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( system->d_my_atoms, d_grp, d_xfsum, d_q0, order, vq, vw, n );
+        hipCheckError( );
+    }
+    nb = (n + ACKS2_RBS - 1) / ACKS2_RBS;
+    nb = MAX( MIN( nb, ACKS2_RMAXB ), 1 );
+    grid.x = nb;
+    grid.y = 2;
+    grid.z = 1;
+    k_acks2r_start_sums <<< grid, ACKS2_RBS, 0, s >>>
+        ( system->d_my_atoms, system->reax_param.d_sbp, d_grp, vq, d_q0, n, d_part );
+    hipCheckError( );
+    ACKS2E_Finish_Sums( control, data, nb, 2, s );
+    shift = (groups->charge[0] - h_out[0]) / groups->size[0];
+    bnorm = (h_out[1] > 0.0) ? SQRT( h_out[1] ) : 1.0;
+    thr = SQR( tol * bnorm );
+    thr_g = SQR( ACKS2G_TOL ) * thr;
+
+    single = (order >= 2) ? TRUE : FALSE;
+    if ( xf_num_a > 0 )
+    {
+        k_acks2r_shift <<< (xf_num_a + control->gpu_block_size - 1) / control->gpu_block_size,
+                       control->gpu_block_size, 0, s >>>
+            ( d_rows_a, shift, vq, xf_num_a );
+        hipCheckError( );
+    }
+    ACKS2E_Dist( system, control, data, workspace, mpi_data, vq, s );
+    if ( xf_num_a > 0 )
+    {
+        k_acks2r_compact_h <<< ACKS2R_Blocks( control, xf_num_a ), control->gpu_block_size,
+                           ACKS2R_Shared( control ), s >>>
+            ( single, d_rows_a, d_grp, system->d_my_atoms, system->reax_param.d_sbp,
+              H->start, H->end, H->j, H->val, d_hcnt, vq, vw, xf_num_a );
+        hipCheckError( );
+    }
+    xf_h_full = FALSE;
+    nh = 1;
+
+    ACKS2R_Scale( system, control, data, workspace, mpi_data,
+            (single == TRUE) ? ACKS2R_SCALE : ACKS2R_SCALE_START, vscale, vd, vz, s );
+
+    exact = (exact_left > 0) ? TRUE : FALSE;
+    exact_left = MAX( exact_left - 1, 0 );
+    slow = 0;
+    rt_0 = 0.0;
+    sum_r0 = 0.0;
+    sum_w0 = 0.0;
+
+    for ( cycle = 0; TRUE; ++cycle )
+    {
+        ACKS2E_Dist( system, control, data, workspace, mpi_data, vw, s );
+        if ( n > 0 )
+        {
+            k_acks2r_resid <<< control->blocks_warp_n, control->gpu_block_size,
+                           ACKS2R_Shared( control ), s >>>
+                ( d_xj, d_xv, d_xcnt, d_xdiag, x_cap, d_q0, vq, vw, vr, n );
+            hipCheckError( );
+        }
+        ACKS2R_Resid_Sums( system, control, data, vr, (cycle > 0) ? vr0 : vr, vw, s );
+        rt = h_out[0];
+        rt_1 = h_out[1];
+        sum_r = h_out[2];
+        sum_w = h_out[3];
+
+        conv = (rt + SQR( sum_r ) / groups->size[0] <= thr) ? TRUE : FALSE;
+
+        omega = 1.0;
+        if ( cycle > 0 && conv == FALSE )
+        {
+            tmp = rt_0 - 2.0 * rt_1 + rt;
+            if ( tmp > 0.0 )
+            {
+                omega = (rt_0 - rt_1) / tmp;
+                rt = MAX( rt_0 + omega * (2.0 * (rt_1 - rt_0) + omega * tmp), 0.0 );
+                sum_r = sum_r0 + omega * (sum_r - sum_r0);
+                sum_w = sum_w0 + omega * (sum_w - sum_w0);
+                conv = (rt + SQR( sum_r ) / groups->size[0] <= thr) ? TRUE : FALSE;
+            }
+        }
+        if ( n > 0 && (conv == FALSE || omega != 1.0) )
+        {
+            k_acks2r_cycle <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( omega, vr, vw, vq, vr0, vw0, vq0, n );
+            hipCheckError( );
+        }
+        if ( omega != 1.0 && rt_0 > ACKS2R_TRUST * thr )
+        {
+            ACKS2R_Resid_Sums( system, control, data, vr, vr, vw, s );
+            rt = h_out[0];
+            sum_r = h_out[2];
+            sum_w = h_out[3];
+            conv = (rt + SQR( sum_r ) / groups->size[0] <= thr) ? TRUE : FALSE;
+        }
+        if ( cycle > 0 && conv == FALSE && rt > 0.25 * rt_0 )
+        {
+            ++slow;
+            if ( slow >= ACKS2R_SLOW && exact == FALSE )
+            {
+                exact = TRUE;
+                exact_left = ACKS2R_EXACT;
+            }
+        }
+        if ( conv == TRUE || nh >= max_it || cycle >= ACKS2R_MAX_CYCLES )
+        {
+            break;
+        }
+        rt_0 = rt;
+        sum_r0 = sum_r;
+        sum_w0 = sum_w;
+
+        ACKS2R_Potentials( system, control, data, workspace, mpi_data, exact, thr_g, vscale,
+                vr, vz, vd, vg, vbz, s );
+        ACKS2R_Xmv( system, control, data, workspace, mpi_data, exact, NULL, vz, vbz, s );
+        if ( n > 0 )
+        {
+            k_acks2r_correct <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                ( d_grp, vz, vbz, vw, vr, n );
+            hipCheckError( );
+        }
+
+        rz = 0.0;
+        thr_c = 0.0;
+
+        for ( it = 0; it < ACKS2G_RESTART && nh < max_it; ++it )
+        {
+            ACKS2E_Dist( system, control, data, workspace, mpi_data, vr, s );
+            if ( xf_num_a > 0 )
+            {
+                k_acks2r_hmv <<< ACKS2R_Blocks( control, xf_num_a ), control->gpu_block_size,
+                             ACKS2R_Shared( control ), s >>>
+                    ( single, d_rows_a, H->start, d_hcnt, H->j, H->val, vr, vz, xf_num_a );
+                hipCheckError( );
+            }
+            ++nh;
+            ACKS2R_Potentials( system, control, data, workspace, mpi_data, exact, thr_g,
+                    vscale, NULL, vz, vd, vg, vbz, s );
+
+            ACKS2R_Xmv( system, control, data, workspace, mpi_data, exact, vr, vz, vbz, s );
+            ACKS2R_Dots( control, data, (it == 0) ? TRUE : FALSE, vr, vz, vbz, vp, vbp, s );
+            rz_new = h_out[0];
+            rr = h_out[1];
+            if ( it == 0 )
+            {
+                thr_c = SQR( ACKS2R_FIN ) * thr;
+                if ( exact == FALSE )
+                {
+                    thr_c = MAX( SQR( ACKS2R_RED ) * rr, thr_c );
+                }
+            }
+            if ( rr <= thr_c || rz_new == 0.0 )
+            {
+                break;
+            }
+
+            pbp = h_out[2];
+            rbp = h_out[3];
+            bpbp = h_out[4];
+            beta = 0.0;
+            if ( it > 0 )
+            {
+                beta = rz_new / rz;
+                pbp += beta * (h_out[5] + h_out[6] + beta * h_out[7]);
+                rbp += beta * h_out[8];
+                bpbp += beta * (2.0 * h_out[9] + beta * h_out[10]);
+            }
+            rz = rz_new;
+            if ( pbp == 0.0 )
+            {
+                break;
+            }
+            alpha = rz / pbp;
+            rr_est = rr - 2.0 * alpha * rbp + alpha * alpha * bpbp;
+
+            if ( n > 0 )
+            {
+                k_acks2r_update <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+                    ( d_grp, alpha, beta, vz, vbz, vp, vy, vbp, vq, vw, vr, n );
+                hipCheckError( );
+            }
+
+            if ( rr_est <= thr_c )
+            {
+                break;
+            }
+        }
+    }
+
+    if ( conv == FALSE )
+    {
+        if ( system->my_rank == MASTER_NODE && (warned < 10 || warned % 1000 == 0) )
+        {
+            fprintf( stderr, "[WARNING] ACKS2: CG did not converge in %d iterations (step %d, residual %.3e of the right-hand side)\n",
+                    nh, data->step, SQRT( rt ) / bnorm );
+        }
+        ++warned;
+    }
+
+    shift = sum_r / groups->size[0];
+    lambda_0 = -1.0 * sum_w / system->bigN;
+    if ( n > 0 )
+    {
+        k_acks2r_store <<< control->blocks_n, control->gpu_block_size, 0, s >>>
+            ( system->d_my_atoms, d_grp, vq, vw, shift, lambda_0, x, n );
+        hipCheckError( );
+    }
+
+    return nh;
+}
+
 /* reference charges of the native atoms for the polarization energy, NULL if all atoms
  * have the same one (the sum of the potentials is 0) */
 real const * GPU_ACKS2_Reference_Charges( reax_system const * const system,
@@ -3089,7 +4279,7 @@ void GPU_ACKS2( reax_system const * const system, control_params const * const c
         simulation_data * const data, storage * const workspace,
         mpi_datatypes * const mpi_data, hipStream_t s )
 {
-    int i, iters, order;
+    int i, iters, order, reduced;
     real xm[2];
     size_t ldv;
     static int checked = FALSE;
@@ -3117,18 +4307,26 @@ void GPU_ACKS2( reax_system const * const system, control_params const * const c
     {
         hist_n = 0;
     }
-    order = MIN( (int) control->cm_init_guess_extrap1, 3 );
+    reduced = ACKS2R_Used( system );
+    order = MIN( (int) control->cm_init_guess_extrap1, (reduced == TRUE) ? ACKS2R_HIST - 1 : 3 );
     order = MIN( order, hist_n - 1 );
-    if ( system->n > 0 )
+    if ( system->n > 0 && reduced == FALSE )
     {
         k_acks2_guess <<< control->blocks_n, control->gpu_block_size, 0, s >>>
-            ( system->d_my_atoms, order, d_x, system->n );
+            ( system->d_my_atoms, (system->q_groups.active == TRUE) ? d_grp : NULL,
+              (system->q_groups.num_multi > 1) ? NULL : d_xfsum,
+              order, d_x, system->n );
         hipCheckError( );
     }
     xm[0] = ACKS2_Extrap_Host( hist_mu, order );
     xm[1] = ACKS2_Extrap_Host( hist_lam, order );
 
-    if ( system->q_groups.active == TRUE )
+    if ( reduced == TRUE )
+    {
+        iters = ACKS2_CG_Reduced( system, control, data, workspace, mpi_data, d_x, order,
+                control->cm_solver_q_err, s );
+    }
+    else if ( system->q_groups.active == TRUE )
     {
         iters = ACKS2_CG_Groups( system, control, data, workspace, mpi_data, d_x, order,
                 control->cm_solver_q_err, s );
@@ -3150,7 +4348,7 @@ void GPU_ACKS2( reax_system const * const system, control_params const * const c
     }
 
     /* charges, potentials and their history */
-    if ( system->n > 0 )
+    if ( system->n > 0 && reduced == FALSE )
     {
         k_acks2_store <<< control->blocks_n, control->gpu_block_size, 0, s >>>
             ( system->d_my_atoms, d_x, system->n );
@@ -3163,7 +4361,7 @@ void GPU_ACKS2( reax_system const * const system, control_params const * const c
     }
     hist_mu[0] = xm[0];
     hist_lam[0] = xm[1];
-    if ( hist_n < 4 )
+    if ( hist_n < ACKS2R_HIST )
     {
         ++hist_n;
     }
