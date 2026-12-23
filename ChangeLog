@@ -182,6 +182,14 @@
     the neighbor lists; the energies of such a run were wrong without any warning. With
     several ranks in a direction, a warning is printed when less than the full range of the
     ghost atoms (cutoff and vlist_buffer) is left.
+- 3.8.13: the van der Waals part of the nonbonded forces on its own stream during the charge
+  solve (3.8.7, build switch NB_SPLIT) is removed. It made large systems slower on several
+  A100 GPUs. Measured on 4 A100, time per step with 3.8.7 and without it: PETN with 772,096
+  atoms 19.3 -> 17.9 ms, water with 627,840 atoms 16.6 -> 15.1 ms, silica with 576,000 atoms
+  11.3 -> 10.5 ms, the speed of 3.7.3 to 3.8.6. Small systems lose at most 2.5 %
+  (bilayer_56800 2.64 -> 2.71 ms; water_78480 and PETN with 96,512 atoms unchanged).
+  Results are identical within round-off. The nonbonded kernels keep the wait for the reset
+  of the force arrays (3.8.8).
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on
