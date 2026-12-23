@@ -139,6 +139,9 @@
   0.0015 GPa in the mean pressure), because the shared-memory programs use the kinetic energy
   of each direction (see ensemble_type in the manual). Water, 300 atoms, 300 K, iNPT for
   15 ps: mean pressure of the last 5 ps 1.001 GPa for a target of 1 GPa.
+- Fix (3.8.10): puremd-mpi stopped with a segmentation fault at the start when the control
+  file has no hbond_cutoff (or hbond_cutoff 0): the hydrogen bond list does not exist
+  then, but its indices were set. Results with hbond_cutoff set are unchanged.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on

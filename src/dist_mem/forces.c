@@ -436,7 +436,8 @@ static void Init_Bond_Half( reax_system *system, control_params *control,
     }
 
     for ( i = 0; i < system->n; ++i ) {
-        if ( system->reax_param.sbp[ system->my_atoms[i].type ].p_hbond == H_ATOM
+        if ( control->hbond_cut > 0.0
+                && system->reax_param.sbp[ system->my_atoms[i].type ].p_hbond == H_ATOM
                 && Num_Entries( system->my_atoms[i].Hindex, hbond_list )
                 > system->max_hbonds[system->my_atoms[i].Hindex] ) {
             workspace->realloc[RE_HBONDS] = TRUE;
@@ -491,10 +492,10 @@ static void Init_Bond_Full( reax_system *system, control_params *control,
         start_i = Start_Index( i, far_nbr_list );
         end_i = End_Index( i, far_nbr_list );
         ihb = sbp_i->p_hbond;
-        if ( atom_i->Hindex == -1 ) {
-            ihb_top = -1;
-        } else {
+        if ( control->hbond_cut > 0.0 && ihb == H_ATOM ) {
             ihb_top = Start_Index( atom_i->Hindex, hbond_list );
+        } else {
+            ihb_top = -1;
         }
 
         for ( pj = start_i; pj < end_i; ++pj ) {
@@ -600,7 +601,8 @@ static void Init_Bond_Full( reax_system *system, control_params *control,
     }
 
     for ( i = 0; i < system->n; ++i ) {
-        if ( system->reax_param.sbp[ system->my_atoms[i].type ].p_hbond == H_ATOM
+        if ( control->hbond_cut > 0.0
+                && system->reax_param.sbp[ system->my_atoms[i].type ].p_hbond == H_ATOM
                 && Num_Entries( system->my_atoms[i].Hindex, hbond_list )
                 > system->max_hbonds[system->my_atoms[i].Hindex] ) {
             workspace->realloc[RE_HBONDS] = TRUE;
@@ -860,7 +862,8 @@ static void Estimate_Storages_Bonds( reax_system * const system,
         } else {
             system->max_bonds[i] = MAX( (int)(system->bonds[i] * SAFE_ZONE), MIN_BONDS );
         }
-        if ( system->reax_param.sbp[ system->my_atoms[i].type ].p_hbond == H_ATOM ) {
+        if ( control->hbond_cut > 0.0
+                && system->reax_param.sbp[ system->my_atoms[i].type ].p_hbond == H_ATOM ) {
             system->max_hbonds[ system->my_atoms[i].Hindex ] = MAX(
                     (int)(system->hbonds[ system->my_atoms[i].Hindex ] * SAFE_ZONE), MIN_HBONDS );
         }
@@ -1008,7 +1011,10 @@ static int Init_Forces( reax_system *system, control_params *control,
 
     if ( bonds_done == FALSE ) {
         Init_List_Indices( lists[BONDS], system->max_bonds );
-        Init_List_Indices( lists[HBONDS], system->max_hbonds );
+        /* without hydrogen bonds (hbond_cutoff 0, the default) there is no such list */
+        if ( control->hbond_cut > 0.0 ) {
+            Init_List_Indices( lists[HBONDS], system->max_hbonds );
+        }
 
         Reset_Workspace( system, workspace );
 

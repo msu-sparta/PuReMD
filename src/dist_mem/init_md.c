@@ -960,7 +960,11 @@ static void Finalize_Lists( control_params * const control, reax_list ** const l
 
     for ( i = 0; i < LIST_N; ++i )
     {
-        Delete_List( lists[i] );
+        /* the hydrogen bond list exists only with hbond_cutoff > 0 */
+        if ( lists[i]->allocated == TRUE )
+        {
+            Delete_List( lists[i] );
+        }
         sfree( lists[i], __FILE__, __LINE__ );
     }
 }
