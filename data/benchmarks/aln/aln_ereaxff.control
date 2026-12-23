@@ -1,0 +1,42 @@
+! PuReMD eReaxFF test aln_73728 (also aln_8192): AlN slab with explicit electrons (eReaxFF),
+! ACKS2 charges, NVE from the structure at 0 K, 500 steps of 0.1 fs.
+! Particles: aln_73728.bgf has 18,432 Al, 18,432 N and 36,864 electrons (El); aln_8192.bgf the
+! same slab with 4 x 4 instead of 12 x 12 cells (8,192 particles). The MOLCHARGE line of the
+! BGF file keeps the total charge of the Al and N atoms constant (+36,864 in aln_73728); each
+! electron carries -1. The slab is 17.7 A thick in a periodic box 250 A high along z.
+! GPU programs (puremd-mpi-cuda, puremd-mpi-hip) and the shared-memory program (puremd);
+! puremd-mpi (CPU) stops at the start with eReaxFF.
+! Run in this folder with one MPI rank per GPU:
+!   mpirun -np 4 ../../../bin/puremd-mpi-cuda aln_73728.bgf ffield.aln aln_ereaxff.control
+
+! ---- Run ----
+simulation_name          aln_ereaxff
+ensemble_type            0                  ! NVE
+nsteps                   500
+dt                       0.1                ! fs
+geo_format               2                  ! BGF
+temp_init                0.0                ! no initial velocities
+
+! ---- eReaxFF and charges ----
+ereaxff                  1                  ! explicit electrons and holes
+charge_method            2                  ! ACKS2
+cm_q_net                 0.0
+cm_solver_type           2                  ! CG (needed for charge groups on GPUs)
+cm_solver_q_err          3e-7
+cm_solver_max_iters      3000
+cm_solver_pre_comp_type  1
+
+! ---- GPUs and MPI ranks ----
+gpus_per_node            4                  ! GPUs per node (GPU programs only)
+proc_by_dim              0 0 0              ! chosen from the number of ranks
+
+! ---- Output ----
+energy_update_freq       10
+write_freq               0
+restart_freq             0
+
+! ---- Neighbor lists and cutoffs ----
+vlist_buffer             2.0                ! Angstrom
+nbrhood_cutoff           5.0                ! Angstrom
+hbond_cutoff             7.5                ! Angstrom
+thb_cutoff               0.0001

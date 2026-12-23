@@ -86,6 +86,10 @@
   pairs made the step 3 to 5 % slower (build switch NB_SPLIT: -1 default, 0 never,
   1 always). The nonbonded kernels now also wait for the reset of the force arrays
   through a stream event, instead of relying on the order of earlier work.
+- eReaxFF test input (data only, after 3.8.7): data/benchmarks/aln has an AlN slab with
+  explicit electrons (73,728 and 8,192 particles), the eReaxFF force field ffield.aln from
+  the group of A. C. T. van Duin, and a control file for an NVE run with ACKS2; reference
+  energies in data/benchmarks/README.md.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on

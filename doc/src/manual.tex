@@ -808,6 +808,10 @@ of the net charge {\tt cm\_q\_net}. The GPU programs solve such a system with co
 gradient only ({\tt cm\_solver\_type 2}). With eReaxFF and ACKS2 the default of
 {\tt cm\_init\_guess\_extrap1} is 4 (Appendix~\ref{sec:cm_advanced}).
 
+An example input is in {\tt data/benchmarks/aln}: an AlN slab with explicit
+electrons (73,728 or 8,192 particles), the eReaxFF force field {\tt ffield.aln}, and a
+control file for an NVE run with ACKS2 ({\tt data/benchmarks/README.md}).
+
 \subsection{Fixed charges}
 \label{sec:fixed_charges}
 

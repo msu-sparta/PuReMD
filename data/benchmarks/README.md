@@ -73,6 +73,27 @@ and -546,436.68 kcal/mol at step 100; the solver column of the `.log` file shows
 matrix at step 0 and about 19 per step after step 10. With `cm_solver_type 0` (GMRES with the Jacobi
 preconditioner) the energies are the same and the solver needs about 104 products with the matrix per step.
 
+### eReaxFF test input (AlN slab with explicit electrons)
+
+`aln/aln_73728.bgf` is an AlN slab (12 x 12 cells, 132.3 x 152.8 A, 17.7 A thick in a box 250 A high) with
+18,432 Al, 18,432 N and 36,864 explicit electrons (element `El`); `aln/aln_8192.bgf` is the same slab with 4 x 4
+cells (8,192 particles). The force field `aln/ffield.aln` (eReaxFF for Al, N and electrons) comes from the group
+of A. C. T. van Duin (Penn State). `aln/aln_ereaxff.control` runs eReaxFF with ACKS2 charges (CG, tolerance
+3e-7), NVE from the structure at 0 K, 500 steps of 0.1 fs. The `MOLCHARGE` line of the BGF file keeps the total
+charge of the Al and N atoms constant. It runs in the GPU programs and in the shared-memory program;
+`puremd-mpi` stops at the start with eReaxFF:
+
+```
+cd data/benchmarks/aln
+mpirun -np 4 ../../../bin/puremd-mpi-cuda aln_73728.bgf ffield.aln aln_ereaxff.control
+```
+
+Reference (version 3.8.7, A100; the same on 1 and 4 GPUs and in version 3.8.5): `aln_73728` total energy
+-3,725,530.98 kcal/mol at step 0 and -3,725,974.83 kcal/mol at step 500 (59.2 K); `aln_8192` -413,947.89 and
+-413,997.20 kcal/mol, and the shared-memory program gives the same energies (steps 0 and 20). About 12 s on one
+A100 and 9 s on four for `aln_73728`. The force field gives one warning about inconsistent van der Waals
+parameters at the start.
+
 ### Notes
 
 - Reference for `water_78480` at the first step (300000): total energy -6,658,212 kcal/mol, potential energy
