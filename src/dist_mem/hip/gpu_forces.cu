@@ -2587,6 +2587,8 @@ int GPU_Init_Forces( reax_system * const system, control_params * const control,
                 control->gpu_streams[1] );
 
         GPU_Reset_Workspace( system, control, workspace, control->gpu_streams[1] );
+        /* the nonbonded kernels of stream 5 wait for this reset only */
+        hipEventRecord( control->gpu_stream_events[SE_NB_RESET_DONE], control->gpu_streams[1] );
 
         if ( renbr == FALSE ) {
             hipStreamWaitEvent( control->gpu_streams[1], control->gpu_stream_events[SE_INIT_DIST_DONE], 0 );
@@ -3209,6 +3211,8 @@ int GPU_Init_Forces_No_Charges( reax_system * const system, control_params * con
                 control->gpu_streams[1] );
 
         GPU_Reset_Workspace( system, control, workspace, control->gpu_streams[1] );
+        /* the nonbonded kernels of stream 5 wait for this reset only */
+        hipEventRecord( control->gpu_stream_events[SE_NB_RESET_DONE], control->gpu_streams[1] );
 
         if ( renbr == FALSE ) {
             hipStreamWaitEvent( control->gpu_streams[1], control->gpu_stream_events[SE_INIT_DIST_DONE], 0 );

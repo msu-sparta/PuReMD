@@ -669,8 +669,10 @@ enum gpu_stream_sync_events
     SE_INIT_BOND_DONE = 1,
     /* index of event signifying bond orders have been calculated */
     SE_BOND_ORDER_DONE = 2,
+    /* index of event signifying the force accumulators were reset (stream 1) */
+    SE_NB_RESET_DONE = 3,
     /* total num. of sync events */
-    GPU_STREAM_SYNC_EVENT_N = 3,
+    GPU_STREAM_SYNC_EVENT_N = 4,
 };
 
   #if defined(LOG_PERFORMANCE)

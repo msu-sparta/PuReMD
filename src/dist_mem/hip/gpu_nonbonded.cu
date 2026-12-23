@@ -867,11 +867,18 @@ static void GPU_Compute_Polarization_Energy( reax_system const * const system,
  * charges are solved on stream 5 (it does not depend on the charges), so that the
  * GPU computes while the host-driven solver waits for halo exchanges and sums over
  * ranks; the Coulomb part follows after the solve. The pairs are visited twice, so
- * the split pays only where the GPU waits: -1 (default) with several ranks and the
- * host-driven solver (A100: 0.3 to 2.4 % faster on 4 GPUs; with the solver queued on
- * the device, MI300A, 3 to 5 % slower, so not there), 0: never, 1: always */
+ * the split pays only where the GPU waits: -1 with several ranks and the host-driven
+ * solver (the default of CUDA builds; A100: 0.3 to 2.4 % faster on 4 GPUs), 0: never
+ * (the default of HIP builds: on MI300A the split ran with the host-driven solver,
+ * which runs across nodes, and there the wait of stream 5 for stream 4 could stall a
+ * step for up to a second, and a step took 10 to 15 % longer on 4 APUs; with the
+ * solver queued on the device it was 3 to 5 % slower), 1: always */
 #ifndef NB_SPLIT
-  #define NB_SPLIT (-1)
+  #if defined(HAVE_HIP)
+    #define NB_SPLIT (0)
+  #else
+    #define NB_SPLIT (-1)
+  #endif
 #endif
 extern int gpu_cg_shm_last;
 static int nb_split_pass = FALSE;
@@ -1120,9 +1127,11 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
         int const *nb_cand, *nb_cand_end;
 
         gpu_f_vdw_clmb_soa = 0;
-        /* the force accumulators were reset on stream 1 before the bond orders */
+        /* wait for the reset of the force accumulators on stream 1 only (a wait of
+         * this high-priority stream for the bond orders on the low-priority streams
+         * stalled MI300A runs for up to a second per step) */
         hipStreamWaitEvent( control->gpu_streams[5],
-                control->gpu_stream_events[SE_BOND_ORDER_DONE], 0 );
+                control->gpu_stream_events[SE_NB_RESET_DONE], 0 );
 
         NB_Prepare( system, control, data, lists, FALSE, control->gpu_streams[5],
                 &nb_cand, &nb_cand_end );

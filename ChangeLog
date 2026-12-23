@@ -90,6 +90,16 @@
   explicit electrons (73,728 and 8,192 particles), the eReaxFF force field ffield.aln from
   the group of A. C. T. van Duin, and a control file for an NVE run with ACKS2; reference
   energies in data/benchmarks/README.md.
+- Fix (3.8.8): version 3.8.7 could run very slowly on MI300A, with steps of 0.2 to 1 s for
+  stretches of 100 to 200 steps (PETN with 96,512 atoms on one APU: 494 instead of 5.9 ms
+  per step on average). Large systems (about 96,000 atoms per APU and more) were affected,
+  energies and forces were correct, and NVIDIA GPUs were not affected. The nonbonded
+  kernels, which run on the stream with the highest priority, waited for the bond orders on
+  the streams with the lowest priority. They now wait only for the reset of the force
+  arrays, through an event of its own. In HIP builds the van der Waals part is no longer
+  computed on its own stream during the charge solve by default (NB_SPLIT 0; the default of
+  CUDA builds stays -1): with the host-driven solver it could stall in the same way and made
+  a step 10 to 15 % longer on 4 APUs. Results are identical to 3.8.7 within round-off.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on
