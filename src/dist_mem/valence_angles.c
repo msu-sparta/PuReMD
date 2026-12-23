@@ -419,7 +419,12 @@ void Valence_Angles( reax_system * const system, control_params * const control,
                                 /* calculate valency angle conjugation energy */
                                 p_coa1 = thbp->p_coa1;
 
-                                exp_coa2 = EXP( p_coa2 * workspace->Delta_boc[j] );
+                                /* total_bond_order - valency_coa as in the GPU kernels and
+                                 * the shared-memory program: equal to Delta_boc for
+                                 * standard ReaxFF (valency_coa = valency_boc), valency_val
+                                 * for eReaxFF */
+                                exp_coa2 = EXP( p_coa2 * (workspace->total_bond_order[j]
+                                            - system->reax_param.sbp[type_j].valency_coa) );
                                 e_coa = p_coa1
                                     * EXP( -p_coa4 * SQR(BOA_ij - 1.5) )
                                     * EXP( -p_coa4 * SQR(BOA_jk - 1.5) )

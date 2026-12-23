@@ -1,4 +1,5 @@
-3.8 (December 2026): eReaxFF (explicit electrons) on CPUs and GPUs; review fixes and cleanup.
+3.8 (December 2026): eReaxFF (explicit electrons) on CPUs and GPUs; review fixes, cleanup and
+  tuning.
 - eReaxFF (3.8.1; M. M. Islam et al., J. Chem. Theory Comput. 12 (2016) 3463) in the
   shared-memory programs and the GPU programs (CUDA and HIP), keyword ereaxff 1:
   electrons (element El) and holes (element Ho) with charge -1 and +1, which change the
@@ -70,6 +71,11 @@
   new sections on eReaxFF and fixed charges and on running the GPU programs; the
   keywords random_vel, include_polarization_energy, press_mode and num_threads are
   documented.
+- 3.8.6: the coalition term of the valence angle energy in puremd-mpi uses the total
+  bond order minus valency_coa, as the GPU programs and the shared-memory program do.
+  For standard ReaxFF valency_coa equals valency_boc and nothing changes (energies,
+  forces and charges identical to 3.8.5 on 1 and 4 ranks); with eReaxFF the CPU program
+  now computes the same term as the GPU programs.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on
