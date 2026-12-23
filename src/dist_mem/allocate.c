@@ -24,7 +24,6 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "allocate.h"
 
   #include "comm_tools.h"
@@ -33,16 +32,6 @@
   #include "reset_tools.h"
   #include "tool_box.h"
   #include "vector.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_allocate.h"
-
-  #include "reax_comm_tools.h"
-  #include "reax_index_utils.h"
-  #include "reax_list.h"
-  #include "reax_reset_tools.h"
-  #include "reax_tool_box.h"
-  #include "reax_vector.h"
-#endif
 
 
 void Init_Matrix_Row_Indices( sparse_matrix * const H,
@@ -80,15 +69,6 @@ void PreAllocate_Space( reax_system * const system, control_params * const contr
 
     system->my_atoms = scalloc_pinned( system->total_cap, sizeof(reax_atom),
             __FILE__, __LINE__ );
-
-    /* space for keeping restriction info, if any */
-    if ( control->restrict_bonds )
-    {
-        workspace->restricted = scalloc( system->local_cap, sizeof(int),
-                __FILE__, __LINE__ );
-        workspace->restricted_list = scalloc( system->local_cap * MAX_RESTRICT,
-                sizeof(int), __FILE__, __LINE__ );
-    }
 }
 
 
@@ -138,17 +118,6 @@ static void Deallocate_Workspace_Part1( control_params * const control,
         sfree( workspace->v_const, __FILE__, __LINE__ );
     }
 
-    /* storage for analysis */
-    if ( control->molecular_analysis || control->diffusion_coef )
-    {
-        sfree( workspace->mark, __FILE__, __LINE__ );
-        sfree( workspace->old_mark, __FILE__, __LINE__ );
-    }
-
-    if ( control->diffusion_coef )
-    {
-        sfree( workspace->x_old, __FILE__, __LINE__ );
-    }
 }
 
 
@@ -344,30 +313,6 @@ void Allocate_Workspace_Part1( reax_system * const system, control_params * cons
     if ( control->ensemble == nhNVT )
     {
         workspace->v_const = smalloc( local_rvec, __FILE__, __LINE__ );
-    }
-
-    /* storage for analysis */
-    if ( control->molecular_analysis || control->diffusion_coef )
-    {
-        workspace->mark = scalloc( local_cap, sizeof(int),
-                __FILE__, __LINE__ );
-        workspace->old_mark = scalloc( local_cap, sizeof(int),
-                __FILE__, __LINE__ );
-    }
-    else
-    {
-        workspace->mark = NULL;
-        workspace->old_mark = NULL;
-    }
-
-    if ( control->diffusion_coef )
-    {
-        workspace->x_old = scalloc( local_cap, sizeof(rvec),
-                __FILE__, __LINE__ );
-    }
-    else
-    {
-        workspace->x_old = NULL;
     }
 }
 
@@ -865,19 +810,6 @@ void Deallocate_MPI_Buffers( mpi_datatypes * const mpi_data )
         mpi_buf->out_atoms_size = 0;
     }
 
-#if defined(NEUTRAL_TERRITORY)
-    for ( i = 0; i < MAX_NT_NBRS; ++i )
-    {
-        sfree( mpi_data->in_nt_buffer[i], __FILE__, __LINE__ );
-
-        mpi_buf = &mpi_data->out_nt_buffers[i];
-        mpi_buf->cnt = 0;
-        sfree( mpi_buf->index, __FILE__, __LINE__ );
-        mpi_buf->index_size = 0;
-        sfree( mpi_buf->out_atoms, __FILE__, __LINE__ );
-        mpi_buf->out_atoms_size = 0;
-    }
-#endif
 }
 
 
@@ -928,19 +860,10 @@ void Reallocate_Part2( reax_system * const system, control_params * const contro
     if ( system->n >= (int) CEIL( DANGER_ZONE * system->local_cap )
             || (FALSE && system->n <= (int) CEIL( LOOSE_ZONE * system->local_cap )) )
     {
-#if !defined(NEUTRAL_TERRITORY)
         nflag = TRUE;
-#endif
         system->local_cap = (int) CEIL( system->n * SAFE_ZONE );
     }
 
-#if defined(NEUTRAL_TERRITORY)
-    if ( workspace->H->NT >= (int) CEIL( DANGER_ZONE * workspace->H->n_max ) )
-    {
-        nflag = TRUE;
-        workspace->H->cap = (int) CEIL( workspace->H->NT * SAFE_ZONE_NT );
-    }
-#endif
 
     Nflag = FALSE;
     if ( system->N >= (int) CEIL( DANGER_ZONE * system->total_cap )
@@ -978,12 +901,7 @@ void Reallocate_Part2( reax_system * const system, control_params * const contro
     /* charge matrix */
     if ( nflag == TRUE || realloc[RE_CM] == TRUE )
     {
-#if defined(NEUTRAL_TERRITORY)
-        Reallocate_Matrix( H, H->n, system->local_cap,
-                (int) CEIL( system->total_cm_entries * SAFE_ZONE_NT ) );
-#else
         Reallocate_Matrix( H, system->n, system->local_cap, system->total_cm_entries );
-#endif
 
         realloc[RE_CM] = FALSE;
     }

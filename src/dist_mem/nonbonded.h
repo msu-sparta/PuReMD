@@ -34,15 +34,6 @@ void vdW_Coulomb_Energy( reax_system const * const,
         simulation_data * const, storage * const,
         reax_list ** const, output_controls * const );
 
-void Tabulated_vdW_Coulomb_Energy( reax_system const * const,
-        control_params const * const,
-        simulation_data * const, storage * const,
-        reax_list ** const, output_controls * const );
-
-void LR_vdW_Coulomb( reax_system const * const,
-        storage * const,
-        int, int, real, LR_data * const );
-
 #ifdef __cplusplus
 }
 #endif

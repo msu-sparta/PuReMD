@@ -38,11 +38,13 @@ What each code supports:
 
 | | Shared memory (`puremd`, `puremd-openmp`) | Distributed memory, CPU (`puremd-mpi`) | Distributed memory, GPU (`puremd-mpi-cuda`, `puremd-mpi-hip`) |
 | --- | --- | --- | --- |
-| Charge models | QEq, EE, ACKS2 | QEq | QEq, ACKS2 |
+| Charge models | QEq, EE, ACKS2, fixed charges | QEq | QEq, ACKS2, fixed charges |
+| eReaxFF (explicit electrons) | yes | no | yes |
 | Ensembles | NVE, NVT (Berendsen, Nose-Hoover), NPT | NVE, NVT (Berendsen, Nose-Hoover), NPT (Berendsen, isotropic and per direction) | NVE, NVT (Berendsen, Nose-Hoover), NPT (Berendsen, isotropic and per direction) |
 
 QEq is charge equilibration, EE electronegativity equalization, and ACKS2 the
-atom-condensed Kohn-Sham model approximated to second order.
+atom-condensed Kohn-Sham model approximated to second order. eReaxFF adds explicit
+electrons and holes to ReaxFF (keyword `ereaxff`, see the manual).
 
 # Build
 
@@ -119,8 +121,10 @@ file at 300 K and a control file that is ready to run; see
 
 # Documentation
 
-- The manual describes the input files, all control file keywords with their defaults,
-  the GPU settings and the output files: [doc/PuReMD-manual.pdf](doc/PuReMD-manual.pdf),
+- The manual describes the input files, the control file keywords that a simulation sets,
+  eReaxFF, how to run the GPU programs and the output files; a supplementary appendix
+  describes the advanced options (charge solver details, GPU settings, environment
+  variables): [doc/PuReMD-manual.pdf](doc/PuReMD-manual.pdf),
   built from [doc/src/manual.tex](doc/src/manual.tex). To build the PDF yourself, run
   `pdflatex manual.tex` twice in `doc/src`.
 - [HIP_PORT.md](HIP_PORT.md): how the HIP sources are generated from the CUDA sources,
@@ -136,6 +140,7 @@ changes within it. The last commit of each step has a tag.
 
 | Version | Content |
 | --- | --- |
+| 3.8 | eReaxFF (explicit electrons and holes) in the shared-memory and GPU programs, with fixed charges and ACKS2 charge groups (`MOLCHARGE`); fast ACKS2 solver for electrons (AlN slab with 73,728 particles on one A100: 70 -> 21 ms per step); fix of the binning of ghost atoms on a subdomain face (ZnO stopped at the start); intact periodic PETN benchmark; removal of unused code paths and test modes; manual with the advanced options in an appendix |
 | 3.7 | ACKS2 charge model on GPUs; new ACKS2 solver for GPUs and CPUs, conjugate gradient with the potentials eliminated (`cm_solver_type 2`; water with 78,480 atoms on one A100: 13.7 ms per step against 68.9 with GMRES and 8.9 with QEq); the Jacobi preconditioner of ACKS2 works again in the shared-memory code (about 28 times fewer GMRES iterations for water); `puremd-mpi` stops at the start with EE or ACKS2, which it does not implement |
 | 3.6 | Less GPU memory: the GPU neighbor lists store no image offsets and, with `dist_otf 1`, no distances; each rank opens a context on its own GPU only |
 | 3.5 | NPT on GPUs: Berendsen barostat with an orthogonal box, isotropic and per direction; fix of the kinetic part of the pressure (NPT results of `puremd-mpi` change) |

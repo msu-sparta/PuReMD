@@ -65,7 +65,7 @@ extern "C" void GPU_Copy_Grid_Host_to_Device( control_params const * const contr
 
 
 /* Copy atom info from host to device */
-/* mgpu step 151 (PUREMD_QEQ_GHOST_X, gpu_spar_lin_alg.cu): solves whose solution the
+/* mgpu step 151 (ghost solution, gpu_spar_lin_alg.cu): solves whose solution the
  * history of the ghost atoms holds; zero whenever the atoms of the host replace those of
  * the device or the ghost region is set up */
 extern int gpu_qeq_gx_cnt;
@@ -497,7 +497,6 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
  *
  * The index lists are refreshed after every rebuild of the ghost region
  * (GPU_Copy_Self_Ghost_Index_Host_to_Device). Environment variables:
- *   PUREMD_GPU_HALO=0          use the host path instead
  *   PUREMD_HALO_CUDA_AWARE=0   pinned host buffers for all neighbors
  *   PUREMD_HALO_CUDA_AWARE=1   device buffers to MPI for neighbors on this node,
  *                              pinned host staging for neighbors on other nodes
@@ -520,12 +519,11 @@ extern "C" void GPU_Copy_Self_Ghost_Index_Host_to_Device( reax_system const * co
  *****************************************************************************/
 
 int gpu_halo_ok = FALSE;
-static int halo_enabled = -1;
+static int halo_read = FALSE;
 static int halo_cuda_aware = 0;
 /* mgpu step 151: direct exchange (see Halo_Direct_Setup) */
 static int halo_direct = -1;
 static int halo_direct_shm = -1;
-static int halo_direct_coll = 1;
 /* mgpu step 151, PUREMD_HALO_SHM_WAIT=1: see hd_host_wait */
 static int hd_host_wait_mode = 0;
 static int halo_direct_ok = FALSE;
@@ -570,7 +568,7 @@ static int halo_ca_dim[3] = { 0, 0, 0 };
 /*****************************************************************************
  * mgpu step 153: the exchange settings chosen by timing in the first steps of the run
  * (gpu_exchange_auto 1 in the control file or PUREMD_MGPU_AUTO=1, the variable first if
- * set; off by default; never with one rank or with PUREMD_GPU_HALO=0).
+ * set; off by default; never with one rank).
  *
  * Settings chosen (each one only if its variable is not set; a variable that is set
  * fixes that setting and its value is used as given):
@@ -591,7 +589,7 @@ static int halo_ca_dim[3] = { 0, 0, 0 };
  *
  * Course of a run (steps counted on all ranks alike, decisions on values reduced over
  * all ranks, so every rank takes the same decision):
- *   warm-up      PUREMD_MGPU_AUTO_WARM steps (default 100) with a first guess, not timed
+ *   warm-up      100 steps with a first guess, not timed
  *                (the first steps of a run from a 0 K geometry are not representative)
  *   round 1      with each buffer mode MPI takes (device buffers first) the staged and the
  *                direct exchange, then with ranks sharing a node the shared-memory
@@ -600,13 +598,13 @@ static int halo_ca_dim[3] = { 0, 0, 0 };
  *                the value of round 2 counts. A setting with device buffers can start
  *                slow and speed up over the first few hundred steps (seen on A100 with
  *                Open MPI and UCX), so the later round is the better guide.
- *   confirmation PUREMD_MGPU_AUTO_CONFIRM steps after the choice (default 500; 0: none),
+ *   confirmation 500 steps after the choice,
  *                the chosen candidate and up to two others within 4% of it are timed
  *                again in short windows that alternate (A B C C B A A B C C B A), and the
  *                lowest mean is kept (some effects show only after a few hundred steps,
  *                e.g. the waiting kernel of the shared-memory exchange next to the other
  *                stream of a rank for large systems on MI300A)
- *   re-check     every PUREMD_MGPU_AUTO_RECHECK steps (default 20000; 0: never) the
+ *   re-check     every 20000 steps the
  *                chosen candidate and the next best one, if within 15%, are timed again
  *                (A B B A) and the lower is kept: the rate of reneighboring and the cost
  *                of a step change as a run goes on (a run from 0 K heats up)
@@ -618,7 +616,7 @@ static int halo_ca_dim[3] = { 0, 0, 0 };
  * of a candidate is its time per step plus its setup time times the number of
  * reneighborings per step seen so far in the run (since the last re-check once it has
  * run 1000 steps).
- * A window is PUREMD_MGPU_AUTO_WIN timed steps (default 16) of one candidate between two
+ * A window is 16 timed steps of one candidate between two
  * setups of the ghost region: when no reneighboring ends it earlier, the integrators set
  * up the ghost region again from the same lists (GPU_Halo_Auto_Step). Not timed: the
  * step of a setup and the steps that compute and print the energies. A step costs more
@@ -650,10 +648,12 @@ static int halo_ca_dim[3] = { 0, 0, 0 };
 enum { HA_CA = 0, HA_DIR = 1, HA_SHM = 2, HA_WAIT = 3, HA_Q = 4, HA_NF = 5 };
 static int ha_on = -1;
 static int ha_verbose = 0;
-static int ha_warm = 100;
-static int ha_winlen = 16;
-static int ha_conf = 500;
-static int ha_recheck = 20000;
+/* steps of the warm-up, samples of a window, steps before the confirmation and
+ * between two re-checks */
+static int const ha_warm = 100;
+static int const ha_winlen = 16;
+static int const ha_conf = 500;
+static int const ha_recheck = 20000;
 /* steps to wait in phase 4 (ha_conf for the confirmation, ha_recheck for a re-check) */
 static int ha_wait_len = 500;
 /* 0 before the first setup, 1 warm-up, 2 trials, 4 chosen and waiting for the
@@ -748,39 +748,15 @@ extern "C" int GPU_Halo_Auto( void )
         int nr = 1, set, req;
 
         /* only on request (gpu_exchange_auto 1 or PUREMD_MGPU_AUTO=1), with several
-         * ranks and the device exchange (PUREMD_GPU_HALO) */
+         * ranks */
         MPI_Comm_size( MPI_COMM_WORLD, &nr );
         req = Halo_Env_Int( "PUREMD_MGPU_AUTO", 0, &set );
         if ( set == FALSE )
         {
             req = ha_keyword;
         }
-        ha_on = (req != 0 && Halo_Env_Int( "PUREMD_GPU_HALO", 1, NULL ) != 0 && nr > 1) ? 1 : 0;
+        ha_on = (req != 0 && nr > 1) ? 1 : 0;
         ha_verbose = Halo_Env_Int( "PUREMD_MGPU_AUTO_VERBOSE", 0, NULL );
-        ha_warm = Halo_Env_Int( "PUREMD_MGPU_AUTO_WARM", 100, NULL );
-        ha_winlen = Halo_Env_Int( "PUREMD_MGPU_AUTO_WIN", 16, NULL );
-        ha_conf = Halo_Env_Int( "PUREMD_MGPU_AUTO_CONFIRM", 500, NULL );
-        ha_recheck = Halo_Env_Int( "PUREMD_MGPU_AUTO_RECHECK", 20000, NULL );
-        if ( ha_recheck < 0 )
-        {
-            ha_recheck = 0;
-        }
-        if ( ha_warm < 0 )
-        {
-            ha_warm = 0;
-        }
-        if ( ha_winlen < HA_MIN_SMP + 2 )
-        {
-            ha_winlen = HA_MIN_SMP + 2;
-        }
-        if ( ha_winlen > HA_SMP - 8 )
-        {
-            ha_winlen = HA_SMP - 8;
-        }
-        if ( ha_conf < 0 )
-        {
-            ha_conf = 0;
-        }
     }
 
     return (ha_on == 1) ? TRUE : FALSE;
@@ -1084,8 +1060,7 @@ static void Halo_Auto_Name( char * const b, int const * const c )
     }
     else
     {
-        sprintf( b, "%s%s, %s", (c[HA_DIR] != 0) ? "direct" : "staged",
-                (c[HA_DIR] == 2) ? " (test mode)" : "", bm );
+        sprintf( b, "%s, %s", (c[HA_DIR] != 0) ? "direct" : "staged", bm );
     }
 }
 
@@ -1541,14 +1516,7 @@ static void Halo_Auto_Setup( reax_system const * const system,
             ha_fix[HA_CA] = 1;
         }
         ha_fix[HA_DIR] = Halo_Env_Int( "PUREMD_HALO_DIRECT", 0, &set );
-        if ( set == FALSE )
-        {
-            ha_fix[HA_DIR] = -1;
-        }
-        else if ( ha_fix[HA_DIR] < 0 || ha_fix[HA_DIR] > 2 )
-        {
-            ha_fix[HA_DIR] = 1;
-        }
+        ha_fix[HA_DIR] = (set == FALSE) ? -1 : ((ha_fix[HA_DIR] != 0) ? 1 : 0);
         ha_fix[HA_SHM] = Halo_Env_Int( "PUREMD_HALO_SHM", 0, &set );
         ha_fix[HA_SHM] = (set == FALSE) ? -1 : ((ha_fix[HA_SHM] != 0) ? 1 : 0);
         ha_fix[HA_WAIT] = Halo_Env_Int( "PUREMD_HALO_SHM_WAIT", 0, &set );
@@ -2164,10 +2132,9 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
     hs_ok = FALSE;
     ++halo_setup_epoch;
 
-    if ( halo_enabled < 0 )
+    if ( halo_read == FALSE )
     {
-        e = getenv( "PUREMD_GPU_HALO" );
-        halo_enabled = (e == NULL || atoi( e ) != 0) ? 1 : 0;
+        halo_read = TRUE;
         e = getenv( "PUREMD_HALO_CUDA_AWARE" );
         halo_cuda_aware = (e != NULL) ? atoi( e ) : 0;
         if ( halo_cuda_aware < 0 || halo_cuda_aware > 2 )
@@ -2176,13 +2143,12 @@ extern "C" void GPU_Halo_Setup( reax_system const * const system,
         }
         if ( system->my_rank == MASTER_NODE )
         {
-            fprintf( stderr, "[INFO] device halo exchange: %s%s\n",
-                    halo_enabled ? "on" : "off",
-                    (halo_enabled && halo_cuda_aware) ? " (CUDA-aware MPI)" : "" );
+            fprintf( stderr, "[INFO] device halo exchange: on%s\n",
+                    (halo_cuda_aware) ? " (CUDA-aware MPI)" : "" );
         }
     }
 
-    if ( halo_enabled == 0 || control->nprocs < 2 )
+    if ( control->nprocs < 2 )
     {
         return;
     }
@@ -2557,9 +2523,6 @@ static void Halo_Dist_Dim_Batched( MPI_Comm comm, int kind, void * const x, int 
  * periodic images), so the result does not depend on timing. The order differs
  * from the staged collection, where the contributions are added dimension by
  * dimension: the forces agree to rounding, not bit for bit.
- * PUREMD_HALO_DIRECT_COLL=0 keeps the staged force collection.
- * PUREMD_HALO_DIRECT=2 does every exchange both ways and compares the ghost
- * entries bit for bit, and the collected forces to rounding (test mode, slow).
  *
  * PUREMD_HALO_SHM=1 (needs PUREMD_HALO_DIRECT=1): hand-over between the GPUs of
  * one node without the host. The ranks of a node share one block of host
@@ -3212,11 +3175,7 @@ static void Halo_Direct_Setup( reax_system const * const system,
     if ( halo_direct < 0 )
     {
         e = getenv( "PUREMD_HALO_DIRECT" );
-        halo_direct = (e != NULL) ? atoi( e ) : 0;
-        if ( halo_direct < 0 || halo_direct > 2 )
-        {
-            halo_direct = 1;
-        }
+        halo_direct = (e != NULL && atoi( e ) != 0) ? 1 : 0;
         e = getenv( "PUREMD_HALO_SHM" );
         halo_direct_shm = (halo_direct != 0 && e != NULL && atoi( e ) != 0) ? 1 : 0;
         e = getenv( "PUREMD_HALO_SHM_WAIT" );
@@ -3224,17 +3183,6 @@ static void Halo_Direct_Setup( reax_system const * const system,
         if ( hd_host_wait_mode == 1 && system->my_rank == MASTER_NODE )
         {
             fprintf( stderr, "[INFO] exchange through shared memory: the host waits for the neighbors (PUREMD_HALO_SHM_WAIT=1)\n" );
-        }
-    }
-    {
-        /* read here, not above: with PUREMD_MGPU_AUTO the block above is skipped */
-        static int coll_read = FALSE;
-
-        if ( coll_read == FALSE )
-        {
-            e = getenv( "PUREMD_HALO_DIRECT_COLL" );
-            halo_direct_coll = (e == NULL || atoi( e ) != 0) ? 1 : 0;
-            coll_read = TRUE;
         }
     }
     if ( halo_direct == 0 )
@@ -4133,19 +4081,12 @@ static void Halo_Dist_Staged( reax_system const * const system, mpi_datatypes * 
 
 
 /* Dist (and the position update of Comm_Atoms for kind HALO_KIND_POS): staged, or in
- * one round with PUREMD_HALO_DIRECT=1. PUREMD_HALO_DIRECT=2 is the test mode: every
- * exchange is done both ways and the ghost entries are compared bit for bit. */
+ * one round with the direct exchange (PUREMD_HALO_DIRECT=1 or the default). */
 static void Halo_Dist( reax_system const * const system, mpi_datatypes * const mpi_data,
         int kind, void * const x, cudaStream_t s, int block_size )
 {
-    static long checked[3] = { 0, 0, 0 }, differ = 0;
-    static char *h1 = NULL, *h2 = NULL;
-    static size_t h_size = 0;
     const size_t es = (kind == HALO_KIND_REAL) ? sizeof(real)
         : ((kind == HALO_KIND_RVEC2) ? sizeof(rvec2) : sizeof(rvec));
-    const size_t ex = (kind == HALO_KIND_POS) ? sizeof(reax_atom) : es;
-    const int ng = system->N - system->n;
-    int j, bad;
     hd_lists l;
 
     if ( halo_direct_ok == FALSE )
@@ -4159,48 +4100,6 @@ static void Halo_Dist( reax_system const * const system, mpi_datatypes * const m
     l.poff = hd_poff;
     l.sidx = (int *) hd_sidx;
     Halo_Direct_Dist( system, mpi_data->comm_mesh3D, kind, &l, 0, x, s, block_size, es );
-    if ( halo_direct != 2 )
-    {
-        return;
-    }
-
-    if ( ex * (ng + 1) > h_size )
-    {
-        h_size = ex * (ng + 1) * 5 / 4;
-        h1 = (char *) realloc( h1, h_size );
-        h2 = (char *) realloc( h2, h_size );
-    }
-    /* copies on the stream of the kernels, so that they are ordered with them */
-    cudaMemcpyAsync( h1, (char *) x + ex * system->n, ex * ng, cudaMemcpyDeviceToHost, s );
-    cudaStreamSynchronize( s );
-    Halo_Dist_Staged( system, mpi_data, kind, x, s, block_size );
-    cudaMemcpyAsync( h2, (char *) x + ex * system->n, ex * ng, cudaMemcpyDeviceToHost, s );
-    cudaStreamSynchronize( s );
-    cudaCheckError( );
-    bad = 0;
-    for ( j = 0; j < ng; ++j )
-    {
-        if ( memcmp( h1 + ex * j, h2 + ex * j, ex ) != 0 )
-        {
-            ++bad;
-        }
-    }
-    ++checked[kind];
-    if ( bad > 0 )
-    {
-        if ( differ < 20 )
-        {
-            fprintf( stderr, "[WARNING] p%d: direct halo exchange: %d of %d ghost entries differ from the staged exchange (kind %d)\n",
-                    system->my_rank, bad, ng, kind );
-        }
-        differ += bad;
-    }
-    if ( kind == HALO_KIND_POS && (checked[kind] == 1 || checked[kind] % 500 == 0) )
-    {
-        fprintf( stderr, "[INFO] p%d: direct halo exchange compared with the staged one: %ld solver vector and %ld position exchanges, %ld ghost entries differ\n",
-                system->my_rank, checked[HALO_KIND_REAL] + checked[HALO_KIND_RVEC2],
-                checked[HALO_KIND_POS], differ );
-    }
 }
 
 
@@ -4874,81 +4773,23 @@ static int Halo_Coll_Forces_Staged( reax_system const * const system,
 
 
 /* Coll of the force vector on the device: staged (same order of additions as Coll), or
- * in one round with PUREMD_HALO_DIRECT=1 (fixed order, see Halo_Direct_Setup). With
- * PUREMD_HALO_DIRECT=2 both are done and the collected forces are compared.
+ * in one round with the direct exchange (fixed order, see Halo_Direct_Setup).
  *
  * returns: TRUE if the ghost forces were folded into their owners */
 extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
         mpi_datatypes * const mpi_data, rvec * const f, int block_size,
         cudaStream_t s )
 {
-    static void *dsave = NULL;
-    static size_t dsave_size = 0, h_size = 0;
-    static real *h1 = NULL, *h2 = NULL;
-    static long checked = 0;
-    static double worst = 0.0;
-    double dmax, fmax, t;
-    int j;
-
     if ( gpu_halo_ok == FALSE )
     {
         return FALSE;
     }
-    if ( halo_direct_ok == FALSE || halo_direct_coll == 0 )
+    if ( halo_direct_ok == FALSE )
     {
         return Halo_Coll_Forces_Staged( system, mpi_data, f, block_size, s );
     }
-    if ( halo_direct != 2 )
-    {
-        Halo_Direct_Coll_Forces( system, mpi_data->comm_mesh3D, f, s, block_size );
-        return TRUE;
-    }
 
-    /* test mode: direct, then staged from the same input */
-    Halo_Grow_Device( &dsave, &dsave_size, sizeof(rvec) * (system->N + 1) );
-    if ( sizeof(rvec) * (system->n + 1) > h_size )
-    {
-        h_size = sizeof(rvec) * (system->n + 1) * 5 / 4;
-        h1 = (real *) realloc( h1, h_size );
-        h2 = (real *) realloc( h2, h_size );
-    }
-    /* all copies on the stream of the kernels, so that they are ordered with them (a
-     * blocking device to device copy was seen to overlap the kernels launched after it) */
-    cudaMemcpyAsync( dsave, f, sizeof(rvec) * system->N, cudaMemcpyDeviceToDevice, s );
     Halo_Direct_Coll_Forces( system, mpi_data->comm_mesh3D, f, s, block_size );
-    cudaMemcpyAsync( h1, f, sizeof(rvec) * system->n, cudaMemcpyDeviceToHost, s );
-    cudaMemcpyAsync( f, dsave, sizeof(rvec) * system->N, cudaMemcpyDeviceToDevice, s );
-    cudaStreamSynchronize( s );
-    Halo_Coll_Forces_Staged( system, mpi_data, f, block_size, s );
-    cudaMemcpyAsync( h2, f, sizeof(rvec) * system->n, cudaMemcpyDeviceToHost, s );
-    cudaStreamSynchronize( s );
-    cudaCheckError( );
-    dmax = 0.0;
-    fmax = 0.0;
-    for ( j = 0; j < 3 * system->n; ++j )
-    {
-        t = fabs( h1[j] - h2[j] );
-        if ( !(t <= dmax) )
-        {
-            dmax = t;
-        }
-        t = fabs( h2[j] );
-        if ( t > fmax )
-        {
-            fmax = t;
-        }
-    }
-    t = (fmax > 0.0) ? dmax / fmax : dmax;
-    if ( !(t <= worst) )
-    {
-        worst = t;
-    }
-    ++checked;
-    if ( checked == 1 || checked % 500 == 0 || !(t <= 1.0e-10) )
-    {
-        fprintf( stderr, "[%s] p%d: direct force collection compared with the staged one: %ld collections, largest difference so far %.3e of the largest force component (this one: %.3e)\n",
-                (t <= 1.0e-10) ? "INFO" : "WARNING", system->my_rank, checked, worst, t );
-    }
 
     return TRUE;
 }
@@ -4959,7 +4800,7 @@ extern "C" int GPU_Halo_Coll_Forces( reax_system const * const system,
  * Ghosts that are periodic images of this rank's own atoms (dimensions with
  * a single rank) map to their native source, as gpu_ghost_src does for one
  * rank; ghosts of other ranks map to themselves (index >= n), which keeps
- * them out of the pattern. PUREMD_FSAI_SELF_IMAGES=0 turns this off.
+ * them out of the pattern.
  *****************************************************************************/
 int *gpu_fsai_src = NULL;
 static size_t gpu_fsai_src_size = 0;
@@ -4971,19 +4812,12 @@ extern "C" void GPU_Fsai_Src_Setup( reax_system const * const system,
 {
     static int *h = NULL;
     static int h_cap = 0;
-    static int enabled = -1;
     int i, d, k, t, str, cnt, any;
     int const *idx;
-    char const *e;
 
     gpu_fsai_src_ok = FALSE;
 
-    if ( enabled < 0 )
-    {
-        e = getenv( "PUREMD_FSAI_SELF_IMAGES" );
-        enabled = (e == NULL || atoi( e ) != 0) ? 1 : 0;
-    }
-    if ( enabled == 0 || control->nprocs < 2 )
+    if ( control->nprocs < 2 )
     {
         return;
     }

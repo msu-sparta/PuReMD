@@ -17,7 +17,7 @@
   \texttt{ohearnku@msu.edu}
 }
 
-\date{Version 3.7, December 2026}
+\date{Version 3.8, December 2026}
 
 \begin{document}
 
@@ -37,12 +37,17 @@ reactive force field. PuReMD has two codes:
 \end{itemize}
 
 All programs read the same three input files and share most of the control
-file keywords. Section~\ref{sec:puremd_inp} describes the input files and
-notes where the codes differ. Section~\ref{sec:shared_extras} describes the
-keywords that only the shared-memory code uses, and Section~\ref{sec:gpu} the
-settings of the GPU programs. Sections~\ref{sec:puremd_execute}
-and~\ref{sec:puremd_output} describe how to build and run PuReMD and what it
-writes.
+file keywords. Section~\ref{sec:puremd_inp} describes the input files and the
+keywords that a simulation sets, and notes where the programs differ.
+Section~\ref{sec:ereaxff} describes eReaxFF (explicit electrons) and fixed
+charges, Section~\ref{sec:gpu_run} how to run the GPU programs, and
+Sections~\ref{sec:puremd_execute} and~\ref{sec:puremd_output} how to build and
+run PuReMD and what it writes. Appendix~\ref{sec:supplement} describes the
+advanced keywords: the details of the charge solvers, the tuning settings of
+the GPU programs, the keywords of the shared-memory code only, the keywords
+that the distributed-memory programs ignore, and environment variables for
+developers. Their defaults suit most runs.
+
 
 
 \section{Input Files}
@@ -114,6 +119,18 @@ of 6 fields:
 \end{itemize}
 
 
+\subsubsection{BGF format}
+\label{sec:puremd_bgf}
+
+PuReMD also reads geometry files in the BGF format ({\tt geo\_format 2}). A BGF file
+can hold lines of the form
+\begin{verbatim}
+MOLCHARGE  first  last  charge
+\end{verbatim}
+which give a group of atoms (the atoms {\tt first} to {\tt last}, counted from 1 in
+the order of the file) a constant total charge; see Section~\ref{sec:ereaxff}.
+Restart files keep these lines.
+
 \subsection{Force Field File}
 \label{sec:puremd_ffield}
 
@@ -122,6 +139,10 @@ the simulation. Adri van Duin is the main developer and distributor
 for Reax force fields, you can see his contact info
 \href{http://www.mne.psu.edu/vanduin}{here}.
 
+
+eReaxFF needs a force field with the parameters of the electrons
+(Section~\ref{sec:ereaxff}), and ACKS2 one with the bond softness parameters
+(Appendix~\ref{sec:gpu_acks2}).
 
 \subsection{Control File} 
 \label{sec:puremd_control}
@@ -146,49 +167,33 @@ group the parameters by topic with the ones that every run sets first, and expla
 of them in a comment.
 
 {\sloppy A run stops at the start if the control file has a parameter that the program does
-not know. The distributed-memory programs know all parameters of this manual. They list
+not know. The distributed-memory programs know all parameters of this manual; they list
 the parameters of the control file that have no effect in them in one warning at the
-start and ignore them: in all of them {\tt periodic\_boundaries} (the box is always
-periodic), {\tt reposition\_atoms}, {\tt restrict\_bonds}, {\tt cm\_q\_net} (the net
-charge is always 0), {\tt molec\_anal}, {\tt freq\_molec\_anal}, {\tt ignore},
-{\tt dipole\_anal}, {\tt freq\_dipole\_anal}, {\tt diffusion\_coef} and
-{\tt freq\_diffusion\_coef} (the analyses are not called), {\tt pt\_mass},
-{\tt compress}, {\tt traj\_format}, {\tt traj\_compress}, {\tt debug\_level},
-{\tt ghost\_cutoff}, {\tt test\_forces}, {\tt restrict\_type}, and the parameters of
-solvers and preconditioners that this code does not have ({\tt cm\_solver\_restart},
-{\tt cm\_solver\_pre\_comp\_droptol}, {\tt cm\_solver\_pre\_comp\_sweeps},
-{\tt cm\_solver\_pre\_app\_type}, {\tt cm\_solver\_pre\_app\_jacobi\_iters}); in the
-CPU program the parameters of Section~\ref{sec:gpu} and {\tt reneighbor\_disp}; in the
-GPU programs {\tt cm\_solver\_pre\_comp\_refactor}, {\tt cm\_domain\_sparsity} and
-{\tt press\_mode}. The shared-memory
-programs do not know {\tt reneighbor\_disp}, the parameters that start with
-{\tt qeq\_fsai} and {\tt fsai\_}, {\tt reaxff\_smooth}, {\tt gpu\_exchange\_auto} and
-those of Section~\ref{sec:gpu_lists}: remove them for a shared-memory run.\par}
+start and ignore them (Appendix~\ref{sec:ignored}). The shared-memory programs do not
+know {\tt reaxff\_smooth}, {\tt reneighbor\_disp} and the settings of the GPU programs
+other than {\tt gpus\_per\_node}, {\tt gpu\_streams} and {\tt gpu\_block\_size}
+(Appendix~\ref{sec:gpu}): remove them for a shared-memory run.\par}
+
+The table lists the parameters that a simulation usually sets. They are described in
+this section and in Sections~\ref{sec:ereaxff} and~\ref{sec:gpu_run}.
 
 \begin{center}
 \small
 \begin{tabular}{|c|c|c|} \hline
   \hyperref[sec:simulation_name]{simulation\_name} & \hyperref[sec:ensemble_type]{ensemble\_type} & \hyperref[sec:nsteps]{nsteps} \\ \hline
   \hyperref[sec:dt]{dt} & \hyperref[sec:proc_by_dim]{proc\_by\_dim} & \hyperref[sec:geo_format]{geo\_format} \\ \hline
-  \hyperref[sec:restart_format]{restart\_format} & \hyperref[sec:restart_freq]{restart\_freq} & \hyperref[sec:tabulate_long_range]{tabulate\_long\_range} \\ \hline
+  \hyperref[sec:restart_format]{restart\_format} & \hyperref[sec:restart_freq]{restart\_freq} & \hyperref[sec:random_vel]{random\_vel} \\ \hline
   \hyperref[sec:energy_update_freq]{energy\_update\_freq} & \hyperref[sec:remove_CoM_vel]{remove\_CoM\_vel} & \hyperref[sec:nbrhood_cutoff]{nbrhood\_cutoff} \\ \hline
-  \hyperref[sec:thb_cutoff]{thb\_cutoff} & \hyperref[sec:hbond_cutoff]{hbond\_cutoff} & \hyperref[sec:reneighbor]{reneighbor} \\ \hline
-  \hyperref[sec:vlist_buffer]{vlist\_buffer} & \hyperref[sec:reneighbor_disp]{reneighbor\_disp} & \hyperref[sec:charge_method]{charge\_method} \\ \hline
+  \hyperref[sec:thb_cutoff]{thb\_cutoff} & \hyperref[sec:hbond_cutoff]{hbond\_cutoff} & \hyperref[sec:reaxff_smooth]{reaxff\_smooth} \\ \hline
+  \hyperref[sec:reneighbor]{reneighbor} & \hyperref[sec:vlist_buffer]{vlist\_buffer} & \hyperref[sec:charge_method]{charge\_method} \\ \hline
   \hyperref[sec:charge_freq]{charge\_freq} & \hyperref[sec:cm_q_net]{cm\_q\_net} & \hyperref[sec:cm_solver_type]{cm\_solver\_type} \\ \hline
-  \hyperref[sec:cm_solver_max_iters]{cm\_solver\_max\_iters} & \hyperref[sec:cm_solver_restart]{cm\_solver\_restart} & \hyperref[sec:cm_solver_q_err]{cm\_solver\_q\_err} \\ \hline
-  \hyperref[sec:cm_domain_sparsity]{cm\_domain\_sparsity} & \hyperref[sec:cm_init_guess_extrap1]{cm\_init\_guess\_extrap1} & \hyperref[sec:cm_init_guess_extrap2]{cm\_init\_guess\_extrap2} \\ \hline
-  \hyperref[sec:cm_solver_pre_comp_type]{cm\_solver\_pre\_comp\_type} & \hyperref[sec:cm_solver_pre_comp_sweeps]{cm\_solver\_pre\_comp\_sweeps} & \hyperref[sec:cm_solver_pre_comp_refactor]{cm\_solver\_pre\_comp\_refactor} \\ \hline
-  \hyperref[sec:cm_solver_pre_comp_droptol]{cm\_solver\_pre\_comp\_droptol} & \hyperref[sec:cm_solver_pre_comp_sai_thres]{cm\_solver\_pre\_comp\_sai\_thres} & \hyperref[sec:cm_solver_pre_app_type]{cm\_solver\_pre\_app\_type} \\ \hline
-  \hyperref[sec:cm_solver_pre_app_jacobi_iters]{cm\_solver\_pre\_app\_jacobi\_iters} & \hyperref[sec:temp_init]{temp\_init} & \hyperref[sec:temp_final]{temp\_final} \\ \hline
-  \hyperref[sec:t_mass]{t\_mass} & \hyperref[sec:t_mode]{t\_mode} & \hyperref[sec:t_rate]{t\_rate} \\ \hline
-  \hyperref[sec:t_freq]{t\_freq} & \hyperref[sec:pressure]{pressure} & \hyperref[sec:p_mass]{p\_mass} \\ \hline
-  \hyperref[sec:write_freq]{write\_freq} & \hyperref[sec:traj_method]{traj\_method} & \hyperref[sec:traj_title]{traj\_title} \\ \hline
+  \hyperref[sec:cm_solver_max_iters]{cm\_solver\_max\_iters} & \hyperref[sec:cm_solver_q_err]{cm\_solver\_q\_err} & \hyperref[sec:temp_init]{temp\_init} \\ \hline
+  \hyperref[sec:temp_final]{temp\_final} & \hyperref[sec:t_mass]{t\_mass} & \hyperref[sec:t_mode]{t\_mode} \\ \hline
+  \hyperref[sec:t_rate]{t\_rate} & \hyperref[sec:t_freq]{t\_freq} & \hyperref[sec:pressure]{pressure} \\ \hline
+  \hyperref[sec:p_mass]{p\_mass} & \hyperref[sec:write_freq]{write\_freq} & \hyperref[sec:traj_title]{traj\_title} \\ \hline
   \hyperref[sec:atom_info]{atom\_info} & \hyperref[sec:atom_forces]{atom\_forces} & \hyperref[sec:atom_velocities]{atom\_velocities} \\ \hline
-  \hyperref[sec:bond_info]{bond\_info} & \hyperref[sec:angle_info]{angle\_info} & \hyperref[sec:molec_anal]{molec\_anal} \\ \hline
-  \hyperref[sec:freq_molec_anal]{freq\_molec\_anal} & \hyperref[sec:bond_graph_cutoff]{bond\_graph\_cutoff} & \hyperref[sec:ignore]{ignore} \\ \hline
-  \hyperref[sec:gpus_per_node]{gpus\_per\_node} & \hyperref[sec:gpu_streams]{gpu\_streams} & \hyperref[sec:gpu_block_size]{gpu\_block\_size} \\ \hline
-  \hyperref[sec:qeq_fsai]{qeq\_fsai} & \hyperref[sec:fsai_rcut]{fsai\_rcut} & \hyperref[sec:fsai_k]{fsai\_k} \\ \hline
-  \hyperref[sec:fsai_every]{fsai\_every} & \hyperref[sec:reaxff_smooth]{reaxff\_smooth} & \hyperref[sec:gpu_exchange_auto]{gpu\_exchange\_auto} \\ \hline
+  \hyperref[sec:bond_info]{bond\_info} & \hyperref[sec:angle_info]{angle\_info} & \hyperref[sec:ereaxff_kw]{ereaxff} \\ \hline
+  \hyperref[sec:gpus_per_node]{gpus\_per\_node} & & \\ \hline
 \end{tabular}
 \end{center}
 
@@ -321,31 +326,21 @@ file is written.
 
 Defaults: 1 (binary), 0 (no restart files)
 
-\subsubsection{tabulate\_long\_range}
-\label{sec:tabulate_long_range}
+\subsubsection{random\_vel}
+\label{sec:random_vel}
 
 \begin{verbatim}
-  tabulate_long_range    10000
+  random_vel     1
 \end{verbatim}
-When set to $m$ (must be a positive integer), {\tt tabulate\_long\_range} 
-option turns on the tabulation optimization for computing electrostatics and 
-van der Waals interactions. The range [0, cutoff] is sampled at $m$ equally 
-spaced points; energy and forces due to long range interactions between each 
-atom type in the system are computed at each of these sample points and 
-are stored in a table. Then for each interval, coefficients of a fitted
-cubic spline interpolation function are computed. During the simulation 
-while computing the long range interactions between any two atoms, 
-the appropriate interpolation function is located and energy and forces 
-between the atom pair is approximated by means of cubic spline interpolation.
-This method gives significant speed-up compared to computing everything from 
-scratch each time and with only 10000 sample points it is able to provide 
-results with an accuracy at machine precision level.
+With {\tt random\_vel 1} the atoms start with random velocities for the temperature
+{\tt temp\_init}; with 0 they start with the velocities of the restart file, or at rest
+if the geometry file is not a restart file. A run from a geometry file without
+velocities with {\tt temp\_init} above 0.1~K needs {\tt random\_vel 1}, and a run with
+{\tt random\_vel 1} needs {\tt temp\_init} above 0.1~K; otherwise it stops at the start
+with a message.
 
-Note: in the distributed-memory code (MPI and GPU builds) this option is
-currently ignored with a warning and the long range interactions are computed
-directly, because the table gave wrong energies in tests.
+Default: 0
 
-Default: 0 (no tabulation)
 
 \subsubsection{energy\_update\_freq}
 \label{sec:energy_update_freq}
@@ -468,14 +463,14 @@ Option 2 is a different model for force fields fitted to canonical ReaxFF.
 The smooth lone pair count steps at even values of $\Delta_e$, so an oxygen
 with two bonds ($\Delta_e \approx -4$) has 1.5 lone pairs instead of 2, and
 with the $SBO2$ switch the O--N--O equilibrium angle of a nitrate N moves from
-about 121 to 155--159 degrees: the PETN potential energy rises by 4~kcal/mol per
-atom, and a 300~K PETN state heats to over 1,000~K within a few fs. The torsion
+about 121 to 155--159 degrees (force field {\tt ffield.petn}). For the PETN crystal of
+{\tt data/benchmarks/petn} the potential energy rises by 4.1~kcal/mol per atom, and
+the 300~K state heats to 530~K within 20~fs. The torsion
 barriers shrink by $(\sin\theta_{ijk} \sin\theta_{jkl})^2$. Use option 2 only
 with a force field fitted with these functions and a start state equilibrated
 with option 2; the program prints a warning at startup. The formulas follow
 Fig.~1 of the 2020 paper and Furman's Fortran code (some printed equations of
-the paper contain misprints). The GPU programs support options 1 and 2 in the
-default build only (see {\tt reax\_types.h}).
+the paper contain misprints).
 
 Default: 0
 
@@ -483,13 +478,10 @@ Default: 0
 \label{sec:reneighbor}
 \subsubsection{vlist\_buffer}
 \label{sec:vlist_buffer}
-\subsubsection{reneighbor\_disp}
-\label{sec:reneighbor_disp}
 
 \begin{verbatim}
   reneighbor        20
   vlist_buffer      2.0
-  reneighbor_disp   1
 \end{verbatim}
 PuReMD keeps neighbor lists that stay valid for a number of steps (Verlet
 lists). {\tt vlist\_buffer} is the distance in~\AA\ that is added to the cutoff of
@@ -500,14 +492,13 @@ The GPU programs build the lists again as soon as an atom has moved more than ha
 of {\tt vlist\_buffer} since the last build, and do not use {\tt reneighbor}. In
 NPT runs the bound is half of what is left of the buffer after the change of the box
 lengths since the last build: the lists are built again when twice the displacement of
-an atom plus the change of the box lengths reaches {\tt vlist\_buffer}. With {\tt reneighbor\_disp 0} they build the lists every
-{\tt reneighbor} steps instead.
+an atom plus the change of the box lengths reaches {\tt vlist\_buffer}. (Appendix~\ref{sec:reneighbor_disp}).
 The CPU programs do not check the movement of the atoms: choose {\tt reneighbor} and
 {\tt vlist\_buffer} such that no atom moves more than half of the buffer between two
 builds.
 
-Defaults: 1 (every step), 2.5 (shared-memory code) or 0.0 (distributed-memory code),
-1. Set {\tt vlist\_buffer} for runs with the distributed-memory code; 2.0 is the
+Defaults: 1 (every step), 2.5 (shared-memory code) or 0.0 (distributed-memory code).
+Set {\tt vlist\_buffer} for runs with the distributed-memory code; 2.0 is the
 value of the benchmark systems.
 
 \subsubsection{charge\_method}
@@ -520,182 +511,69 @@ value of the benchmark systems.
 \label{sec:cm_solver_type}
 \subsubsection{cm\_solver\_max\_iters}
 \label{sec:cm_solver_max_iters}
-\subsubsection{cm\_solver\_restart}
-\label{sec:cm_solver_restart}
 \subsubsection{cm\_solver\_q\_err}
 \label{sec:cm_solver_q_err}
-\subsubsection{cm\_domain\_sparsity}
-\label{sec:cm_domain_sparsity}
-\subsubsection{cm\_init\_guess\_extrap1}
-\label{sec:cm_init_guess_extrap1}
-\subsubsection{cm\_init\_guess\_extrap2}
-\label{sec:cm_init_guess_extrap2}
-\subsubsection{cm\_solver\_pre\_comp\_type}
-\label{sec:cm_solver_pre_comp_type}
-\subsubsection{cm\_solver\_pre\_comp\_sweeps}
-\label{sec:cm_solver_pre_comp_sweeps}
-\subsubsection{cm\_solver\_pre\_comp\_refactor}
-\label{sec:cm_solver_pre_comp_refactor}
-\subsubsection{cm\_solver\_pre\_comp\_droptol}
-\label{sec:cm_solver_pre_comp_droptol}
-\subsubsection{cm\_solver\_pre\_comp\_sai\_thres}
-\label{sec:cm_solver_pre_comp_sai_thres}
-\subsubsection{cm\_solver\_pre\_app\_type}
-\label{sec:cm_solver_pre_app_type}
-\subsubsection{cm\_solver\_pre\_app\_jacobi\_iters}
-\label{sec:cm_solver_pre_app_jacobi_iters}
 
 \begin{verbatim}
-  charge_method                     0
-  charge_freq                       1
-  cm_q_net                          0.0
-  cm_solver_type                    2
-  cm_solver_max_iters               1000
-  cm_solver_restart                 100
-  cm_solver_q_err                   3e-7
-  cm_domain_sparsity                1.0
-  cm_init_guess_extrap1             3
-  cm_init_guess_extrap2             2
-  cm_solver_pre_comp_type           1
-  cm_solver_pre_comp_refactor       1000
-  cm_solver_pre_comp_droptol        0.0
-  cm_solver_pre_comp_sweeps         3
-  cm_solver_pre_app_type            0
-  cm_solver_pre_app_jacobi_iters    50
+  charge_method          0
+  charge_freq            1
+  cm_q_net               0.0
+  cm_solver_type         2
+  cm_solver_max_iters    1000
+  cm_solver_q_err        3e-7
 \end{verbatim}
-PuReMD uses one of several charge methods for dynamically
-determining atomic charges. Each of them solves linear systems with
-an iterative solver and an optional preconditioner.
+PuReMD determines the atomic charges at every step by solving linear systems with an
+iterative solver and a preconditioner.
 
-{\tt charge\_method} controls which charge method is used.
-The options are charge equilibration
-(0), electronegativity equalization (1), or atom-condensed Kohn-Sham
-approximated to second order (2).
-
-{\tt cm\_q\_net} controls the net system charge.
+{\tt charge\_method} selects the charge method: charge equilibration (QEq, 0),
+electronegativity equalization (EE, 1), atom-condensed Kohn-Sham approximated to second
+order (ACKS2, 2), or fixed charges (3, the charges of the geometry file, see
+Section~\ref{sec:fixed_charges}). The programs offer:
+\begin{center}
+\begin{tabular}{|l|l|} \hline
+  Program & {\tt charge\_method} \\ \hline
+  {\tt puremd}, {\tt puremd-openmp} & 0, 1, 2, 3 \\ \hline
+  {\tt puremd-mpi} & 0 \\ \hline
+  {\tt puremd-mpi-cuda}, {\tt puremd-mpi-hip} & 0, 2, 3 \\ \hline
+\end{tabular}
+\end{center}
+A run with another choice stops at the start with a message.
 
 {\tt charge\_freq} is the number of steps between two computations of the
 charges. The default, every step, is recommended: with larger values the
 energies and forces can fluctuate strongly.
 
-{\tt cm\_solver\_type} controls which linear solver is used. Options
-are GMRES with restarts (0), GMRES with Householder transformations (1),
-conjugate gradient (2), steepest descent (3), BiCGStab (4), pipelined
-conjugate gradient (5), and pipelined conjugate residual (6).
-With ACKS2, option 2 is conjugate gradient on the charges with the potentials
-eliminated, in the shared-memory and in the GPU programs, and the fastest choice
-(Section~\ref{sec:gpu_acks2}); before version 3.7, the shared-memory code ran
-conjugate gradient on the whole ACKS2 matrix there, which is indefinite.
+{\tt cm\_q\_net} is the net charge of the system. The shared-memory programs and
+ACKS2 in the GPU programs use it; with QEq the distributed-memory programs keep the net
+charge at 0 and ignore {\tt cm\_q\_net} with a warning.
 
-{\tt cm\_solver\_max\_iters} controls the maximum number of iterations
-the solver is allowed to perform in order to achieve convergence of
-the solution to within the required tolerance.
+{\tt cm\_solver\_type} selects the linear solver: GMRES with restarts (0), GMRES with
+Householder transformations (1), conjugate gradient (2), steepest descent (3),
+BiCGStab (4), pipelined conjugate gradient (5), and pipelined conjugate residual (6).
+The shared-memory code has the solvers 0 to 4, the distributed-memory code the solvers
+2 to 6, and ACKS2 in the GPU programs the solvers 2, 0, 1 (the same GMRES) and 4.
+Conjugate gradient (2) is the best choice for QEq and ACKS2 in all programs: with ACKS2
+it eliminates the potentials and solves for the charges only
+(Appendix~\ref{sec:gpu_acks2}).
 
-{\tt cm\_solver\_restart} controls the maximum number of inner iterations
-that GMRES-based solvers are allowed before performing a restart.
+{\tt cm\_solver\_max\_iters} is the largest number of iterations of the solver in one
+solve (for GMRES, the number of restart cycles).
 
-{\tt cm\_solver\_q\_err} sets the solution tolerance for the solver.
-A smaller value gives better energy conservation and needs more iterations.
-With {\tt reaxff\_smooth 1}, $10^{-8}$ removes the drift that comes from the
-solver (Section~\ref{sec:reaxff_smooth}).
+{\tt cm\_solver\_q\_err} is the tolerance of the solver: it stops when the norm of the
+residual is below {\tt cm\_solver\_q\_err} times the norm of the right-hand side. A
+smaller value gives better energy conservation and needs more iterations. With
+{\tt reaxff\_smooth 1}, $10^{-8}$ removes the drift that comes from the solver
+(Section~\ref{sec:reaxff_smooth}). ACKS2 needs about $10^{-8}$
+(Appendix~\ref{sec:gpu_acks2}).
 
-{\tt cm\_domain\_sparsity} sets the sparsification ratio of the charge matrix
-used to compute the preconditioner. Specifically, an additional distance-based
-cutoff is applied to compute elements of the (sparsified) charge matrix, and
-this matrix is in turn used to compute a preconditioner. The value of this
-parameter is multiplied by the current neighbor cutoff value to obtain the new
-cutoff; hence, a value between 0.0 and 1.0 is expected, and 1.0 means no
-sparsification.
+Defaults: 0, 1, 0.0; 0 (GMRES) in the shared-memory code and 2 (conjugate gradient) in
+the distributed-memory code; 100 and 1000; $10^{-6}$ and $3 \times 10^{-7}$.
 
-{\tt cm\_init\_guess\_extrap1} and {\tt cm\_init\_guess\_extrap2} set the order of
-the extrapolation from previous steps that gives the solver its initial guess,
-for the first and for the second linear system of the charge method.
+The preconditioner, the initial guess and the other parameters of the solvers are
+described in Appendix~\ref{sec:cm_advanced}. Their defaults suit most runs; the GPU
+programs use a factorized sparse approximate inverse as preconditioner of QEq, which
+needs far fewer iterations than the diagonal one.
 
-{\tt cm\_solver\_pre\_comp\_type} sets the type of preconditioner to be
-computed. Options are none (0), Jacobi/diagonal inverse (1), incomplete
-Cholesky with dual thresholding (2), incomplete LU with thresholding (3),
-incomplete LU with thresholding and pivoting (4), incomplete LU computed in an
-iterative fashion (5), and sparse approximate inverse (6).
-
-For ACKS2, the Jacobi preconditioner (1) divides the rows of the charges by the
-diagonal entries $H_{ii}$ of the charge matrix and the rows of the potentials by
-$X_{ii} - 1/H_{ii}$, the diagonal of the Schur complement $X - H^{-1}$ with $H^{-1}$
-replaced by its diagonal; the two rows of the Lagrange multipliers are left as they
-are. $X_{ii}$ is negative, so this turns the rows of the potentials around, and the
-eigenvalues of the preconditioned matrix lie on one side of zero, which GMRES needs:
-for water (6,540 atoms, $10^{-8}$) GMRES(50) needs 378 iterations from a zero guess
-instead of 4,624 with the rows of the charges scaled only and 7,147 with no scaling,
-and about 100 per step in a run. This is the Jacobi preconditioner of
-O'Hearn, Alperen and Aktulga (SIAM J. Sci. Comput. 42 (2020) C1), made safe for an
-atom without entries in $X$. Before version 3.7, the shared-memory code left the rows
-of the potentials unscaled (since September 2022), and from version 2.0 on (September
-2025) it scaled no row at all, because the rows of the charges read padding of the
-matrix instead of the diagonal. Conjugate gradient with the potentials eliminated
-({\tt cm\_solver\_type 2}), the fastest solver for ACKS2, uses no preconditioner of
-this list (Section~\ref{sec:gpu_acks2}).
-
-{\tt cm\_solver\_pre\_comp\_refactor} sets the number of simulation steps
-after which to recompute the preconditioner.
-
-{\tt cm\_solver\_pre\_comp\_droptol} sets the dropping tolerance for
-computing incomplete Cholesky or LU preconditioners.
-
-{\tt cm\_solver\_pre\_comp\_sai\_thres} sets the part of the charge matrix that gives
-the sparsity pattern of the sparse approximate inverse.
-
-{\tt cm\_solver\_pre\_comp\_sweeps} sets the number of sweeps (iterations)
-to perform when computing incomplete LU iteratively.
-
-{\tt cm\_solver\_pre\_app\_type} determines the type of method used
-to apply the preconditioner in the case of two-sided preconditioning
-(incomplete Cholesky and LU). Specifically, the application of the
-approximate triangular factors requires solving triangular linear systems,
-and this parameter controls how this is performed. Options are serial solve
-forward/backward substitution (0), solve via level scheduling (1), solve
-via graph coloring (2), or approximate solve via Jacobi iteration (3).
-
-{\tt cm\_solver\_pre\_app\_jacobi\_iters} controls how many iterations
-are performed for each approximate triangular solve via Jacobi iteration.
-
-The defaults of the two codes differ:
-\begin{center}
-\begin{tabular}{|l|c|c|} \hline
-  Parameter & Shared memory & Distributed memory \\ \hline
-  {\tt charge\_method} & 0 (QEq) & 0 (QEq) \\ \hline
-  {\tt charge\_freq} & 1 & 1 \\ \hline
-  {\tt cm\_q\_net} & 0.0 & 0.0 \\ \hline
-  {\tt cm\_solver\_type} & 0 (GMRES) & 2 (CG) \\ \hline
-  {\tt cm\_solver\_max\_iters} & 100 & 1000 \\ \hline
-  {\tt cm\_solver\_restart} & 50 & 100 \\ \hline
-  {\tt cm\_solver\_q\_err} & 1e-6 & 3e-7 \\ \hline
-  {\tt cm\_domain\_sparsity} & 1.0 & 1.0 \\ \hline
-  {\tt cm\_init\_guess\_extrap1}, {\tt 2} & 3, 2 & 3, 2 \\ \hline
-  {\tt cm\_solver\_pre\_comp\_type} & 1 (Jacobi) & 1 (Jacobi) \\ \hline
-  {\tt cm\_solver\_pre\_comp\_refactor} & 1 & 1 \\ \hline
-  {\tt cm\_solver\_pre\_comp\_droptol} & 0.01 & 0.01 \\ \hline
-  {\tt cm\_solver\_pre\_comp\_sweeps} & 3 & 3 \\ \hline
-  {\tt cm\_solver\_pre\_comp\_sai\_thres} & 0.1 & none (set it) \\ \hline
-  {\tt cm\_solver\_pre\_app\_type} & 0 & 0 \\ \hline
-  {\tt cm\_solver\_pre\_app\_jacobi\_iters} & 50 & 50 \\ \hline
-\end{tabular}
-\end{center}
-
-Notes:
-\begin{enumerate}
-  \item The shared-memory code has the solvers 0 to 4 and all preconditioners;
-    with ACKS2, solver 2 eliminates the potentials and uses no preconditioner.
-  \item The distributed-memory code has the solvers 2 to 6 and the
-    preconditioners 0, 1 and 6. Another choice stops the run with a message.
-  \item The GPU programs have charge equilibration (0) and, since version 3.7,
-    ACKS2 (2) with the solvers 2 (conjugate gradient with the potentials eliminated),
-    0, 1 (the same GMRES) and 4 and the preconditioners 0 and 1
-    (Section~\ref{sec:gpu_acks2}). {\tt puremd-mpi} has charge
-    equilibration only and stops at the start with another charge method; EE and
-    ACKS2 run in the shared-memory programs.
-  \item In the GPU programs, option 1 of {\tt cm\_solver\_pre\_comp\_type} uses a
-    stronger preconditioner instead of the diagonal one by default, see
-    {\tt qeq\_fsai} in Section~\ref{sec:gpu}.
-\end{enumerate}
 
 \subsubsection{temp\_init}
 \label{sec:temp_init}
@@ -796,24 +674,18 @@ Default of {\tt pressure}: 0.000101325
 
 \subsubsection{write\_freq}
 \label{sec:write_freq}
-\subsubsection{traj\_method}
-\label{sec:traj_method}
 
 \begin{verbatim}
   write_freq     100
-  traj_method    0
 \end{verbatim}
-Trajectory of the simulation will be output to the trajectory file 
-(which will automatically be named as {\tt simulation\_name.trj}) at 
-every {\tt write\_freq} steps. For making analysis easier, the trajectory 
-file is written as an ASCII file.
+Trajectory of the simulation will be output to the trajectory file
+(which will automatically be named as {\tt simulation\_name.trj}) at
+every {\tt write\_freq} steps. For making analysis easier, the trajectory
+file is written as an ASCII file. In the distributed-memory code the first MPI rank
+collects the data of all ranks and writes the file.
 
-In the distributed-memory code, the first MPI rank collects the trajectory data and
-writes the file ({\tt traj\_method 0}). Option 1, writing with MPI I/O, is not
-available at present: the run prints a warning and uses option 0. The shared-memory
-code does not use {\tt traj\_method}.
+Default: 0 (no trajectory file)
 
-Defaults: 0 (no trajectory file), 0
 
 \subsubsection{traj\_title}
 \label{sec:traj_title}
@@ -889,55 +761,72 @@ frameN angle info
 Defaults: default\_title, 0, 0, 0, 0, 0 (all off)
 
 
-\section{Keywords of the Shared-Memory Code}
-\label{sec:shared_extras}
+\section{eReaxFF and Fixed Charges}
+\label{sec:ereaxff}
 
-The molecular analysis of this section is available in {\tt puremd} and
-{\tt puremd-openmp} only; the distributed-memory programs ignore {\tt molec\_anal},
-{\tt freq\_molec\_anal} and {\tt ignore} with a warning. {\tt bond\_graph\_cutoff} also selects the bonds
-that the distributed-memory code writes to trajectory files.
-
-\subsection{molec\_anal}
-\label{sec:molec_anal}
-\subsection{freq\_molec\_anal}
-\label{sec:freq_molec_anal}
-\subsection{bond\_graph\_cutoff}
-\label{sec:bond_graph_cutoff}
-\subsection{ignore}
-\label{sec:ignore}
+\subsection{ereaxff}
+\label{sec:ereaxff_kw}
 
 \begin{verbatim}
-  molec_anal          1
-  freq_molec_anal     1
-  bond_graph_cutoff   0.3
-  ignore              2  0 3
+  ereaxff               1
+  charge_method         2
+  cm_solver_type        2
+  cm_solver_q_err       1e-8
 \end{verbatim}
-Since ReaxFF is a reactive force field, during the simulation molecules 
-present in the system will change. These changes can  be traced by turning 
-the {\tt molec\_anal} option on by setting it to a non-zero integer. 
-Molecules are determined based on the {\tt bond\_graph\_cutoff} parameter: 
-bond orders less than this threshold are not counted as a physical
-bond and do not contribute to molecular structures, all others do. 
-{\tt ignore} allows one to ignore the bondings of specific atom types. 
-The first number after {\tt ignore} denotes how many atom types will be 
-listed and the following numbers (which correspond to the order of 
-elements in the force field file) denote the atom types to be ignored 
-in molecular analysis. The analysis is done every {\tt freq\_molec\_anal} steps and
-written to a file with the extension \textbf{.mol}.
+eReaxFF~\cite{ref:ereaxff} adds explicit electrons and holes to ReaxFF. With
+{\tt ereaxff 1}, particles of the element {\tt El} of the force field are electrons
+(charge $-1$) and particles of the element {\tt Ho} are holes (charge $+1$). An electron
+or a hole changes the valency and the number of valence electrons of the atoms near it,
+and interacts with the charges of the atoms and of the other electrons and holes. The
+{\tt .pot} file then has a column {\tt eelec} with the energy of these terms.
 
-Defaults: 0 (no analysis), 0, 0.3, none ignored
+\begin{itemize}
+  \item Programs: {\tt puremd}, {\tt puremd-openmp}, {\tt puremd-mpi-cuda} and
+    {\tt puremd-mpi-hip}. {\tt puremd-mpi} stops at the start with a message.
+  \item Force field: the elements {\tt El} (and {\tt Ho} for holes), and the electron
+    taper radius as general parameter 38 (positive and not above the upper taper radius
+    of the nonbonded interactions). The parameters of the electrons are read from places
+    of the atom and bond blocks that ReaxFF does not use: in the atom block the fifth
+    value of the second line, the third and eighth values of the third line and the
+    third value of the fourth line; in the bond block the eighth value of the second
+    line.
+  \item Elements: the charge of the core and the change of the valency caused by an
+    electron or a hole are known for H, Li, B, C, N, O, F, Al, P, Ag, and the pseudo
+    elements Os, Lv, Av and X ({\tt src/common/include/ereaxff\_elements.h}). A system with
+    another element stops at the start with a message; add the element to that table.
+  \item {\tt reaxff\_smooth}: 0 or 1.
+  \item Charges: the charges of electrons and holes are constant, so a system with
+    electrons or holes needs ACKS2 ({\tt charge\_method 2}) or fixed charges
+    ({\tt charge\_method 3}). A system without electrons and holes runs with
+    {\tt ereaxff 1} and any charge method.
+\end{itemize}
 
+With ACKS2 the charges are divided into groups whose total charge is constant: every
+electron and every hole by itself, the atoms of each {\tt MOLCHARGE} line of the
+geometry file (Section~\ref{sec:puremd_bgf}), and all other atoms, which hold the rest
+of the net charge {\tt cm\_q\_net}. The GPU programs solve such a system with conjugate
+gradient only ({\tt cm\_solver\_type 2}). With eReaxFF and ACKS2 the default of
+{\tt cm\_init\_guess\_extrap1} is 4 (Appendix~\ref{sec:cm_advanced}).
 
-\section{Settings of the GPU Programs}
-\label{sec:gpu}
+\subsection{Fixed charges}
+\label{sec:fixed_charges}
 
-The defaults of this section are meant to be fast for all systems, and most runs do
-not need to change them. Every setting gives the same results within the tolerance
-of the charge solver and the rounding of parallel sums.
+With {\tt charge\_method 3} the charges are not computed: each atom keeps the charge of
+the geometry file (the charge column of a PDB or BGF file, or the charge of a restart
+file). The atoms of a {\tt MOLCHARGE} line share the charge of the line equally, and an
+electron or a hole without a charge in the file gets $-1$ or $+1$. The polarization
+energy is not computed. The run prints a warning if all charges are zero.
+Programs: {\tt puremd}, {\tt puremd-openmp} and the GPU programs.
 
-\subsection{GPUs and MPI Ranks}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Running the GPU Programs}
+\label{sec:gpu_run}
 
-Start one MPI rank per GPU. Each rank then uses one GPU.
+Start one MPI rank per GPU. Each rank then uses one GPU, and
+{\tt proc\_by\_dim} (or the choice of PuReMD) divides the box among the ranks.
+Most runs need no other setting; Appendix~\ref{sec:gpu} describes the tuning
+settings, which give the same results within the tolerance of the charge solver and
+the rounding of parallel sums.
 
 \subsubsection{gpus\_per\_node}
 \label{sec:gpus_per_node}
@@ -949,194 +838,9 @@ Number of GPUs on each node that the ranks may use.
 
 Default: 0 (all GPUs that the process sees)
 
-\subsubsection{gpu\_streams}
-\label{sec:gpu_streams}
-\subsubsection{gpu\_block\_size}
-\label{sec:gpu_block_size}
-
-\begin{verbatim}
-  gpu_streams       6
-  gpu_block_size    256
-\end{verbatim}
-Number of GPU streams (1 to 6) on which a rank runs parts of a step at the same time,
-and number of GPU threads in a block.
-
-Defaults: 6, 256
-
-\subsection{Charge Solver}
-
-\subsubsection{qeq\_fsai}
-\label{sec:qeq_fsai}
-\subsubsection{fsai\_rcut}
-\label{sec:fsai_rcut}
-\subsubsection{fsai\_k}
-\label{sec:fsai_k}
-\subsubsection{fsai\_every}
-\label{sec:fsai_every}
-
-\begin{verbatim}
-  qeq_fsai     1
-  fsai_rcut    4.5
-  fsai_k       32
-  fsai_every   0
-\end{verbatim}
-With {\tt cm\_solver\_pre\_comp\_type 1}, the GPU programs use a factorized sparse
-approximate inverse (FSAI) as preconditioner of the charge solver. It needs far fewer
-iterations than the diagonal preconditioner. {\tt qeq\_fsai 0} turns it off and uses
-the diagonal one. {\tt fsai\_rcut} is the radius in~\AA\ of its sparsity pattern,
-{\tt fsai\_k} the largest number of entries in a row (2 to 32). It is computed
-again when the neighbor lists are built, and also every {\tt fsai\_every} steps if
-that is positive.
-
-Defaults: 1, 4.5, 32, 0
-
-\subsubsection{ACKS2 on GPUs}
-\label{sec:gpu_acks2}
-
-\begin{verbatim}
-  charge_method            2
-  cm_solver_type           2
-  cm_solver_max_iters      200
-  cm_solver_q_err          1e-8
-  cm_init_guess_extrap1    3
-\end{verbatim}
-Since version 3.7 the GPU programs compute ACKS2 charges ({\tt charge\_method 2}), on
-one and on several GPUs. The force field needs the ACKS2 parameters: the bond softness
-(general parameter 35) and the bond softness radius of each element (third line of the
-atom block, seventh value), as in {\tt data/benchmarks/water/ffield\_acks2.water}. The
-linear system has $2N+2$ unknowns: the charges, the potentials of the kinetic energy
-term, and two Lagrange multipliers.
-
-The best solver is conjugate gradient with the potentials eliminated
-({\tt cm\_solver\_type 2}, the default of the GPU programs); the shared-memory programs
-have it too. The block of the linear system that couples the charges and the potentials
-is the identity, so the rows of the charges give the potentials,
-$u = -(\chi + Hq) - \lambda$, with the multiplier $\lambda$ from the condition that the
-potentials sum to zero; the other multiplier is zero. The charges then solve
-$(I - XH)\,q = q_{\rm net}/N + X\chi$, where $H$ is the charge matrix of QEq and $X$
-holds the bond softness. This matrix is symmetric and positive definite in the inner
-product of $H$, with eigenvalues between 1 and about 75 for water, so conjugate gradient
-with $H$ as the preconditioner converges fast. Each iteration takes one product with $H$
-and one with $X$ (about 10 entries per row, against more than 400 in $H$ for water) and
-no other preconditioner, so {\tt cm\_solver\_pre\_comp\_type} has no effect on it. It
-stops when the residual of the whole linear system is below {\tt cm\_solver\_q\_err}
-times the norm of the right-hand side; {\tt cm\_solver\_max\_iters} is the number of
-iterations, and the solver column of the {\tt .log} file counts the products with $H$.
-Water with 6,540 atoms at $10^{-8}$ needs 47 products from a zero guess and 19 per step
-in a run, where GMRES with the Jacobi preconditioner needs 382 and 104 products with the
-whole matrix. Water with 78,480 atoms at $10^{-8}$ (steps 10 to 100 of
-{\tt water\_78480\_acks2.control}) on A100 GPUs, in ms per step, with the time of the
-charge solver in parentheses:
-\begin{center}
-\begin{tabular}{|l|c|c|c|} \hline
-  Charges, solver & Iterations per step & 1 GPU & 4 GPUs \\ \hline
-  ACKS2, conjugate gradient, potentials eliminated & 19.3 & 13.7 (8.2) & 8.0 (5.8) \\ \hline
-  ACKS2, GMRES, Jacobi & 136.5 & 68.9 (63.3) & 37.1 (35.1) \\ \hline
-  QEq, conjugate gradient, FSAI & 3.9 & 8.9 (2.8) & 4.3 (2.2) \\ \hline
-\end{tabular}
-\end{center}
-One iteration of QEq solves its two systems together. At $3\times10^{-7}$, the default
-tolerance of the GPU programs, conjugate gradient needs 12 iterations per step and one
-GPU 11.3~ms per step, 1.3 times as long as QEq; the total energy of the 100 steps stays
-within 0.01~kcal/mol of the run at $10^{-8}$.
-
-GMRES with left preconditioning ({\tt cm\_solver\_type} 0 or 1) and BiCGStab (4) solve
-the whole system. For GMRES, {\tt cm\_solver\_restart} is the length of a cycle (at most
-400) and {\tt cm\_solver\_max\_iters} the number of cycles, as in the shared-memory
-code; for BiCGStab, {\tt cm\_solver\_max\_iters} is the number of iterations (two
-products with the matrix each); BiCGStab takes 1.5 to 1.6 times as long as GMRES. Both stop
-when the preconditioned residual is below {\tt cm\_solver\_q\_err} times the norm of the
-right-hand side, and the solver column of the {\tt .log} file counts the products with
-the matrix. Their preconditioner is none (0) or Jacobi (1), as described with
-{\tt cm\_solver\_pre\_comp\_type}; the GPU programs stop at the start with another
-choice, whatever the solver. The FSAI preconditioner of QEq is not used for ACKS2.
-
-The initial guess is extrapolated from the solutions of the last steps;
-{\tt cm\_init\_guess\_extrap1} sets the order (at most 3 in the GPU programs), and
-conjugate gradient takes the charges of the guess only. The order is limited by the
-solutions that the run has so far: a zero guess at the first step, then the last
-solution, a linear and a quadratic extrapolation (since version 3.7, also in the
-shared-memory code). Before, the zeros in the history made the guesses of steps 1 to 3
-worse than none: for water with 6,540 atoms, GMRES needed 435, 436 and 383 products
-there against 382 from a zero guess, and now needs 124, 143 and 73. {\tt cm\_q\_net}
-sets the net charge.
-
-Conjugate gradient keeps seven vectors of 8 bytes for each atom of a rank, ghost atoms
-included; GMRES keeps {\tt cm\_solver\_restart}${}+1$ vectors of 16 bytes (with a cycle
-of 50, 64 MB per 78,480 atoms), and BiCGStab 6. On one A100, water with 78,480 atoms
-takes 4,509 MiB with conjugate gradient, 4,653 MiB with GMRES(50) and 4,529 MiB with QEq.
-
-Test inputs: {\tt data/benchmarks/water/water\_6540\_acks2.control} and
-{\tt water\_78480\_acks2.control} (conjugate gradient, $10^{-8}$); the same files run in
-{\tt puremd}, which gives the reference.
-
-\subsection{Lists and Precision}
-\label{sec:gpu_lists}
-
-\begin{verbatim}
-  bond_cand        1
-  bond_cand_skin   0.5
-  vdw_cand         1
-  hbond_cand       1
-  dist_otf         1
-  nonb_single      0
-  cm_single        0
-\end{verbatim}
-The first five keep shorter lists of the pairs that can form bonds, nonbonded
-pairs and hydrogen bonds between two builds of the neighbor lists, and compute
-distances where they are needed instead of storing them; 0 turns each of them off.
-With {\tt dist\_otf 1} the far neighbor list on GPUs stores 4~bytes per pair (the
-neighbor); with 0 it also stores the distance and the distance vector, 32~bytes more per
-pair (about 3~GB more for the 78,480-atom water benchmark on one GPU).
-{\tt bond\_cand\_skin} is the buffer of the bond list in~\AA.
-{\tt nonb\_single 1} evaluates the expensive functions of the nonbonded interactions in
-single precision, and {\tt cm\_single 1} reads the charge matrix in single precision
-in the solver. All sums stay in double precision. The values shown are the defaults.
-
-\subsection{Exchange between GPUs}
-
-With more than one rank, atoms and solver vectors near the subdomain boundaries are
-exchanged between the GPUs. PuReMD chooses the way at the start of the run. Device
-memory is passed to MPI only if the MPI library reports that it accepts device memory
-and a test message arrives intact; otherwise the data goes through host memory. If the
-GPU shares its memory with the host (for example AMD MI300A), the ranks of a node
-exchange data through shared memory.
-
-\subsubsection{gpu\_exchange\_auto}
-\label{sec:gpu_exchange_auto}
-
-\begin{verbatim}
-  gpu_exchange_auto   0
-\end{verbatim}
-1: the settings of the exchange (which memory is passed to MPI, direct or staged exchange,
-shared memory) are chosen by timing them during the first steps of the run, after 100
-steps of warm-up, and checked again every 20,000 steps. 0 (default): they are chosen from
-what MPI and the GPU report, as described above. Every setting gives the same results; 1
-is useful on a new machine or MPI library. It has an effect only with more than one rank.
-The environment variable {\tt PUREMD\_MGPU\_AUTO}, if set, takes precedence.
-
-Default: 0
-
-The choice can also be changed with environment variables. They must be passed to all ranks
-(with Open MPI: {\tt mpirun -x NAME=value}).
-\begin{description}
-  \item[{\tt PUREMD\_HALO\_CUDA\_AWARE}] What is passed to MPI: 0 host memory, 1 device
-    memory for ranks of the same node, 2 device memory for all ranks. The variable has
-    the same name in the CUDA and in the HIP program.
-  \item[{\tt PUREMD\_HALO\_DIRECT}] 1 (default): each rank exchanges with all its
-    neighbors at once; 0: one dimension after the other.
-  \item[{\tt PUREMD\_HALO\_SHM}] 1: ranks of a node exchange through shared memory
-    (default on GPUs that share their memory with the host); 0: through MPI.
-  \item[{\tt PUREMD\_MGPU\_AUTO}] 1 or 0: as {\tt gpu\_exchange\_auto} 1 or 0; if set, it
-    takes precedence over the control file.
-  \item[{\tt PUREMD\_GPU\_ASSIGN}] 1: the GPU of a rank is its number within the node,
-    modulo the number of GPUs; 0: its number in the process grid, modulo the number of
-    GPUs. If the variable is not set, the second rule is used unless it loads the GPUs
-    of the node unevenly.
-\end{description}
-
 On AMD GPUs, PuReMD sets {\tt GPU\_MAX\_HW\_QUEUES=8} unless the variable is already
 set, because its streams need separate hardware queues. Do not set it below 6.
+
 
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -1248,15 +952,6 @@ by its unique extension:
     into this file at every {\tt write\_freq} steps using the desired format 
     as explained before. Each frame is concatenated one below the other.
 
-    %\item{\textbf{.dpl}} is for dipole moment analysis:
-    %\begin{verbatim}
-    %Step   Molecule Count   Avg Dipole Moment
-    %\end{verbatim}
-    %      
-    %\item{\textbf{.drft}} is for diffusion coefficient analysis:
-    %\begin{verbatim}
-    %Step   Type     Count   Avg Squared Displacement
-    %\end{verbatim}
 \end{itemize}
 
 Apart from these, there might be some text printed to \emph{stderr} 
@@ -1272,6 +967,509 @@ analysis output.
 
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\appendix
+\section{Supplementary: Advanced Options}
+\label{sec:supplement}
+
+The keywords and variables of this appendix tune the solvers and the GPU programs, or
+belong to one code only. Their defaults suit most runs.
+
+\subsection{Charge Solver}
+\label{sec:cm_advanced}
+
+\subsubsection{cm\_solver\_restart}
+\label{sec:cm_solver_restart}
+\subsubsection{cm\_domain\_sparsity}
+\label{sec:cm_domain_sparsity}
+\subsubsection{cm\_init\_guess\_extrap1}
+\label{sec:cm_init_guess_extrap1}
+\subsubsection{cm\_init\_guess\_extrap2}
+\label{sec:cm_init_guess_extrap2}
+\subsubsection{cm\_solver\_pre\_comp\_type}
+\label{sec:cm_solver_pre_comp_type}
+\subsubsection{cm\_solver\_pre\_comp\_refactor}
+\label{sec:cm_solver_pre_comp_refactor}
+\subsubsection{cm\_solver\_pre\_comp\_sai\_thres}
+\label{sec:cm_solver_pre_comp_sai_thres}
+\subsubsection{include\_polarization\_energy}
+\label{sec:include_polarization_energy}
+
+\begin{verbatim}
+  cm_solver_restart                 100
+  cm_domain_sparsity                1.0
+  cm_init_guess_extrap1             3
+  cm_init_guess_extrap2             2
+  cm_solver_pre_comp_type           1
+  cm_solver_pre_comp_refactor       1000
+  cm_solver_pre_comp_sai_thres      0.1
+  include_polarization_energy       1
+\end{verbatim}
+
+{\tt cm\_solver\_restart} controls the maximum number of inner iterations
+that GMRES-based solvers are allowed before performing a restart.
+
+
+{\tt cm\_domain\_sparsity} sets the sparsification ratio of the charge matrix
+used to compute the preconditioner. Specifically, an additional distance-based
+cutoff is applied to compute elements of the (sparsified) charge matrix, and
+this matrix is in turn used to compute a preconditioner. The value of this
+parameter is multiplied by the current neighbor cutoff value to obtain the new
+cutoff; hence, a value between 0.0 and 1.0 is expected, and 1.0 means no
+sparsification.
+
+{\tt cm\_init\_guess\_extrap1} and {\tt cm\_init\_guess\_extrap2} set the order of
+the extrapolation from previous steps that gives the solver its initial guess,
+for the first and for the second linear system of the charge method.
+
+{\tt cm\_solver\_pre\_comp\_type} sets the type of preconditioner to be
+computed. Options are none (0), Jacobi/diagonal inverse (1), incomplete
+Cholesky with dual thresholding (2), incomplete LU with thresholding (3),
+incomplete LU with thresholding and pivoting (4), incomplete LU computed in an
+iterative fashion (5), and sparse approximate inverse (6).
+
+
+In the GPU programs, option 1 uses a factorized sparse approximate inverse instead of
+the diagonal preconditioner for QEq by default, see {\tt qeq\_fsai} in
+Appendix~\ref{sec:qeq_fsai}.
+
+For ACKS2, the Jacobi preconditioner (1) divides the rows of the charges by the
+diagonal entries $H_{ii}$ of the charge matrix and the rows of the potentials by
+$X_{ii} - 1/H_{ii}$, the diagonal of the Schur complement $X - H^{-1}$ with $H^{-1}$
+replaced by its diagonal; the two rows of the Lagrange multipliers are left as they
+are. $X_{ii}$ is negative, so this turns the rows of the potentials around, and the
+eigenvalues of the preconditioned matrix lie on one side of zero, which GMRES needs:
+for water (6,540 atoms, $10^{-8}$) GMRES(50) needs 378 iterations from a zero guess
+instead of 4,624 with the rows of the charges scaled only and 7,147 with no scaling,
+and about 100 per step in a run. This is the Jacobi preconditioner of
+O'Hearn, Alperen and Aktulga (SIAM J. Sci. Comput. 42 (2020) C1), made safe for an
+atom without entries in $X$. Before version 3.7, the shared-memory code left the rows
+of the potentials unscaled (since September 2022), and from version 2.0 on (September
+2025) it scaled no row at all, because the rows of the charges read padding of the
+matrix instead of the diagonal. Conjugate gradient with the potentials eliminated
+({\tt cm\_solver\_type 2}), the fastest solver for ACKS2, uses no preconditioner of
+this list (Section~\ref{sec:gpu_acks2}).
+
+{\tt cm\_solver\_pre\_comp\_refactor} sets the number of simulation steps
+after which to recompute the preconditioner.
+
+
+{\tt cm\_solver\_pre\_comp\_sai\_thres} sets the part of the charge matrix that gives
+the sparsity pattern of the sparse approximate inverse.
+
+
+{\tt include\_polarization\_energy 0} leaves the polarization (charge) energy out of the
+potential energy (distributed-memory programs).
+
+The defaults of the two codes differ:
+\begin{center}
+\begin{tabular}{|l|c|c|} \hline
+  Parameter & Shared memory & Distributed memory \\ \hline
+  {\tt charge\_method} & 0 (QEq) & 0 (QEq) \\ \hline
+  {\tt charge\_freq} & 1 & 1 \\ \hline
+  {\tt cm\_q\_net} & 0.0 & 0.0 \\ \hline
+  {\tt cm\_solver\_type} & 0 (GMRES) & 2 (CG) \\ \hline
+  {\tt cm\_solver\_max\_iters} & 100 & 1000 \\ \hline
+  {\tt cm\_solver\_restart} & 50 & 100 \\ \hline
+  {\tt cm\_solver\_q\_err} & 1e-6 & 3e-7 \\ \hline
+  {\tt cm\_domain\_sparsity} & 1.0 & 1.0 \\ \hline
+  {\tt cm\_init\_guess\_extrap1}, {\tt 2} & 3, 2 & 3, 2 \\ \hline
+  {\tt cm\_solver\_pre\_comp\_type} & 1 (Jacobi) & 1 (Jacobi) \\ \hline
+  {\tt cm\_solver\_pre\_comp\_refactor} & 1 & 1 \\ \hline
+  {\tt cm\_solver\_pre\_comp\_droptol} & 0.01 & 0.01 \\ \hline
+  {\tt cm\_solver\_pre\_comp\_sweeps} & 3 & 3 \\ \hline
+  {\tt cm\_solver\_pre\_comp\_sai\_thres} & 0.1 & none (set it) \\ \hline
+  {\tt cm\_solver\_pre\_app\_type} & 0 & 0 \\ \hline
+  {\tt cm\_solver\_pre\_app\_jacobi\_iters} & 50 & 50 \\ \hline
+\end{tabular}
+\end{center}
+
+The distributed-memory code has the preconditioners 0, 1 and 6; another choice stops the
+run with a message. ACKS2 in the GPU programs has the preconditioners 0 and 1. The
+GPU programs rebuild their preconditioner with the neighbor lists and ignore
+{\tt cm\_solver\_pre\_comp\_refactor} and {\tt cm\_domain\_sparsity}.
+
+\subsubsection{Keywords of the shared-memory solvers}
+\label{sec:cm_solver_pre_comp_droptol}
+\label{sec:cm_solver_pre_comp_sweeps}
+\label{sec:cm_solver_pre_app_type}
+\label{sec:cm_solver_pre_app_jacobi_iters}
+
+\begin{verbatim}
+  cm_solver_pre_comp_droptol        0.01
+  cm_solver_pre_comp_sweeps         3
+  cm_solver_pre_app_type            0
+  cm_solver_pre_app_jacobi_iters    50
+\end{verbatim}
+These parameters belong to the incomplete factorizations of the shared-memory code,
+options 2 to 5 of {\tt cm\_solver\_pre\_comp\_type}; the distributed-memory programs
+ignore them with a warning.
+
+{\tt cm\_solver\_pre\_comp\_droptol} sets the dropping tolerance for
+computing incomplete Cholesky or LU preconditioners.
+
+
+{\tt cm\_solver\_pre\_comp\_sweeps} sets the number of sweeps (iterations)
+to perform when computing incomplete LU iteratively.
+
+{\tt cm\_solver\_pre\_app\_type} determines the type of method used
+to apply the preconditioner in the case of two-sided preconditioning
+(incomplete Cholesky and LU). Specifically, the application of the
+approximate triangular factors requires solving triangular linear systems,
+and this parameter controls how this is performed. Options are serial solve
+forward/backward substitution (0), solve via level scheduling (1), solve
+via graph coloring (2), or approximate solve via Jacobi iteration (3).
+
+{\tt cm\_solver\_pre\_app\_jacobi\_iters} controls how many iterations
+are performed for each approximate triangular solve via Jacobi iteration.
+
+
+\subsection{ACKS2}
+\label{sec:gpu_acks2}
+
+\begin{verbatim}
+  charge_method            2
+  cm_solver_type           2
+  cm_solver_max_iters      200
+  cm_solver_q_err          1e-8
+  cm_init_guess_extrap1    3
+\end{verbatim}
+Since version 3.7 the GPU programs compute ACKS2 charges ({\tt charge\_method 2}), on
+one and on several GPUs. The force field needs the ACKS2 parameters: the bond softness
+(general parameter 35) and the bond softness radius of each element (third line of the
+atom block, seventh value), as in {\tt data/benchmarks/water/ffield\_acks2.water}. The
+linear system has $2N+2$ unknowns: the charges, the potentials of the kinetic energy
+term, and two Lagrange multipliers.
+
+The best solver is conjugate gradient with the potentials eliminated
+({\tt cm\_solver\_type 2}, the default of the GPU programs); the shared-memory programs
+have it too. The block of the linear system that couples the charges and the potentials
+is the identity, so the rows of the charges give the potentials,
+$u = -(\chi + Hq) - \lambda$, with the multiplier $\lambda$ from the condition that the
+potentials sum to zero; the other multiplier is zero. The charges then solve
+$(I - XH)\,q = q_{\rm net}/N + X\chi$, where $H$ is the charge matrix of QEq and $X$
+holds the bond softness. This matrix is symmetric and positive definite in the inner
+product of $H$, with eigenvalues between 1 and about 75 for water, so conjugate gradient
+with $H$ as the preconditioner converges fast. Each iteration takes one product with $H$
+and one with $X$ (about 10 entries per row, against more than 400 in $H$ for water) and
+no other preconditioner, so {\tt cm\_solver\_pre\_comp\_type} has no effect on it. It
+stops when the residual of the whole linear system is below {\tt cm\_solver\_q\_err}
+times the norm of the right-hand side; {\tt cm\_solver\_max\_iters} is the number of
+iterations, and the solver column of the {\tt .log} file counts the products with $H$.
+Water with 6,540 atoms at $10^{-8}$ needs 47 products from a zero guess and 19 per step
+in a run, where GMRES with the Jacobi preconditioner needs 382 and 104 products with the
+whole matrix. Water with 78,480 atoms at $10^{-8}$ (steps 10 to 100 of
+{\tt water\_78480\_acks2.control}) on A100 GPUs, in ms per step, with the time of the
+charge solver in parentheses:
+\begin{center}
+\begin{tabular}{|l|c|c|c|} \hline
+  Charges, solver & Iterations per step & 1 GPU & 4 GPUs \\ \hline
+  ACKS2, conjugate gradient, potentials eliminated & 19.3 & 13.7 (8.2) & 8.0 (5.8) \\ \hline
+  ACKS2, GMRES, Jacobi & 136.5 & 68.9 (63.3) & 37.1 (35.1) \\ \hline
+  QEq, conjugate gradient, FSAI & 3.9 & 8.9 (2.8) & 4.3 (2.2) \\ \hline
+\end{tabular}
+\end{center}
+One iteration of QEq solves its two systems together. At $3\times10^{-7}$, the default
+tolerance of the GPU programs, conjugate gradient needs 12 iterations per step and one
+GPU 11.3~ms per step, 1.3 times as long as QEq; the total energy of the 100 steps stays
+within 0.01~kcal/mol of the run at $10^{-8}$.
+
+GMRES with left preconditioning ({\tt cm\_solver\_type} 0 or 1) and BiCGStab (4) solve
+the whole system. For GMRES, {\tt cm\_solver\_restart} is the length of a cycle (at most
+400) and {\tt cm\_solver\_max\_iters} the number of cycles, as in the shared-memory
+code; for BiCGStab, {\tt cm\_solver\_max\_iters} is the number of iterations (two
+products with the matrix each); BiCGStab takes 1.5 to 1.6 times as long as GMRES. Both stop
+when the preconditioned residual is below {\tt cm\_solver\_q\_err} times the norm of the
+right-hand side, and the solver column of the {\tt .log} file counts the products with
+the matrix. Their preconditioner is none (0) or Jacobi (1), as described with
+{\tt cm\_solver\_pre\_comp\_type}; the GPU programs stop at the start with another
+choice, whatever the solver. The FSAI preconditioner of QEq is not used for ACKS2.
+
+The initial guess is extrapolated from the solutions of the last steps;
+{\tt cm\_init\_guess\_extrap1} sets the order (at most 3 in the GPU programs), and
+conjugate gradient takes the charges of the guess only. The order is limited by the
+solutions that the run has so far: a zero guess at the first step, then the last
+solution, a linear and a quadratic extrapolation (since version 3.7, also in the
+shared-memory code). Before, the zeros in the history made the guesses of steps 1 to 3
+worse than none: for water with 6,540 atoms, GMRES needed 435, 436 and 383 products
+there against 382 from a zero guess, and now needs 124, 143 and 73. {\tt cm\_q\_net}
+sets the net charge.
+
+Conjugate gradient keeps seven vectors of 8 bytes for each atom of a rank, ghost atoms
+included; GMRES keeps {\tt cm\_solver\_restart}${}+1$ vectors of 16 bytes (with a cycle
+of 50, 64 MB per 78,480 atoms), and BiCGStab 6. On one A100, water with 78,480 atoms
+takes 4,509 MiB with conjugate gradient, 4,653 MiB with GMRES(50) and 4,529 MiB with QEq.
+
+Test inputs: {\tt data/benchmarks/water/water\_6540\_acks2.control} and
+{\tt water\_78480\_acks2.control} (conjugate gradient, $10^{-8}$); the same files run in
+{\tt puremd}, which gives the reference.
+
+\subsection{Settings of the GPU Programs}
+\label{sec:gpu}
+
+The defaults of this section are meant to be fast for all systems, and most runs do
+not need to change them. Every setting gives the same results within the tolerance
+of the charge solver and the rounding of parallel sums. The CPU program of the
+distributed-memory code ignores them with a warning.
+
+\subsubsection{gpu\_streams}
+\label{sec:gpu_streams}
+\subsubsection{gpu\_block\_size}
+\label{sec:gpu_block_size}
+
+\begin{verbatim}
+  gpu_streams       6
+  gpu_block_size    256
+\end{verbatim}
+Number of GPU streams (1 to 6) on which a rank runs parts of a step at the same time,
+and number of GPU threads in a block.
+
+Defaults: 6, 256
+
+
+\subsubsection{qeq\_fsai}
+\label{sec:qeq_fsai}
+\subsubsection{fsai\_rcut}
+\label{sec:fsai_rcut}
+\subsubsection{fsai\_k}
+\label{sec:fsai_k}
+\subsubsection{fsai\_every}
+\label{sec:fsai_every}
+
+\begin{verbatim}
+  qeq_fsai     1
+  fsai_rcut    4.5
+  fsai_k       32
+  fsai_every   0
+\end{verbatim}
+With {\tt cm\_solver\_pre\_comp\_type 1}, the GPU programs use a factorized sparse
+approximate inverse (FSAI) as preconditioner of the charge solver. It needs far fewer
+iterations than the diagonal preconditioner. {\tt qeq\_fsai 0} turns it off and uses
+the diagonal one. {\tt fsai\_rcut} is the radius in~\AA\ of its sparsity pattern,
+{\tt fsai\_k} the largest number of entries in a row (2 to 32). It is computed
+again when the neighbor lists are built, and also every {\tt fsai\_every} steps if
+that is positive.
+
+Defaults: 1, 4.5, 32, 0
+
+\subsubsection{Lists and Precision}
+\label{sec:gpu_lists}
+
+\begin{verbatim}
+  bond_cand        1
+  bond_cand_skin   0.5
+  vdw_cand         1
+  hbond_cand       1
+  dist_otf         1
+  nonb_single      0
+  cm_single        0
+\end{verbatim}
+The first five keep shorter lists of the pairs that can form bonds, nonbonded
+pairs and hydrogen bonds between two builds of the neighbor lists, and compute
+distances where they are needed instead of storing them; 0 turns each of them off.
+With {\tt dist\_otf 1} the far neighbor list on GPUs stores 4~bytes per pair (the
+neighbor); with 0 it also stores the distance and the distance vector, 32~bytes more per
+pair (about 3~GB more for the 78,480-atom water benchmark on one GPU).
+{\tt bond\_cand\_skin} is the buffer of the bond list in~\AA.
+{\tt nonb\_single 1} evaluates the expensive functions of the nonbonded interactions in
+single precision, and {\tt cm\_single 1} reads the charge matrix in single precision
+in the solver. All sums stay in double precision. The values shown are the defaults.
+
+\subsubsection{reneighbor\_disp}
+\label{sec:reneighbor_disp}
+
+\begin{verbatim}
+  reneighbor_disp   1
+\end{verbatim}
+With {\tt reneighbor\_disp 1} the GPU programs build the neighbor lists again as soon as
+an atom has moved more than half of {\tt vlist\_buffer} since the last build
+(Section~\ref{sec:vlist_buffer}); with 0 they build them every {\tt reneighbor} steps.
+
+Default: 1
+
+\subsubsection{Exchange between GPUs}
+
+With more than one rank, atoms and solver vectors near the subdomain boundaries are
+exchanged between the GPUs. PuReMD chooses the way at the start of the run. Device
+memory is passed to MPI only if the MPI library reports that it accepts device memory
+and a test message arrives intact; otherwise the data goes through host memory. If the
+GPU shares its memory with the host (for example AMD MI300A), the ranks of a node
+exchange data through shared memory.
+
+\paragraph{gpu\_exchange\_auto}
+\label{sec:gpu_exchange_auto}
+
+\begin{verbatim}
+  gpu_exchange_auto   0
+\end{verbatim}
+1: the settings of the exchange (which memory is passed to MPI, direct or staged exchange,
+shared memory) are chosen by timing them during the first steps of the run, after 100
+steps of warm-up, and checked again every 20,000 steps. 0 (default): they are chosen from
+what MPI and the GPU report, as described above. Every setting gives the same results; 1
+is useful on a new machine or MPI library. It has an effect only with more than one rank.
+The environment variable {\tt PUREMD\_MGPU\_AUTO}, if set, takes precedence.
+
+Default: 0
+
+The choice can also be changed with environment variables. They must be passed to all ranks
+(with Open MPI: {\tt mpirun -x NAME=value}).
+\begin{description}
+  \item[{\tt PUREMD\_HALO\_CUDA\_AWARE}] What is passed to MPI: 0 host memory, 1 device
+    memory for ranks of the same node, 2 device memory for all ranks. The variable has
+    the same name in the CUDA and in the HIP program.
+  \item[{\tt PUREMD\_HALO\_DIRECT}] 1 (default): each rank exchanges with all its
+    neighbors at once; 0: one dimension after the other.
+  \item[{\tt PUREMD\_HALO\_SHM}] 1: ranks of a node exchange through shared memory
+    (default on GPUs that share their memory with the host); 0: through MPI.
+  \item[{\tt PUREMD\_MGPU\_AUTO}] 1 or 0: as {\tt gpu\_exchange\_auto} 1 or 0; if set, it
+    takes precedence over the control file.
+  \item[{\tt PUREMD\_GPU\_ASSIGN}] 1: the GPU of a rank is its number within the node,
+    modulo the number of GPUs; 0: its number in the process grid, modulo the number of
+    GPUs. If the variable is not set, the second rule is used unless it loads the GPUs
+    of the node unevenly.
+\end{description}
+
+\subsection{Distributed-Memory CPU Program}
+\label{sec:cpu_extras}
+
+\subsubsection{press\_mode}
+\label{sec:press_mode}
+
+\begin{verbatim}
+  press_mode     0
+\end{verbatim}
+Parts of the virial that {\tt puremd-mpi} sums for the pressure: 0 both the forces on
+its own atoms and the correction for the periodic images, 1 the correction only, 2 the
+forces only. The GPU programs compute the pressure from all forces at once and ignore
+it.
+
+Default: 0
+
+\subsubsection{num\_threads}
+\label{sec:num_threads}
+
+\begin{verbatim}
+  num_threads    8
+\end{verbatim}
+Number of OpenMP threads of each rank of {\tt puremd-mpi} built with OpenMP, and of
+{\tt puremd-openmp}. Without it the programs use {\tt OMP\_NUM\_THREADS}.
+
+
+\subsection{Keywords of the Shared-Memory Code}
+\label{sec:shared_extras}
+
+The molecular analysis of this section is available in {\tt puremd} and
+{\tt puremd-openmp} only; the distributed-memory programs ignore {\tt molec\_anal},
+{\tt freq\_molec\_anal} and {\tt ignore} with a warning. {\tt bond\_graph\_cutoff} also selects the bonds
+that the distributed-memory code writes to trajectory files.
+
+\subsubsection{molec\_anal}
+\label{sec:molec_anal}
+\subsubsection{freq\_molec\_anal}
+\label{sec:freq_molec_anal}
+\subsubsection{bond\_graph\_cutoff}
+\label{sec:bond_graph_cutoff}
+\subsubsection{ignore}
+\label{sec:ignore}
+
+\begin{verbatim}
+  molec_anal          1
+  freq_molec_anal     1
+  bond_graph_cutoff   0.3
+  ignore              2  0 3
+\end{verbatim}
+Since ReaxFF is a reactive force field, during the simulation molecules 
+present in the system will change. These changes can  be traced by turning 
+the {\tt molec\_anal} option on by setting it to a non-zero integer. 
+Molecules are determined based on the {\tt bond\_graph\_cutoff} parameter: 
+bond orders less than this threshold are not counted as a physical
+bond and do not contribute to molecular structures, all others do. 
+{\tt ignore} allows one to ignore the bondings of specific atom types. 
+The first number after {\tt ignore} denotes how many atom types will be 
+listed and the following numbers (which correspond to the order of 
+elements in the force field file) denote the atom types to be ignored 
+in molecular analysis. The analysis is done every {\tt freq\_molec\_anal} steps and
+written to a file with the extension \textbf{.mol}.
+
+Defaults: 0 (no analysis), 0, 0.3, none ignored
+
+
+\subsubsection{tabulate\_long\_range}
+\label{sec:tabulate_long_range}
+
+\begin{verbatim}
+  tabulate_long_range    10000
+\end{verbatim}
+When set to $m$ (must be a positive integer), {\tt tabulate\_long\_range} 
+option turns on the tabulation optimization for computing electrostatics and 
+van der Waals interactions. The range [0, cutoff] is sampled at $m$ equally 
+spaced points; energy and forces due to long range interactions between each 
+atom type in the system are computed at each of these sample points and 
+are stored in a table. Then for each interval, coefficients of a fitted
+cubic spline interpolation function are computed. During the simulation 
+while computing the long range interactions between any two atoms, 
+the appropriate interpolation function is located and energy and forces 
+between the atom pair is approximated by means of cubic spline interpolation.
+This method gives significant speed-up compared to computing everything from 
+scratch each time and with only 10000 sample points it is able to provide 
+results with an accuracy at machine precision level.
+
+
+The distributed-memory programs compute the long range interactions directly and ignore
+this option with a warning.
+
+Default: 0 (no tabulation)
+
+The shared-memory code also knows the keywords {\tt cm\_init\_guess\_type},
+{\tt cm\_init\_guess\_gd\_model} and {\tt cm\_init\_guess\_win\_size} (an initial guess
+of the charges from a trained model, when built with TensorFlow), {\tt compute\_pressure}
+(the pressure in NVE and NVT runs) and the analyses of the keywords listed in
+Appendix~\ref{sec:ignored}; see {\tt src/shared\_mem/control.c}.
+
+\subsection{Keywords that the Distributed-Memory Programs Ignore}
+\label{sec:ignored}
+
+{\sloppy The distributed-memory programs list the following parameters of the control
+file in one warning at the start and ignore them: in all of them
+{\tt periodic\_boundaries} (the box is always periodic), {\tt reposition\_atoms},
+{\tt restrict\_bonds}, {\tt restrict\_type}, {\tt molec\_anal},
+{\tt molecular\_analysis}, {\tt freq\_molec\_anal}, {\tt ignore}, {\tt dipole\_anal},
+{\tt freq\_dipole\_anal}, {\tt diffusion\_coef}, {\tt freq\_diffusion\_coef} (the
+analyses of the shared-memory code), {\tt pt\_mass}, {\tt compress},
+{\tt traj\_format}, {\tt traj\_compress}, {\tt debug\_level}, {\tt ghost\_cutoff},
+{\tt test\_forces}, {\tt tabulate\_long\_range}, {\tt cm\_q\_net} with QEq, and the
+parameters of solvers and preconditioners that this code does not have
+({\tt cm\_solver\_restart} except for ACKS2 in the GPU programs,
+{\tt cm\_solver\_pre\_comp\_droptol}, {\tt cm\_solver\_pre\_comp\_sweeps},
+{\tt cm\_solver\_pre\_app\_type}, {\tt cm\_solver\_pre\_app\_jacobi\_iters}); in the
+CPU program the settings of Appendix~\ref{sec:gpu}; in the GPU programs
+{\tt cm\_solver\_pre\_comp\_refactor}, {\tt cm\_domain\_sparsity} and
+{\tt press\_mode}.\par}
+
+{\tt traj\_method 1} (writing the trajectory with MPI I/O) was removed in version 3.8.5:
+such a run prints a warning and writes the trajectory as with {\tt traj\_method 0}, the
+default.
+
+\subsection{Environment Variables for Developers}
+\label{sec:dev_env}
+
+These variables serve tests and the study of the exchange between GPUs. They must be
+passed to all ranks.
+\begin{description}
+  \item[{\tt PUREMD\_MGPU\_AUTO\_VERBOSE}] 1: the timings of the automatic choice of the
+    exchange ({\tt gpu\_exchange\_auto 1}) are printed.
+  \item[{\tt PUREMD\_HALO\_SHM\_WAIT}] With the exchange through shared memory: 1, the
+    host waits for the neighbors; 0, a kernel waits (the default).
+  \item[{\tt PUREMD\_CG\_SHM}] 1: the QEq solver runs queued on the GPU with several
+    ranks on one node (needs the exchange through shared memory); 2: the same, but the
+    host reads the residual norms after every iteration. Default 0.
+  \item[{\tt PUREMD\_TEST\_REPEAT}] {\tt step,rank[,kind]}: the given rank (or every rank
+    with $-1$) reports a shortage of list space at the given step, so that the step is
+    computed again; a test of that path.
+\end{description}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 \begin{thebibliography}{99}
   \bibitem{ref:klein}
     Glenn J. Martyna, Douglas J. Tobias, and Michael L. Klein. 
@@ -1283,6 +1481,12 @@ analysis output.
     J. R. Haak.
     ``Molecular dynamics with coupling to an external bath.''
     The Journal of Chemical Physics 81, 3684-3690 (1984).
+
+  \bibitem{ref:ereaxff}
+    M. M. Islam, G. Kolesov, T. Verstraelen, E. Kaxiras, and A. C. T. van Duin.
+    ``eReaxFF: A Pseudoclassical Treatment of Explicit Electrons within Reactive Force
+    Field Simulations.''
+    Journal of Chemical Theory and Computation 12, 3463-3472 (2016).
 
 \end{thebibliography}
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%

@@ -22,7 +22,6 @@
 #include "puremd.h"
 
 #include "allocate.h"
-#include "analyze.h"
 #include "comm_tools.h"
 #include "control.h"
 #include "ereaxff.h"
@@ -308,12 +307,7 @@ int simulate( const void * const handle )
         /* compute f_0 */
         Comm_Atoms( system, control, data, workspace, mpi_data, TRUE );
 
-#if defined(GPU_DEVICE_PACK)
-        //TODO: remove once Comm_Atoms ported
-        GPU_Copy_MPI_Data_Host_to_Device( control, mpi_data );
-#else
         GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
-#endif
 
         GPU_Init_Block_Sizes( system, control );
 
@@ -383,8 +377,6 @@ int simulate( const void * const handle )
                 data->timing.num_retries = retries;
 
                 Output_Results( system, control, data, lists, out_control, mpi_data );
-
-//              Analysis( system, control, data, workspace, lists, out_control, mpi_data );
 
                 if ( out_control->restart_freq
                         && (data->step - data->prev_steps) % out_control->restart_freq == 0 )
@@ -492,8 +484,6 @@ int simulate( const void * const handle )
 
                 data->timing.num_retries = retries;
                 Output_Results( system, control, data, lists, out_control, mpi_data );
-
-//              Analysis( system, control, data, workspace, lists, out_control, mpi_data );
 
                 if ( out_control->restart_freq > 0
                         && (data->step - data->prev_steps) % out_control->restart_freq == 0 )

@@ -51,10 +51,4 @@ static inline GPU_HOST_DEVICE int index_fbp( int i, int j, int k, int l, int num
         (j * num_atom_types * num_atom_types) + (k * num_atom_types) + l;
 }
 
-/* Indexing routine for LR table (force tabulation) */
-static inline GPU_HOST_DEVICE int index_lr( int i, int j, int num_atom_types )
-{
-    return (i * num_atom_types) + j;
-}
-
 #endif

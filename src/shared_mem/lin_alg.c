@@ -3241,7 +3241,7 @@ uint32_t GMRES_HouseHolder( const static_storage * const workspace,
     if ( g_itr >= control->cm_solver_max_iters ) {
         fprintf( stderr, "[WARNING] GMRES convergence failed (%d outer iters)\n", g_itr );
         fprintf( stderr, "  [INFO] Rel. residual error: %f\n", FABS(w[g_j]) / g_bnorm );
-        return g_itr * (control->cm_solver_restart + 1) + j + 1;
+        return g_itr * (control->cm_solver_restart + 1) + g_j + 1;
     }
 
     return g_itr * (control->cm_solver_restart + 1) + g_j + 1;

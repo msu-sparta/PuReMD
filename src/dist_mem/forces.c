@@ -24,7 +24,6 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "forces.h"
 
   #include "allocate.h"
@@ -36,7 +35,6 @@
   #include "hydrogen_bonds.h"
   #include "io_tools.h"
   #include "list.h"
-  #include "lookup.h"
   #include "multi_body.h"
   #include "nonbonded.h"
   #include "reset_tools.h"
@@ -44,27 +42,6 @@
   #include "torsion_angles.h"
   #include "valence_angles.h"
   #include "vector.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_forces.h"
-
-  #include "reax_allocate.h"
-  #include "reax_bond_orders.h"
-  #include "reax_bonds.h"
-  #include "reax_basic_comm.h"
-  #include "reax_charges.h"
-  #include "reax_comm_tools.h"
-  #include "reax_hydrogen_bonds.h"
-  #include "reax_io_tools.h"
-  #include "reax_list.h"
-  #include "reax_lookup.h"
-  #include "reax_multi_body.h"
-  #include "reax_nonbonded.h"
-  #include "reax_reset_tools.h"
-  #include "reax_tool_box.h"
-  #include "reax_torsion_angles.h"
-  #include "reax_valence_angles.h"
-  #include "reax_vector.h"
-#endif
 
 #include "index_utils.h"
 
@@ -101,53 +78,6 @@ void Init_Force_Functions( control_params * const control )
     control->intr_funcs[7] = &Dummy_Interaction;
     control->intr_funcs[8] = &Dummy_Interaction;
     control->intr_funcs[9] = &Dummy_Interaction;
-}
-
-
-static inline real Init_Charge_Matrix_Entry_Tab( const reax_system * const system,
-        const control_params * const control, LR_lookup_table * const LR,
-        int i, int j, real r_ij, MATRIX_ENTRY_POSITION pos )
-{
-    int tmin, tmax;
-    real val, ret;
-    LR_lookup_table *t;
-
-    ret = 0.0;
-
-    switch ( control->charge_method ) {
-    case QEQ_CM:
-    //TODO: tabulate other portions of matrices for EE, ACKS2?
-    case EE_CM:
-    case ACKS2_CM:
-        switch ( pos ) {
-            case OFF_DIAGONAL:
-                tmin = MIN( system->my_atoms[i].type, system->my_atoms[j].type );
-                tmax = MAX( system->my_atoms[i].type, system->my_atoms[j].type );
-                t = &LR[ index_lr( tmin, tmax, system->reax_param.num_atom_types ) ];
-
-                val = LR_Lookup_Entry( t, r_ij, LR_CM );
-
-                ret = ((i == j) ? 0.5 : 1.0) * val;
-            break;
-
-            case DIAGONAL:
-                ret = system->reax_param.sbp[system->my_atoms[i].type].eta;
-            break;
-
-            default:
-                fprintf( stderr, "[ERROR] Invalid matrix position. Terminating...\n" );
-                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
-            break;
-        }
-        break;
-
-    default:
-        fprintf( stderr, "[ERROR] Invalid charge method. Terminating...\n" );
-        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
-        break;
-    }
-
-    return ret;
 }
 
 
@@ -208,201 +138,6 @@ static inline real Init_Charge_Matrix_Entry( const reax_system * const system,
 }
 
 
-static void Init_Charge_Matrix_Remaining_Entries( reax_system *system,
-        control_params *control, reax_list *far_nbr_list,
-        sparse_matrix * H, //sparse_matrix * H_sp,
-        int * Htop )//, int * H_sp_top )
-{
-    int i, j, pj, target, val_flag;
-    real d, xcut, bond_softness, * X_diag;
-
-    switch ( control->charge_method ) {
-        case QEQ_CM:
-            break;
-
-        case EE_CM:
-            H->start[system->n_cm - 1] = *Htop;
-//            H_sp->start[system->n_cm - 1] = *H_sp_top;
-
-            for ( i = 0; i < system->n_cm - 1; ++i ) {
-                H->j[*Htop] = i;
-                H->val[*Htop] = 1.0;
-                *Htop = *Htop + 1;
-
-//                H_sp->j[*H_sp_top] = i;
-//                H_sp->val[*H_sp_top] = 1.0;
-//                *H_sp_top = *H_sp_top + 1;
-            }
-
-            H->j[*Htop] = system->n_cm - 1;
-            H->val[*Htop] = 0.0;
-            *Htop = *Htop + 1;
-
-//            H_sp->j[*H_sp_top] = system->n_cm - 1;
-//            H_sp->val[*H_sp_top] = 0.0;
-//            *H_sp_top = *H_sp_top + 1;
-            break;
-
-        case ACKS2_CM:
-            X_diag = smalloc( sizeof(real) * system->N,
-                    __FILE__, __LINE__ );
-
-            for ( i = 0; i < system->N; ++i ) {
-                X_diag[i] = 0.0;
-            }
-
-            for ( i = 0; i < system->N; ++i ) {
-                H->start[system->N + i] = *Htop;
-//                H_sp->start[system->N + i] = *H_sp_top;
-
-                /* constraint on ref. value for kinetic energy potential */
-                H->j[*Htop] = i;
-                H->val[*Htop] = 1.0;
-                *Htop = *Htop + 1;
-
-//                H_sp->j[*H_sp_top] = i;
-//                H_sp->val[*H_sp_top] = 1.0;
-//                *H_sp_top = *H_sp_top + 1;
-
-                /* kinetic energy terms */
-                for ( pj = Start_Index(i, far_nbr_list); pj < End_Index(i, far_nbr_list); ++pj ) {
-                    /* exclude self-periodic images of atoms for
-                     * kinetic energy term because the effective
-                     * potential is the same on an atom and its periodic image */
-                    if ( far_nbr_list->far_nbr_list.d[pj] <= control->nonb_cut ) {
-                        j = far_nbr_list->far_nbr_list.nbr[pj];
-
-                        xcut = 0.5 * ( system->reax_param.sbp[ system->my_atoms[i].type ].b_s_acks2
-                                + system->reax_param.sbp[ system->my_atoms[j].type ].b_s_acks2 );
-
-                        if ( far_nbr_list->far_nbr_list.d[pj] < xcut ) {
-                            d = far_nbr_list->far_nbr_list.d[pj] / xcut;
-                            bond_softness = system->reax_param.gp.l[34] * CUBE( d )
-                                * SIXTH( 1.0 - d );
-
-                            if ( bond_softness > 0.0 ) {
-                                val_flag = FALSE;
-
-                                for ( target = H->start[system->N + i]; target < *Htop; ++target ) {
-                                    if ( H->j[target] == system->N + j ) {
-                                        H->val[target] += bond_softness;
-                                        val_flag = TRUE;
-                                        break;
-                                    }
-                                }
-
-                                if ( val_flag == FALSE ) {
-                                    H->j[*Htop] = system->N + j;
-                                    H->val[*Htop] = bond_softness;
-                                    ++(*Htop);
-                                }
-
-//                                val_flag = FALSE;
-
-//                                for ( target = H_sp->start[system->N + i]; target < *H_sp_top; ++target ) {
-//                                    if ( H_sp->j[target] == system->N + j ) {
-//                                        H_sp->val[target] += bond_softness;
-//                                        val_flag = TRUE;
-//                                        break;
-//                                    }
-//                                }
-
-//                                if ( val_flag == FALSE ) {
-//                                    H_sp->j[*H_sp_top] = system->N + j;
-//                                    H_sp->val[*H_sp_top] = bond_softness;
-//                                    ++(*H_sp_top);
-//                                }
-
-                                X_diag[i] -= bond_softness;
-                                X_diag[j] -= bond_softness;
-                            }
-                        }
-                    }
-                }
-
-                /* placeholders for diagonal entries, to be replaced below */
-                H->j[*Htop] = system->N + i;
-                H->val[*Htop] = 0.0;
-                *Htop = *Htop + 1;
-
-//                H_sp->j[*H_sp_top] = system->N + i;
-//                H_sp->val[*H_sp_top] = 0.0;
-//                *H_sp_top = *H_sp_top + 1;
-            }
-
-            /* second to last row */
-            H->start[system->n_cm - 2] = *Htop;
-//            H_sp->start[system->n_cm - 2] = *H_sp_top;
-
-            /* place accumulated diagonal entries (needed second to last row marker above before this code) */
-            for ( i = system->N; i < 2 * system->N; ++i ) {
-                for ( pj = H->start[i]; pj < H->start[i + 1]; ++pj ) {
-                    if ( H->j[pj] == i ) {
-                        H->val[pj] = X_diag[i - system->N];
-                        break;
-                    }
-                }
-
-//                for ( pj = H_sp->start[i]; pj < H_sp->start[i + 1]; ++pj ) {
-//                    if ( H_sp->j[pj] == i ) {
-//                        H_sp->val[pj] = X_diag[i - system->N];
-//                        break;
-//                    }
-//                }
-            }
-
-            /* coupling with the kinetic energy potential */
-            for ( i = 0; i < system->N; ++i ) {
-                H->j[*Htop] = system->N + i;
-                H->val[*Htop] = 1.0;
-                *Htop = *Htop + 1;
-
-//                H_sp->j[*H_sp_top] = system->N + i;
-//                H_sp->val[*H_sp_top] = 1.0;
-//                *H_sp_top = *H_sp_top + 1;
-            }
-
-            /* explicitly store zero on diagonal */
-            H->j[*Htop] = system->n_cm - 2;
-            H->val[*Htop] = 0.0;
-            *Htop = *Htop + 1;
-
-//            H_sp->j[*H_sp_top] = system->n_cm - 2;
-//            H_sp->val[*H_sp_top] = 0.0;
-//            *H_sp_top = *H_sp_top + 1;
-
-            /* last row */
-            H->start[system->n_cm - 1] = *Htop;
-//            H_sp->start[system->n_cm - 1] = *H_sp_top;
-
-            for ( i = 0; i < system->N; ++i ) {
-                H->j[*Htop] = i;
-                H->val[*Htop] = 1.0;
-                *Htop = *Htop + 1;
-
-//                H_sp->j[*H_sp_top] = i;
-//                H_sp->val[*H_sp_top] = 1.0;
-//                *H_sp_top = *H_sp_top + 1;
-            }
-
-            /* explicitly store zero on diagonal */
-            H->j[*Htop] = system->n_cm - 1;
-            H->val[*Htop] = 0.0;
-            *Htop = *Htop + 1;
-
-//            H_sp->j[*H_sp_top] = system->n_cm - 1;
-//            H_sp->val[*H_sp_top] = 0.0;
-//            *H_sp_top = *H_sp_top + 1;
-
-            sfree( X_diag, __FILE__, __LINE__ );
-            break;
-
-        default:
-            break;
-    }
-}
-
-
 /* Compute the distances and displacement vectors for entries
  * in the far neighbors list if it's a NOT re-neighboring step */
 static void Init_Distance( reax_system *system, control_params *control,
@@ -435,357 +170,6 @@ static void Init_Distance( reax_system *system, control_params *control,
 }
 
 
-#if defined(NEUTRAL_TERRITORY)
-/* Compute the charge matrix entries and store the matrix in half format
- * using the far neighbors list (stored in full format) and according to
- * the neutral territory communication method */
-static void Init_CM_Half_NT( reax_system *system, control_params *control,
-        simulation_data *data, storage *workspace, reax_list **lists,
-        output_controls *out_control )
-{
-    int i, j, pj;
-    int start_i, end_i;
-    int type_i, type_j;
-    int cm_top;
-    int local, renbr;
-    real r_ij;
-    sparse_matrix *H;
-    reax_list *far_nbr_list;
-    two_body_parameters *twbp;
-    reax_atom *atom_i, *atom_j;
-    int mark[6];
-    int total_cnt[6];
-    int bin[6];
-    int total_sum[6];
-    int nt_flag;
-
-    far_nbr_list = lists[FAR_NBRS];
-    H = workspace->H;
-    H->n = system->n;
-    cm_top = 0;
-    renbr = is_refactoring_step( control, data );
-    nt_flag = TRUE;
-
-    if ( renbr == TRUE ) {
-        for ( i = 0; i < 6; ++i ) {
-            total_cnt[i] = 0;
-            bin[i] = 0;
-            total_sum[i] = 0;
-        }
-
-        for ( i = system->n; i < system->N; ++i ) {
-            atom_i = &system->my_atoms[i];
-
-            if ( atom_i->nt_dir != -1 ) {
-                total_cnt[ atom_i->nt_dir ]++;
-            }
-        }
-
-        total_sum[0] = system->n;
-        for ( i = 1; i < 6; ++i ) {
-            total_sum[i] = total_sum[i - 1] + total_cnt[i - 1];
-        }
-
-        for ( i = system->n; i < system->N; ++i ) {
-            atom_i = &system->my_atoms[i];
-
-            if ( atom_i->nt_dir != -1 ) {
-                atom_i->pos = total_sum[ atom_i->nt_dir ] + bin[ atom_i->nt_dir ];
-                bin[ atom_i->nt_dir ]++;
-            }
-        }
-        H->NT = total_sum[5] + total_cnt[5];
-    }
-
-    mark[0] = 1;
-    mark[1] = 1;
-    mark[2] = 2;
-    mark[3] = 2;
-    mark[4] = 2;
-    mark[5] = 2;
-
-    for ( i = 0; i < system->N; ++i ) {
-        atom_i = &system->my_atoms[i];
-        type_i = atom_i->type;
-        start_i = Start_Index( i, far_nbr_list );
-        end_i = End_Index( i, far_nbr_list );
-
-        if ( i < system->n ) {
-            local = 1;
-        } else if ( atom_i->nt_dir != -1 ) {
-            local = 2;
-            nt_flag = FALSE;
-        } else {
-            continue;
-        }
-
-        if ( local == 1 ) {
-            H->start[i] = cm_top;
-            H->j[cm_top] = i;
-            H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                    workspace, i, i, 0.0, DIAGONAL );
-            ++cm_top;
-        }
-
-        for ( pj = start_i; pj < end_i; ++pj ) {
-            j = far_nbr_list->far_nbr_list.nbr[pj];
-            atom_j = &system->my_atoms[j];
-
-            if ( far_nbr_list->far_nbr_list.d[pj] <= control->nonb_cut ) {
-                type_j = atom_j->type;
-                r_ij = far_nbr_list->far_nbr_list.d[pj];
-                twbp = &system->reax_param.tbp[
-                    index_tbp(type_i, type_j, system->reax_param.num_atom_types) ];
-
-                if ( local == 1 ) {
-                    /* H matrix entry */
-                    if ( atom_j->nt_dir > 0 || (j < system->n && i < j) ) {
-                        if ( j < system->n ) {
-                            H->j[cm_top] = j;
-                        } else {
-                            H->j[cm_top] = atom_j->pos;
-                        }
-
-                        if ( control->tabulate == 0 ) {
-                            H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                                    workspace, i, j, r_ij, OFF_DIAGONAL );
-                        } else {
-                            H->val[cm_top] = Init_Charge_Matrix_Entry_Tab( system, control,
-                                    workspace->LR, i, j, r_ij, OFF_DIAGONAL );
-                        }
-
-                        ++cm_top;
-                    }
-
-                } else if ( local == 2 ) {
-                    /* H matrix entry */
-                    if ( atom_j->nt_dir != -1
-                            && mark[atom_i->nt_dir] != mark[atom_j->nt_dir]
-                            && atom_i->pos < atom_j->pos ) {
-                        if ( nt_flag == FALSE ) {
-                            nt_flag = TRUE;
-                            H->start[atom_i->pos] = cm_top;
-                        }
-
-                        //TODO: necessary?
-                        if ( j < system->n ) {
-                            H->j[cm_top] = j;
-                        } else {
-                            H->j[cm_top] = atom_j->pos;
-                        }
-
-                        if ( control->tabulate == 0 ) {
-                            H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                                    workspace, i, j, r_ij, OFF_DIAGONAL );
-                        } else {
-                            H->val[cm_top] = Init_Charge_Matrix_Entry_Tab( system, control,
-                                    workspace->LR, i, j, r_ij, OFF_DIAGONAL );
-                        }
-
-                        ++cm_top;
-                    }
-                }
-
-            }
-        }
-
-        if ( local == 1 ) {
-            H->end[i] = cm_top;
-        } else if ( local == 2 ) {
-            if ( nt_flag == TRUE ) {
-                H->end[atom_i->pos] = cm_top;
-            } else {
-                 H->start[atom_i->pos] = 0;
-                 H->end[atom_i->pos] = 0;
-            }
-        }
-    }
-
-    /* reallocation check */
-    for ( i = 0; i < system->N; ++i ) {
-        if ( i < system->n && H->end[i] - H->start[i] > system->max_cm_entries[i] ) {
-            workspace->realloc[RE_CM] = TRUE;
-            break;
-        }
-    }
-}
-
-
-/* Compute the charge matrix entries and store the matrix in full format
- * using the far neighbors list (stored in full format) and according to
- * the neutral territory communication method */
-static void Init_CM_Full_NT( reax_system *system, control_params *control,
-        simulation_data *data, storage *workspace, reax_list **lists,
-        output_controls *out_control )
-{
-    int i, j, pj;
-    int start_i, end_i;
-    int type_i, type_j;
-    int cm_top;
-    int local, renbr;
-    real r_ij;
-    sparse_matrix *H;
-    reax_list *far_nbr_list;
-    two_body_parameters *twbp;
-    reax_atom *atom_i, *atom_j;
-    int mark[6];
-    int total_cnt[6];
-    int bin[6];
-    int total_sum[6];
-    int nt_flag;
-
-    far_nbr_list = lists[FAR_NBRS];
-    H = workspace->H;
-    H->n = system->n;
-    cm_top = 0;
-    renbr = is_refactoring_step( control, data );
-    nt_flag = TRUE;
-
-    if ( renbr == TRUE ) {
-        for ( i = 0; i < 6; ++i ) {
-            total_cnt[i] = 0;
-            bin[i] = 0;
-            total_sum[i] = 0;
-        }
-
-        for ( i = system->n; i < system->N; ++i ) {
-            atom_i = &system->my_atoms[i];
-
-            if ( atom_i->nt_dir != -1 ) {
-                total_cnt[ atom_i->nt_dir ]++;
-            }
-        }
-
-        total_sum[0] = system->n;
-        for ( i = 1; i < 6; ++i ) {
-            total_sum[i] = total_sum[i - 1] + total_cnt[i - 1];
-        }
-
-        for ( i = system->n; i < system->N; ++i ) {
-            atom_i = &system->my_atoms[i];
-
-            if ( atom_i->nt_dir != -1 ) {
-                atom_i->pos = total_sum[ atom_i->nt_dir ] + bin[ atom_i->nt_dir ];
-                bin[ atom_i->nt_dir ]++;
-            }
-        }
-        H->NT = total_sum[5] + total_cnt[5];
-    }
-
-    mark[0] = 1;
-    mark[1] = 1;
-    mark[2] = 2;
-    mark[3] = 2;
-    mark[4] = 2;
-    mark[5] = 2;
-
-    for ( i = 0; i < system->N; ++i ) {
-        atom_i = &system->my_atoms[i];
-        type_i = atom_i->type;
-        start_i = Start_Index( i, far_nbr_list );
-        end_i = End_Index( i, far_nbr_list );
-
-        if ( i < system->n ) {
-            local = 1;
-        } else if ( atom_i->nt_dir != -1 ) {
-            local = 2;
-            nt_flag = FALSE;
-        } else {
-            continue;
-        }
-
-        if ( local == 1 ) {
-            H->start[i] = cm_top;
-            H->j[cm_top] = i;
-            H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                    workspace, i, i, 0.0, DIAGONAL );
-            ++cm_top;
-        }
-
-        for ( pj = start_i; pj < end_i; ++pj ) {
-            if ( far_nbr_list->far_nbr_list.d[pj] <= control->nonb_cut ) {
-                j = far_nbr_list->far_nbr_list.nbr[pj];
-                atom_j = &system->my_atoms[j];
-
-                type_j = atom_j->type;
-                r_ij = far_nbr_list->far_nbr_list.d[pj];
-                twbp = &system->reax_param.tbp[
-                    index_tbp(type_i, type_j, system->reax_param.num_atom_types) ];
-
-                if ( local == 1 ) {
-                    /* H matrix entry */
-                    if ( atom_j->nt_dir > 0 || (j < system->n) ) {
-                        if ( j < system->n ) {
-                            H->j[cm_top] = j;
-                        } else {
-                            H->j[cm_top] = atom_j->pos;
-                        }
-
-                        if ( control->tabulate == 0 ) {
-                            H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                                    workspace, i, j, r_ij, OFF_DIAGONAL );
-                        } else {
-                            H->val[cm_top] = Init_Charge_Matrix_Entry_Tab( system, control,
-                                    workspace->LR, i, j, r_ij, OFF_DIAGONAL );
-                        }
-
-                        ++cm_top;
-                    }
-
-                } else if ( local == 2 ) {
-                    /* H matrix entry */
-                    if ( ( atom_j->nt_dir != -1
-                                && mark[atom_i->nt_dir] != mark[atom_j->nt_dir] )
-                            || ( j < system->n && atom_i->nt_dir != 0 ) ) {
-                        if ( nt_flag == FALSE ) {
-                            nt_flag = TRUE;
-                            H->start[atom_i->pos] = cm_top;
-                        }
-
-                        if ( j < system->n ) {
-                            H->j[cm_top] = j;
-                        } else {
-                            H->j[cm_top] = atom_j->pos;
-                        }
-
-                        if ( control->tabulate == 0 ) {
-                            H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                                    workspace, i, j, r_ij, OFF_DIAGONAL );
-                        } else {
-                            H->val[cm_top] = Init_Charge_Matrix_Entry_Tab( system, control,
-                                    workspace->LR, i, j, r_ij, OFF_DIAGONAL );
-                        }
-
-                        ++cm_top;
-                    }
-                }
-
-            }
-        }
-
-        if ( local == 1 ) {
-            H->end[i] = cm_top;
-        } else if ( local == 2 ) {
-            if ( nt_flag == TRUE ) {
-                H->end[atom_i->pos] = cm_top;
-            } else {
-                 H->start[atom_i->pos] = 0;
-                 H->end[atom_i->pos] = 0;
-            }
-        }
-    }
-
-    /* reallocation check */
-    for ( i = 0; i < system->N; ++i ) {
-        if ( i < system->n && H->end[i] - H->start[i] > system->max_cm_entries[i] ) {
-            workspace->realloc[RE_CM] = TRUE;
-            break;
-        }
-    }
-}
-
-
-#else
 /* Compute the charge matrix entries and store the matrix in half format
  * using the far neighbors list (stored in half format) and according to
  * the full shell communication method */
@@ -831,13 +215,8 @@ static void Init_CM_Half_FS( reax_system *system, control_params *control,
 
                     H->j[cm_top] = j;
 
-                    if ( control->tabulate == 0 ) {
-                        H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                                workspace, i, j, r_ij, OFF_DIAGONAL );
-                    } else {
-                        H->val[cm_top] = Init_Charge_Matrix_Entry_Tab( system, control,
-                                workspace->LR, i, j, r_ij, OFF_DIAGONAL );
-                    }
+                    H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
+                            workspace, i, j, r_ij, OFF_DIAGONAL );
 
                     ++cm_top;
                 }
@@ -896,13 +275,8 @@ static void Init_CM_Full_FS( reax_system *system, control_params *control,
 
                 H->j[cm_top] = j;
 
-                if ( control->tabulate == 0 ) {
-                    H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                            workspace, i, j, r_ij, OFF_DIAGONAL );
-                } else {
-                    H->val[cm_top] = Init_Charge_Matrix_Entry_Tab( system, control,
-                            workspace->LR, i, j, r_ij, OFF_DIAGONAL );
-                }
+                H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
+                        workspace, i, j, r_ij, OFF_DIAGONAL );
 
                 ++cm_top;
             }
@@ -919,7 +293,6 @@ static void Init_CM_Full_FS( reax_system *system, control_params *control,
         }
     }
 }
-#endif
 
 
 /* Compute entries of the bonds/hbonds lists and store the lists in full format
@@ -1273,11 +646,7 @@ static void Compute_NonBonded_Forces( reax_system * const system,
 #endif
 
     /* van der Waals and Coulomb interactions */
-    if ( control->tabulate == 0 ) {
-        vdW_Coulomb_Energy( system, control, data, workspace, lists, out_control );
-    } else {
-        Tabulated_vdW_Coulomb_Energy( system, control, data, workspace, lists, out_control );
-    }
+    vdW_Coulomb_Energy( system, control, data, workspace, lists, out_control );
 }
 
 
@@ -1291,9 +660,6 @@ static void Estimate_Storages_CM( reax_system * const system, control_params * c
     real cutoff;
     reax_list *far_nbr_list;
     reax_atom *atom_i, *atom_j;
-#if defined(NEUTRAL_TERRITORY)
-    int mark[6] = {1, 1, 2, 2, 2, 2};
-#endif
 
     far_nbr_list = lists[FAR_NBRS];
     *matrix_dim = 0;
@@ -1315,13 +681,6 @@ static void Estimate_Storages_CM( reax_system * const system, control_params * c
             ++system->cm_entries[i];
             ++(*matrix_dim);
         }
-#if defined(NEUTRAL_TERRITORY)
-        else if ( atom_i->nt_dir != -1 ) {
-            local = 2;
-            cutoff = control->nonb_cut;
-            ++(*matrix_dim);
-        }
-#endif
         else {
             local = 0;
             cutoff = control->bond_cut;
@@ -1330,63 +689,30 @@ static void Estimate_Storages_CM( reax_system * const system, control_params * c
         for ( pj = start_i; pj < end_i; ++pj ) {
             j = far_nbr_list->far_nbr_list.nbr[pj];
 
-#if !defined(NEUTRAL_TERRITORY)
             if ( far_nbr_list->format == HALF_LIST )
-#endif
             {
                 atom_j = &system->my_atoms[j];
             }
 
             if ( far_nbr_list->far_nbr_list.d[pj] <= cutoff ) {
                 if ( local == 1 ) {
-#if defined(NEUTRAL_TERRITORY)
-                    if ( atom_j->nt_dir > 0 || j < system->n ) {
-                        ++system->cm_entries[i];
-                    }
-#else
                     if ( (far_nbr_list->format == HALF_LIST
                                 && (j < system->n || atom_i->orig_id < atom_j->orig_id))
                             || far_nbr_list->format == FULL_LIST ) {
                         ++system->cm_entries[i];
                     }
-#endif
                 }
 
-#if defined(NEUTRAL_TERRITORY)
-                else if ( local == 2 ) {
-                    if( ( atom_j->nt_dir != -1 && mark[atom_i->nt_dir] != mark[atom_j->nt_dir] ) 
-                            || ( j < system->n && atom_i->nt_dir != 0 )) {
-                        ++system->cm_entries[i];
-                    }
-                }
-#endif
             }
         }
     }
 
-#if defined(NEUTRAL_TERRITORY)
-    /* Since we don't know the NT atoms' position yet, Htop cannot be calculated accurately.
-     * Therefore, we assume it is full and divide 2 if necessary. */
-    if ( cm_format == SYM_HALF_MATRIX ) {
-        for ( i = 0; i < system->local_cap; ++i ) {
-            system->cm_entries[i] = (system->cm_entries[i] + system->n + 1) / 2;
-        }
-    }
-#endif
 
-#if defined(NEUTRAL_TERRITORY)
-    *matrix_dim = (int) MAX( *matrix_dim * SAFE_ZONE_NT, MIN_CAP );
-#else
     *matrix_dim = (int) MAX( *matrix_dim * SAFE_ZONE, MIN_CAP );
-#endif
 
     for ( i = 0; i < system->N; ++i ) {
         if ( i < system->local_cap ) {
-#if defined(NEUTRAL_TERRITORY)
-            system->max_cm_entries[i] = MAX( (int) (system->cm_entries[i] * SAFE_ZONE_NT), MIN_CM_ENTRIES );
-#else
             system->max_cm_entries[i] = MAX( (int) (system->cm_entries[i] * SAFE_ZONE), MIN_CM_ENTRIES );
-#endif
         }
     }
 
@@ -1422,9 +748,6 @@ static void Estimate_Storages_Bonds( reax_system * const system,
     single_body_parameters *sbp_i, *sbp_j;
     two_body_parameters *twbp;
     reax_atom *atom_i, *atom_j;
-#if defined(NEUTRAL_TERRITORY)
-    int mark[6] = {1, 1, 2, 2, 2, 2};
-#endif
 
     far_nbr_list = lists[FAR_NBRS];
 
@@ -1448,13 +771,6 @@ static void Estimate_Storages_Bonds( reax_system * const system,
             cutoff = control->nonb_cut;
             ihb = sbp_i->p_hbond;
         }
-#if defined(NEUTRAL_TERRITORY)
-        else if ( atom_i->nt_dir != -1 ) {
-            local = 2;
-            cutoff = control->nonb_cut;
-            ihb = -1;
-        }
-#endif
         else {
             local = 0;
             cutoff = control->bond_cut;
@@ -1464,9 +780,7 @@ static void Estimate_Storages_Bonds( reax_system * const system,
         for ( pj = start_i; pj < end_i; ++pj ) {
             j = far_nbr_list->far_nbr_list.nbr[pj];
 
-#if !defined(NEUTRAL_TERRITORY)
             if ( far_nbr_list->format == HALF_LIST )
-#endif
             {
                 atom_j = &system->my_atoms[j];
             }
@@ -1625,7 +939,6 @@ static void Compute_Total_Force( reax_system * const system,
         }
     }
 
-#if defined(PURE_REAX)
     /* now all forces are computed to their partially-final values
      * based on the neighbors information each processor has had.
      * final values of force on each atom needs to be computed by adding up
@@ -1650,7 +963,6 @@ static void Compute_Total_Force( reax_system * const system,
     Coll( system, mpi_data, workspace->f_con, RVEC_PTR_TYPE, mpi_data->mpi_rvec );
 #endif
 
-#endif
 }
 
 
@@ -1658,7 +970,7 @@ static int Init_Forces( reax_system *system, control_params *control,
         simulation_data *data, storage *workspace, reax_list **lists,
         output_controls *out_control, mpi_datatypes *mpi_data )
 {
-    int i, renbr, ret;
+    int renbr, ret;
     static int dist_done = FALSE, cm_done = FALSE, bonds_done = FALSE;
 #if defined(LOG_PERFORMANCE)
     double time;
@@ -1683,19 +995,11 @@ static int Init_Forces( reax_system *system, control_params *control,
             && cm_done == FALSE ) {
         Init_Matrix_Row_Indices( &workspace->H, system->max_cm_entries );
 
-#if defined(NEUTRAL_TERRITORY)
-        if ( workspace->H.format == SYM_HALF_MATRIX ) {
-            Init_CM_Half_NT( system, control, data, workspace, lists, out_control );
-        } else {
-            Init_CM_Full_NT( system, control, data, workspace, lists, out_control );
-        }
-#else
         if ( workspace->H.format == SYM_HALF_MATRIX ) {
             Init_CM_Half_FS( system, control, data, workspace, lists, out_control );
         } else {
             Init_CM_Full_FS( system, control, data, workspace, lists, out_control );
         }
-#endif
     }
 
 #if defined(LOG_PERFORMANCE)
@@ -1791,7 +1095,6 @@ int Compute_Forces( reax_system * const system, control_params * const control,
 #endif
 
     /**************** charges ************************/
-#if defined(PURE_REAX)
         if ( control->charge_freq > 0
             && (data->step - data->prev_steps) % control->charge_freq == 0 ) {
             Compute_Charges( system, control, data, workspace, out_control, mpi_data );
@@ -1852,7 +1155,6 @@ int Compute_Forces( reax_system * const system, control_params * const control,
             ret_mpi = MPI_Bcast( &data->refactor, 1, MPI_INT, MASTER_NODE, MPI_COMM_WORLD );
             Check_MPI_Error( ret_mpi, __FILE__, __LINE__ );
         }
-#endif //PURE_REAX
     
         Compute_NonBonded_Forces( system, control, data, workspace,
                 lists, out_control, mpi_data );

@@ -103,21 +103,6 @@
 //#define USE_REF_FORTRAN_EREAXFF_CONSTANTS
 /* constants defined in LAMMPS ReaxFF code (useful for comparisons) */
 //#define USE_LAMMPS_REAXFF_CONSTANTS
-/* fused van der Waals and Coulomb functions/kernels for computation */
-#define FUSED_VDW_COULOMB
-/* pack/unpack MPI buffers on device and use CUDA-aware MPI for messaging */
-//TODO: rewrite this to use configure option to include
-/* OpenMPI extensions for CUDA-aware support */
-//#include <mpi-ext.h>
-#if defined(MPIX_CUDA_AWARE_SUPPORT) && MPIX_CUDA_AWARE_SUPPORT
-  #define GPU_DEVICE_PACK
-#endif
-/* use atomic operations for inter-kernel accumulation or race condition resolution */
-#define GPU_KERNEL_ATOMIC
-/* use atomic operation for accumulating energies and virials */
-//#define GPU_ATOMIC_EV
-/* use single array for accumulating across streams (CdDelta, forces)  */
-//#define GPU_STREAM_SINGLE_ACCUM
 
 /* disable assertions if NOT compiling with debug support --
  * the definition (or lack thereof) controls how the assert macro is defined */
@@ -620,16 +605,6 @@ enum pre_comp
     SAI_PC = 6,
 };
 
-/* preconditioner application type for ICHOL/ILU preconditioners,
- * used for charge method linear solver */
-enum pre_app
-{
-    TRI_SOLVE_PA = 0,
-    TRI_SOLVE_LEVEL_SCHED_PA = 1,
-    TRI_SOLVE_GC_PA = 2,
-    JACOBI_ITER_PA = 3,
-};
-
 /* ??? */
 enum gcell_types
 {
@@ -799,9 +774,6 @@ typedef struct storage storage;
 typedef struct reax_list reax_list;
 typedef struct output_controls output_controls;
 typedef struct molecule molecule;
-typedef struct LR_data LR_data;
-typedef struct cubic_spline_coef cubic_spline_coef;
-typedef struct LR_lookup_table LR_lookup_table;
 typedef struct puremd_handle puremd_handle;
 
 
@@ -958,16 +930,6 @@ struct mpi_datatypes
     MPI_Datatype mpi_rvec2;
     /* MPI datatype for restart_atom */
     MPI_Datatype restart_atom_type;
-    /**/
-    MPI_Datatype header_line;
-    /**/
-    MPI_Datatype init_desc_line;
-    /**/
-    MPI_Datatype atom_line;
-    /**/
-    MPI_Datatype bond_line;
-    /**/
-    MPI_Datatype angle_line;
     /* ingress buffer for communications with neighbor 1 along
      * one dimension of the 3D Cartesian topology */
     void *in1_buffer;
@@ -981,14 +943,6 @@ struct mpi_datatypes
     /* egress buffers for communications with neighbors in
      * 3D Cartesian topology */
     mpi_out_data out_buffers[MAX_NBRS];
-#if defined(NEUTRAL_TERRITORY)
-    /**/
-    void *in_nt_buffer[MAX_NT_NBRS];
-    /* size of ingress buffer, in bytes */
-    size_t in_nt_buffer_size;
-    /**/
-    mpi_out_data out_nt_buffers[MAX_NT_NBRS];
-#endif
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
     /* ingress buffer for communications with neighbor 1 along
      * one dimension of the 3D Cartesian topology (GPU) */
@@ -1414,12 +1368,6 @@ struct reax_atom
     int num_hbonds;
     /* ??? */
     int renumber;
-#if defined(NEUTRAL_TERRITORY)
-    /**/
-    int nt_dir;
-    /**/
-    int pos;
-#endif
 };
 
 
@@ -1778,17 +1726,10 @@ struct control_params
     int restart;
     /* force field variant: 0 = ReaxFF, 1 = eReaxFF (explicit electrons and holes) */
     int ereaxff;
-    /**/
-    int restrict_bonds;
     /* flag to control if center of mass velocity is removed */
     int remove_CoM_vel;
     /* flag to control if atomic initial velocity is randomly assigned */
     int random_vel;
-    /* flag to control how atom repositioning is performed, values:
-     * 0: fit to periodic box
-     * 1: put center of mass to box center
-     * 2: put center of mass to box origin  */
-    int reposition_atoms;
 
     /* flag to control the frequency (in terms of simulation time stesp)
      * at which atom reneighboring is performed */
@@ -1854,8 +1795,6 @@ struct control_params
     real nonb_low;
     /* hydrogen bond interaction cutoff, in Angstroms */
     real hbond_cut;
-    /* ghost region cutoff (user-supplied via control file), in Angstroms */
-    real user_ghost_cut;
 
     /* bond graph cutoff, as supplied by control file, in Angstroms */
     real bg_cut;
@@ -1878,9 +1817,6 @@ struct control_params
      * parameters) and in the GPU programs (UNUSED_PARAMS_GPU); listed in one
      * warning at the start (Warn_Unused_Control_Parameters, control.c) */
     char unused_params[3][UNUSED_PARAMS_LEN];
-
-    /* flag to control if force computations are tablulated */
-    int tabulate;
 
     /* method for computing atomic charges */
     unsigned int charge_method;
@@ -1914,21 +1850,10 @@ struct control_params
     /* frequency (in terms of simulation time steps) at which to recompute
      * incomplete factorizations */
     unsigned int cm_solver_pre_comp_refactor;
-    /* drop tolerance of incomplete factorization schemes (ILUT, ICHOLT, etc.)
-     * used for preconditioning the iterative linear solver used in charge distribution */
-    real cm_solver_pre_comp_droptol;
-    /* num. of sweeps for computing preconditioner factors
-     * in fine-grained iterative methods (FG-ICHOL, FG-ILU) */
-    unsigned int cm_solver_pre_comp_sweeps;
     /* relative num. of non-zeros to charge matrix used to
      * compute the sparse approximate inverse preconditioner,
      * between 0.0 and 1.0 */
     real cm_solver_pre_comp_sai_thres;
-    /* preconditioner application type */
-    unsigned int cm_solver_pre_app_type;
-    /* num. of iterations used to apply preconditioner via
-     * Jacobi relaxation scheme (truncated Neumann series) */
-    unsigned int cm_solver_pre_app_jacobi_iters;
     /* TRUE if polarization energy calculation is enabled, FALSE otherwise */
     unsigned int polarization_energy_enabled;
 
@@ -1954,29 +1879,7 @@ struct control_params
     /**/
     rvec Tau_P;
     /**/
-    rvec Tau_PT;
-    /**/
     int press_mode;
-    /**/
-    real compressibility;
-
-    /**/
-    int molecular_analysis;
-    /**/
-    int num_ignored;
-    /**/
-    int ignore[MAX_ATOM_TYPES];
-
-    /**/
-    int dipole_anal;
-    /**/
-    int freq_dipole_anal;
-    /**/
-    int diffusion_coef;
-    /**/
-    int freq_diffusion_coef;
-    /**/
-    int restrict_type;
     /* number of OpenMP threads to use during the simulation */
     int num_threads;
     /* TRUE if the num. OpenMP has bet set, FALSE otherwise */
@@ -2307,12 +2210,6 @@ struct hbond_data
     int *scl;
     /* position of neighbor in far neighbor list */
     int *ptr;
-//#if (defined(HAVE_CUDA) || defined(HAVE_HIP)) && !defined(GPU_KERNEL_ATOMIC)
-//    /**/
-//    int *sym_index;
-//    /**/
-//    rvec *f_hb;
-//#endif
 };
 
 
@@ -2475,23 +2372,6 @@ struct bond_data_gpu
     rvec *dln_BOp_pi;
     /**/
     rvec *dln_BOp_pi2;
-#if !defined(GPU_KERNEL_ATOMIC)
-    /* coefficient of dDelta (multi_body) */
-    real *CdDelta_multi;
-    /* coefficient of dDelta (valence angles) */
-    real *CdDelta_val;
-    /* coefficient of dDelta (torsion) */
-    real *CdDelta_tor;
-    /* atomic forces (hydrogen bonds) */
-    rvec *f_hb;
-    /* atomic forces (valence angles) */
-    rvec *f_val;
-    /* atomic forces (torsion) */
-    rvec *f_tor;
-    /* atomic forces (bond orders) */
-    rvec *f_bo;
-#endif
-#if !defined(GPU_STREAM_SINGLE_ACCUM)
     /* bond order derivative coefficients (bonds) */
     real *Cdbo_bonds;
     /* bond order derivative coefficients (multi_body) */
@@ -2510,7 +2390,6 @@ struct bond_data_gpu
     real *Cdbopi2_bonds;
     /* bond order pi-pi derivative coefficients (multi_body) */
     real *Cdbopi2_multi;
-#endif
 };
 #endif
 
@@ -2532,10 +2411,6 @@ struct sparse_matrix
     int n_max;
     /* number of nonzeros (NNZ) ALLOCATED */
     int m;
-#if defined(NEUTRAL_TERRITORY)
-    /* max. number of entries (neural territory) */
-    int NT;
-#endif
     /* row start pointer (last element contains ACTUAL NNZ) */
     int *start;
     /* row end pointer */
@@ -2681,18 +2556,8 @@ struct storage
     real *dtap_coef;
 
     /* storage for analysis */
-    /**/
-    int *mark;
-    /**/
-    int *old_mark;
-    /**/
-    rvec *x_old;
 
     /* storage space for bond restrictions */
-    /**/
-    int *restricted;
-    /**/
-    int *restricted_list;
 
     /* integrator */
     /**/
@@ -2703,7 +2568,6 @@ struct storage
     real *CdDelta;
     /* atomic forces */
     rvec *f;
-#if !defined(GPU_STREAM_SINGLE_ACCUM)
     /* coefficient of dDelta (bonds) */
     real *CdDelta_bonds;
     /* coefficient of dDelta (multi_body) */
@@ -2720,7 +2584,6 @@ struct storage
     rvec *f_clmb;
     /* atomic forces (torsion) */
     rvec *f_tor;
-#endif
 #if defined(TEST_FORCES)
     /**/
     rvec *f_ele;
@@ -2765,8 +2628,6 @@ struct storage
     /* flags used to determine if and how much space should be reallocated;
      * TRUE if reallocation for particular data structure needed, FALSE otherwise */
     int *realloc;
-    /* lookup table for force tabulation */
-    LR_lookup_table *LR;
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
     /* temporary workspace */
     void *scratch[MAX_GPU_STREAMS];
@@ -2847,14 +2708,8 @@ struct reax_list
 /**/
 struct output_controls
 {
-#if defined(PURE_REAX)
-    /**/
-    MPI_File trj;
-#endif
     /**/
     FILE *strj;
-    /**/
-    int trj_offset;
     /**/
     int atom_line_len;
     /**/
@@ -2896,8 +2751,6 @@ struct output_controls
     /**/
     int write_steps;
     /**/
-    int traj_compress;
-    /**/
     int traj_method;
     /**/
     char traj_title[81];
@@ -2912,8 +2765,6 @@ struct output_controls
     int restart_format;
     /**/
     int restart_freq;
-    /**/
-    int debug_level;
     /**/
     int energy_update_freq;
 
@@ -2999,72 +2850,6 @@ struct molecule
     int atom_list[MAX_MOLECULE_SIZE];
     /**/
     int mtypes[MAX_ATOM_TYPES];
-};
-
-
-/**/
-struct LR_data
-{
-    /**/
-    real H;
-    /**/
-    real e_vdW;
-    /**/
-    real CEvd;
-    /**/
-    real e_ele;
-    /**/
-    real CEclmb;
-};
-
-
-/* coefficients for cublic spline interpolation */
-struct cubic_spline_coef
-{
-    /**/
-    real a;
-    /**/
-    real b;
-    /**/
-    real c;
-    /**/
-    real d;
-};
-
-
-/* struct containing lookup table for pairwise atomic interactions
- * based on atomic distance */
-struct LR_lookup_table
-{
-    /* min. distance between atom pairs contained in lookup table */
-    real xmin;
-    /* max. distance between atom pairs contained in lookup table */
-    real xmax;
-    /* num. of lookup table entries */
-    int n;
-    /* step size between consecutive entries in the lookup table, in angstroms */
-    real dx;
-    /* inverse step size for the lookup table, in angstroms */
-    real inv_dx;
-    /**/
-    real a;
-    /**/
-    real m;
-    /**/
-    real c;
-
-    /**/
-    LR_data *y;
-    /* spline coefficients for charge matrix entries */
-    cubic_spline_coef *H;
-    /* spline coefficients for van der Waals interactions */
-    cubic_spline_coef *vdW;
-    /* spline coefficients for van der Waals interactions */
-    cubic_spline_coef *CEvd;
-    /* spline coefficients for Coulomb interactions */
-    cubic_spline_coef *ele;
-    /* spline coefficients for Coulomb interactions */
-    cubic_spline_coef *CEclmb;
 };
 
 

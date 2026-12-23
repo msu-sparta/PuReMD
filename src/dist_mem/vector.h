@@ -32,7 +32,6 @@
 extern "C"  {
 #endif
 
-#if defined(LAMMPS_REAX) || defined(PURE_REAX)
 
 /* check if all entries of a dense vector are sufficiently close to zero
  *
@@ -467,14 +466,12 @@ GPU_HOST_DEVICE static inline void rvec_MakeZero( rvec v )
 }
 
 
-#if defined(PURE_REAX)
 static inline void rvec_Random( rvec v )
 {
     v[0] = Random( 2.0 ) - 1.0;
     v[1] = Random( 2.0 ) - 1.0;
     v[2] = Random( 2.0 ) - 1.0;
 }
-#endif
 
 
 GPU_HOST_DEVICE static inline void rtensor_Multiply( rtensor ret,
@@ -809,7 +806,6 @@ GPU_HOST_DEVICE static inline void ivec_ScaledAdd( ivec dest,
     dest[1] += k * v[1];
     dest[2] += k * v[2];
 }
-#endif
 
 
 #ifdef __cplusplus

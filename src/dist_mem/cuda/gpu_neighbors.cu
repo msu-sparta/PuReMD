@@ -57,525 +57,6 @@ GPU_DEVICE static inline real GPU_DistSqr_to_Special_Point( rvec cp, rvec x )
 }
 
 
-/* Generate far neighbor lists in full format
- * by scanning the atoms list and applying cutoffs */
-GPU_GLOBAL void k_generate_neighbor_lists_full( reax_atom const * const my_atoms, 
-        simulation_box my_ext_box, grid g, reax_list far_nbr_list,
-        int n, int N, int * const far_nbrs, int * const max_far_nbrs,
-        int * const realloc, real cutoff2 )
-{
-    int i, j, k, l, m, itr, num_far, my_num_far, flag;
-    real d, cutoff;
-    ivec c, nbrs_x, rel_box, rel_box2;
-    rvec x, dvec;
-
-    l = blockIdx.x * blockDim.x  + threadIdx.x;
-
-    if ( l >= N )
-    {
-        return;
-    }
-
-    rvec_Copy( x, my_atoms[l].x );
-    num_far = Start_Index( l, &far_nbr_list );
-
-    /* map this atom to its grid cell indices */
-    if ( l < n )
-    {
-        for ( i = 0; i < 3; ++i )
-        {
-            c[i] = (int) ((x[i] - my_ext_box.min[i]) * g.inv_len[i]);   
-
-            if ( c[i] >= g.native_end[i] )
-            {
-                c[i] = g.native_end[i] - 1;
-            }
-            else if ( c[i] < g.native_str[i] )
-            {
-                c[i] = g.native_str[i];
-            }
-        }
-    }
-    else
-    {
-        for ( i = 0; i < 3; ++i )
-        {
-            c[i] = (int) ((x[i] - my_ext_box.min[i]) * g.inv_len[i]);
-
-            if ( c[i] < 0 )
-            {
-                c[i] = 0;
-            }
-            else if ( c[i] >= g.ncells[i] )
-            {
-                c[i] = g.ncells[i] - 1;
-            }
-        }
-    }
-
-    i = c[0];
-    j = c[1];
-    k = c[2];
-    ivec_Copy( rel_box, g.rel_box[index_grid_3d(i, j, k, &g)] );
-    cutoff = SQR( g.cutoff[index_grid_3d(i, j, k, &g)] );
-
-    /* scan neighboring grid cells within cutoff */
-    itr = 0;
-    while ( g.nbrs_x[index_grid_nbrs(i, j, k, itr, &g)][0] >= 0 )
-    { 
-        ivec_Copy( nbrs_x, g.nbrs_x[index_grid_nbrs(i, j, k, itr, &g)] );
-
-        /* if neighboring grid cell is within cutoff */
-        if ( GPU_DistSqr_to_Special_Point(g.nbrs_cp[index_grid_nbrs(i, j, k, itr, &g)], x) <= cutoff )
-        {
-            ivec_Copy( rel_box2, g.rel_box[index_grid_3d(nbrs_x[0], nbrs_x[1], nbrs_x[2], &g)] );
-
-            /* pick up another atom from the neighbor cell */
-            for ( m = g.str[index_grid_3d(nbrs_x[0], nbrs_x[1], nbrs_x[2], &g)]; 
-                    m < g.end[index_grid_3d(nbrs_x[0], nbrs_x[1], nbrs_x[2], &g)]; ++m )
-            {
-                /* prevent recounting same pairs within a gcell */
-                if ( l != m )
-                {
-                    dvec[0] = my_atoms[m].x[0] - x[0];
-                    dvec[1] = my_atoms[m].x[1] - x[1];
-                    dvec[2] = my_atoms[m].x[2] - x[2];
-                    d = SQR( norm3d( dvec[0], dvec[1], dvec[2] ) );
-
-                    /* further restrict ghost-ghost atom interactions
-                     * to bond cut-off distance */
-                    if ( l >= N && m >= N )
-                    {
-                        flag = (d <= cutoff2 ? TRUE : FALSE);
-                    }
-                    else
-                    {
-                        flag = TRUE;
-                    }
-
-                    if ( d <= cutoff && flag == TRUE )
-                    { 
-                        /* commit far neighbor to list */
-                        far_nbr_list.far_nbr_list.nbr[num_far] = m;
-                        if ( far_nbr_list.far_nbr_list.d != NULL )
-                        {
-                            far_nbr_list.far_nbr_list.d[num_far] = SQRT( d );
-                            rvec_Copy( far_nbr_list.far_nbr_list.dvec[num_far], dvec );
-                        }
-
-                        ++num_far;
-                    }
-                }
-            }
-        }
-
-        ++itr;
-    }   
-
-    Set_End_Index( l, num_far, &far_nbr_list );
-
-    my_num_far = num_far - Start_Index( l, &far_nbr_list );
-
-    /* reallocation check */
-    if ( my_num_far > max_far_nbrs[l] )
-    {
-        *realloc = TRUE;
-    }
-}
-
-
-/* Generate far neighbor lists in full format
- * by scanning the atoms list and applying cutoffs */
-GPU_GLOBAL void k_generate_neighbor_lists_full_opt( reax_atom const * const my_atoms, 
-        simulation_box my_ext_box, grid g, reax_list far_nbr_list,
-        int n, int N, int * const far_nbrs, int * const max_far_nbrs,
-        int * const realloc, real cutoff2 )
-{
-    extern __shared__ cub::WarpScan<int>::TempStorage temp1[];
-    int i, j, k, l, m, itr, num_far, my_num_far, lane_id, itr2;
-    int start, end, offset, flag;
-    real d, cutoff;
-    ivec c, nbrs_x, rel_box, rel_box2;
-    rvec x, dvec;
-
-    l = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
-
-    if ( l >= N )
-    {
-        return;
-    }
-
-    lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize; 
-
-    rvec_Copy( x, my_atoms[l].x );
-    num_far = Start_Index( l, &far_nbr_list );
-
-    /* map this atom to its grid cell indices */
-    if ( l < n )
-    {
-        for ( i = 0; i < 3; ++i )
-        {
-            c[i] = (int) ((x[i] - my_ext_box.min[i]) * g.inv_len[i]);   
-
-            if ( c[i] >= g.native_end[i] )
-            {
-                c[i] = g.native_end[i] - 1;
-            }
-            else if ( c[i] < g.native_str[i] )
-            {
-                c[i] = g.native_str[i];
-            }
-        }
-    }
-    else
-    {
-        for ( i = 0; i < 3; ++i )
-        {
-            c[i] = (int) ((x[i] - my_ext_box.min[i]) * g.inv_len[i]);
-
-            if ( c[i] < 0 )
-            {
-                c[i] = 0;
-            }
-            else if ( c[i] >= g.ncells[i] )
-            {
-                c[i] = g.ncells[i] - 1;
-            }
-        }
-    }
-
-    i = c[0];
-    j = c[1];
-    k = c[2];
-    ivec_Copy( rel_box, g.rel_box[index_grid_3d(i, j, k, &g)] );
-    cutoff = SQR( g.cutoff[index_grid_3d(i, j, k, &g)] );
-
-    /* scan neighboring grid cells within cutoff */
-    itr = 0;
-    while ( g.nbrs_x[index_grid_nbrs(i, j, k, itr, &g)][0] >= 0 )
-    { 
-        ivec_Copy( nbrs_x, g.nbrs_x[index_grid_nbrs(i, j, k, itr, &g)] );
-
-        /* if neighboring grid cell is within cutoff */
-        if ( GPU_DistSqr_to_Special_Point(g.nbrs_cp[index_grid_nbrs(i, j, k, itr, &g)], x) <= cutoff )
-        {
-            start = g.str[index_grid_3d(nbrs_x[0], nbrs_x[1], nbrs_x[2], &g)];
-            end = g.end[index_grid_3d(nbrs_x[0], nbrs_x[1], nbrs_x[2], &g)];
-            ivec_Copy( rel_box2, g.rel_box[index_grid_3d(nbrs_x[0], nbrs_x[1], nbrs_x[2], &g)] );
-
-            /* pick up another atom from the neighbor cell */
-            for ( itr2 = 0, m = start + lane_id;
-                    itr2 < (end - start + warpSize - 1) / warpSize; ++itr2 )
-            {
-                /* prevent recounting same pairs within a gcell */
-                if ( m < end && l != m )
-                {
-                    dvec[0] = my_atoms[m].x[0] - x[0];
-                    dvec[1] = my_atoms[m].x[1] - x[1];
-                    dvec[2] = my_atoms[m].x[2] - x[2];
-                    d = SQR( norm3d( dvec[0], dvec[1], dvec[2] ) );
-                }
-
-                /* further restrict ghost-ghost atom interactions
-                 * to bond cut-off distance */
-                if ( l >= N && m >= N )
-                {
-                    flag = (d <= cutoff2 ? TRUE : FALSE);
-                }
-                else
-                {
-                    flag = TRUE;
-                }
-
-                offset = (m < end && l != m && d <= cutoff && flag == TRUE) ? 1 : 0;
-                flag = (offset == 1) ? TRUE : FALSE;
-                cub::WarpScan<int>(temp1[threadIdx.x / warpSize]).ExclusiveSum(offset, offset);
-
-                if ( flag == TRUE )
-                { 
-                    /* commit far neighbor to list */
-                    far_nbr_list.far_nbr_list.nbr[num_far + offset] = m;
-                    if ( far_nbr_list.far_nbr_list.d != NULL )
-                    {
-                        far_nbr_list.far_nbr_list.d[num_far + offset] = SQRT( d );
-                        rvec_Copy( far_nbr_list.far_nbr_list.dvec[num_far + offset], dvec );
-                    }
-                }
-
-                /* get num_far from thread in last lane */
-                num_far = num_far + offset + (flag == TRUE ? 1 : 0);
-                num_far = cub::ShuffleIndex<WARP_SIZE>( num_far, warpSize - 1, FULL_WARP_MASK );
-
-                m += warpSize;
-            }
-        }
-
-        ++itr;
-    }   
-
-    if ( lane_id == 0 )
-    {
-        Set_End_Index( l, num_far, &far_nbr_list );
-
-        my_num_far = num_far - Start_Index( l, &far_nbr_list );
-
-        /* reallocation check */
-        if ( my_num_far > max_far_nbrs[l] )
-        {
-            *realloc = TRUE;
-        }
-    }
-}
-
-
-/* Estimate the number of entries in the far neighbors list in full format
- * using one thread per atom */
-GPU_GLOBAL void k_estimate_neighbors_full( reax_atom const * const my_atoms, 
-        simulation_box my_ext_box, grid g, int n, int N, int total_cap,
-        int * const far_nbrs, int * const max_far_nbrs, real cutoff2 )
-{
-    int i, j, k, l, m, itr, num_far, flag;
-    real d, cutoff;
-    ivec c, nbrs_x;
-    rvec dvec, x;
-
-    l = blockIdx.x * blockDim.x  + threadIdx.x;
-
-    if ( l >= total_cap )
-    {
-        return;
-    }
-
-    if ( l < N )
-    {
-        num_far = 0;
-        rvec_Copy( x, my_atoms[l].x );
-
-        /* get the coordinates of the atom and compute the grid cell
-         * if atom is locally owned by processor AND not ghost atom */
-        if ( l < n )
-        {
-            for ( i = 0; i < 3; i++ )
-            {
-                c[i] = (int) ((x[i] - my_ext_box.min[i]) * g.inv_len[i]);   
-
-                if ( c[i] >= g.native_end[i] )
-                {
-                    c[i] = g.native_end[i] - 1;
-                }
-                else if ( c[i] < g.native_str[i] )
-                {
-                    c[i] = g.native_str[i];
-                }
-            }
-        }
-        /* same as above, but for ghost atoms */
-        else
-        {
-            for ( i = 0; i < 3; i++ )
-            {
-                c[i] = (int) ((x[i] - my_ext_box.min[i]) * g.inv_len[i]);
-
-                if ( c[i] < 0 )
-                {
-                    c[i] = 0;
-                }
-                else if ( c[i] >= g.ncells[i] )
-                {
-                    c[i] = g.ncells[i] - 1;
-                }
-            }
-        }
-
-        i = c[0];
-        j = c[1];
-        k = c[2];
-
-        cutoff = SQR( g.cutoff[ index_grid_3d(i, j, k, &g) ] );
-
-        itr = 0;
-        while ( g.nbrs_x[index_grid_nbrs(i, j, k, itr, &g)][0] >= 0 )
-        { 
-            ivec_Copy( nbrs_x, g.nbrs_x[index_grid_nbrs(i, j, k, itr, &g)] );
-
-            if ( GPU_DistSqr_to_Special_Point(g.nbrs_cp[index_grid_nbrs(i, j, k, itr, &g)], x) <= cutoff ) 
-            {
-                /* pick up another atom from the neighbor cell */
-                for ( m = g.str[index_grid_3d(nbrs_x[0], nbrs_x[1], nbrs_x[2], &g)]; 
-                        m < g.end[index_grid_3d(nbrs_x[0], nbrs_x[1], nbrs_x[2], &g)]; ++m )
-                {
-                    /* prevent recounting same pairs within a gcell */
-                    if ( l != m )
-                    {
-                        dvec[0] = my_atoms[m].x[0] - x[0];
-                        dvec[1] = my_atoms[m].x[1] - x[1];
-                        dvec[2] = my_atoms[m].x[2] - x[2];
-                        d = SQR( norm3d( dvec[0], dvec[1], dvec[2] ) );
-
-                        /* further restrict ghost-ghost atom interactions
-                         * to bond cut-off distance */
-                        if ( l >= N && m >= N )
-                        {
-                            flag = (d <= cutoff2 ? TRUE : FALSE);
-                        }
-                        else
-                        {
-                            flag = TRUE;
-                        }
-
-                        if ( d <= cutoff && flag == TRUE )
-                        { 
-                            num_far++;
-                        }
-                    }   
-                }
-            }
-            ++itr;
-
-        }   
-    }
-    else
-    {
-        /* used to trigger assignment of max_far_nbrs below */
-        num_far = MIN_NBRS;
-    }
-
-    far_nbrs[l] = num_far;
-    /* round up to the nearest multiple of WARP_SIZE to ensure that reads along
-     * rows can be coalesced */
-    max_far_nbrs[l] = max( ((int) CEIL( num_far * SAFE_ZONE )
-                + warpSize - 1) / warpSize * warpSize, MIN_NBRS );
-}
-
-
-/* Estimate the number of entries in the far neighbors list in full format
- * using one warp of threads per atom */
-GPU_GLOBAL void k_estimate_neighbors_full_opt( reax_atom const * const my_atoms, 
-        simulation_box my_ext_box, grid g, int n, int N, int total_cap,
-        int * const far_nbrs, int * const max_far_nbrs, real cutoff2 )
-{
-    extern __shared__ cub::WarpReduce<int>::TempStorage temp2[];
-    int i, j, k, l, m, itr, num_far, lane_id, flag;
-    real d, cutoff;
-    ivec c, nbrs_x;
-    rvec dvec, x;
-
-    l = (blockIdx.x * blockDim.x + threadIdx.x) / warpSize;
-
-    if ( l >= total_cap )
-    {
-        return;
-    }
-
-    lane_id = (blockIdx.x * blockDim.x + threadIdx.x) % warpSize; 
-
-    if ( l < N )
-    {
-        num_far = 0;
-        rvec_Copy( x, my_atoms[l].x );
-
-        /* get the coordinates of the atom and compute the grid cell
-         * if atom is locally owned by processor AND not ghost atom */
-        if ( l < n )
-        {
-            for ( i = 0; i < 3; i++ )
-            {
-                c[i] = (int) ((x[i] - my_ext_box.min[i]) * g.inv_len[i]);   
-
-                if ( c[i] >= g.native_end[i] )
-                {
-                    c[i] = g.native_end[i] - 1;
-                }
-                else if ( c[i] < g.native_str[i] )
-                {
-                    c[i] = g.native_str[i];
-                }
-            }
-        }
-        /* same as above, but for ghost atoms */
-        else
-        {
-            for ( i = 0; i < 3; i++ )
-            {
-                c[i] = (int) ((x[i] - my_ext_box.min[i]) * g.inv_len[i]);
-
-                if ( c[i] < 0 )
-                {
-                    c[i] = 0;
-                }
-                else if ( c[i] >= g.ncells[i] )
-                {
-                    c[i] = g.ncells[i] - 1;
-                }
-            }
-        }
-
-        i = c[0];
-        j = c[1];
-        k = c[2];
-
-        cutoff = SQR( g.cutoff[index_grid_3d(i, j, k, &g)] );
-
-        itr = 0;
-        while ( g.nbrs_x[index_grid_nbrs(i, j, k, itr, &g)][0] >= 0 )
-        { 
-            ivec_Copy( nbrs_x, g.nbrs_x[index_grid_nbrs(i, j, k, itr, &g)] );
-
-            if ( GPU_DistSqr_to_Special_Point(g.nbrs_cp[index_grid_nbrs(i, j, k, itr, &g)], x) <= cutoff ) 
-            {
-                /* pick up another atom from the neighbor cell */
-                for ( m = g.str[index_grid_3d(nbrs_x[0], nbrs_x[1], nbrs_x[2], &g)] + lane_id; 
-                        m < g.end[index_grid_3d(nbrs_x[0], nbrs_x[1], nbrs_x[2], &g)]; m += warpSize )
-                {
-                    /* prevent recounting same pairs within a gcell */
-                    if ( l != m )
-                    {
-                        dvec[0] = my_atoms[m].x[0] - x[0];
-                        dvec[1] = my_atoms[m].x[1] - x[1];
-                        dvec[2] = my_atoms[m].x[2] - x[2];
-                        d = SQR( norm3d( dvec[0], dvec[1], dvec[2] ) );
-
-                        /* further restrict ghost-ghost atom interactions
-                         * to bond cut-off distance */
-                        if ( l >= N && m >= N )
-                        {
-                            flag = (d <= cutoff2 ? TRUE : FALSE);
-                        }
-                        else
-                        {
-                            flag = TRUE;
-                        }
-
-                        if ( d <= cutoff && flag == TRUE )
-                        { 
-                            num_far++;
-                        }
-                    }   
-                }
-            }
-
-            ++itr;
-        }
-
-        num_far = cub::WarpReduce<int>(temp2[threadIdx.x / warpSize]).Sum(num_far);
-    }
-    else
-    {
-        /* used to trigger assignment of max_far_nbrs below */
-        num_far = MIN_NBRS;
-    }
-
-    if ( lane_id == 0 )
-    {
-        far_nbrs[l] = num_far;
-        /* round up to the nearest multiple of WARP_SIZE to ensure that reads along
-         * rows can be coalesced */
-        max_far_nbrs[l] = max( ((int) CEIL( num_far * SAFE_ZONE )
-                    + warpSize - 1) / warpSize * warpSize, MIN_NBRS );
-    }
-}
-
-
 /* Step 67: flattened cell scan.
  * The per-cell loop above gives each neighbor cell its own pass of the warp,
  * so on cells with fewer than 32 atoms most lanes idle, and the chain of
@@ -718,9 +199,9 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
         rvec const * const pos,
         simulation_box my_ext_box, grid g, reax_list far_nbr_list,
         int n, int N, int * const far_nbrs, int * const max_far_nbrs,
-        int * const realloc, real cutoff2, int write_dist, real gg2, int * const gg_end )
+        int * const realloc, real cutoff2, int write_dist, real gg2 )
 {
-    int l, m, num_far, my_num_far, lane_id, c0, base, flag, offset, done, scan;
+    int l, m, num_far, my_num_far, lane_id, c0, base, flag, offset, done;
     int cnt, cstart, valid, excl, total, t, t0, src, s_start, s_excl, gi;
     lane_mask_t mask;
     real d, cutoff;
@@ -737,23 +218,14 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
     lane_id = threadIdx.x % warpSize;
 
     if ( pos != NULL )
-
     {
-
         x[0] = pos[l][0];
-
         x[1] = pos[l][1];
-
         x[2] = pos[l][2];
-
     }
-
     else
-
     {
-
         rvec_Copy( x, my_atoms[l].x );
-
     }
     num_far = Start_Index( l, &far_nbr_list );
 
@@ -762,14 +234,8 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
     cutoff = SQR( g.cutoff[gi] );
     base = index_grid_nbrs( c[0], c[1], c[2], 0, &g );
 
-    /* step 152 (PUREMD_GHOST_TRIM): gg2 > 0 limits the pairs of two ghost atoms to
-     * that squared distance (GPU_Ghost_Pair_Cutoff). Compare mode (gg_end given): all
-     * pairs are kept, a second scan appends the pairs beyond the limit to the row of a
-     * ghost atom and gg_end marks where they start, so that a reader can tell them */
-    const int nscan = (gg_end != NULL && l >= n) ? 2 : 1;
-
-    for ( scan = 0; scan < nscan; ++scan )
-    {
+    /* step 152 (ghost trim): gg2 > 0 limits the pairs of two ghost atoms to
+     * that squared distance (GPU_Ghost_Pair_Cutoff) */
     done = FALSE;
     for ( c0 = 0; done == FALSE; c0 += WARP_SIZE )
     {
@@ -799,7 +265,7 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
                  * cutoff was kept; with gg2 > 0 the pairs of two ghost atoms end at gg2 */
                 const int in_gg = (l < n || m < n || gg2 < 0.0 || d <= gg2) ? 1 : 0;
                 flag = (d <= cutoff && (l < N || m < N || d <= cutoff2)
-                        && in_gg == 1 - scan) ? TRUE : FALSE;
+                        && in_gg == 1) ? TRUE : FALSE;
             }
 
             mask = __ballot_sync( FULL_WARP_MASK, flag == TRUE );
@@ -817,12 +283,6 @@ GPU_GLOBAL void k_generate_neighbor_lists_full_flat( reax_atom const * const my_
 
             num_far += LANE_POPC( mask );
         }
-    }
-
-    if ( scan == 0 && gg_end != NULL && lane_id == 0 )
-    {
-        gg_end[l] = num_far;
-    }
     }
 
     if ( lane_id == 0 )
@@ -987,11 +447,9 @@ extern "C" rvec const * GPU_Nbr_Pack_Positions( reax_system const * const system
 
 
 extern "C" int GPU_Dist_OTF_Active( control_params const * const control );
-/* step 152, PUREMD_GHOST_TRIM (gpu_forces.cu) */
+/* step 152, ghost trim (gpu_forces.cu) */
 int GPU_Ghost_Trim_Mode( control_params const * const control );
 real GPU_Ghost_Pair_Cutoff( control_params const * const control );
-extern int *gpu_far_gg_end;
-static size_t far_gg_end_size = 0;
 
 /* The far list distances (d, dvec) are read only by the bonded and nonbonded paths
  * that are off when distances are computed on the fly (dist_otf), where they would be
@@ -1019,25 +477,12 @@ extern "C" int GPU_Generate_Neighbor_Lists( reax_system * const system,
             control->gpu_streams[0], __FILE__, __LINE__ );
     cudaStreamSynchronize( control->gpu_streams[0] );
 
-//    k_generate_neighbor_lists_full <<< control->blocks_N, control->gpu_block_size,
-//                                       0, control->gpu_streams[0] >>>
-//        ( system->d_my_atoms, system->my_ext_box, system->d_my_grid,
-//          *(lists[FAR_NBRS]), system->n, system->N,
-//          system->d_far_nbrs, system->d_max_far_nbrs,
-//          &workspace->d_workspace->realloc[RE_FAR_NBRS], SQR( control->bond_cut ) );
     /* flattened neighbor search kernel */
     {
         const int write_dist = Nbr_Write_Dist( control );
         rvec const * const pos = Nbr_Pack_Positions( system, control );
-        /* step 152 (PUREMD_GHOST_TRIM): range of the ghost-ghost pairs; compare mode
-         * keeps all pairs and marks the end of the pairs within the range */
+        /* step 152 (ghost trim): range of the ghost-ghost pairs */
         const real gg = GPU_Ghost_Pair_Cutoff( control );
-        const int gg_cmp = (GPU_Ghost_Trim_Mode( control ) >= 2) ? TRUE : FALSE;
-
-        if ( gg_cmp == TRUE ) {
-            sCudaCheckMalloc( (void **) &gpu_far_gg_end, &far_gg_end_size,
-                    sizeof(int) * system->total_cap, __FILE__, __LINE__ );
-        }
 
         k_generate_neighbor_lists_full_flat <<< control->blocks_warp_N, control->gpu_block_size,
                                             0, control->gpu_streams[0] >>>
@@ -1045,7 +490,7 @@ extern "C" int GPU_Generate_Neighbor_Lists( reax_system * const system,
               *(lists[FAR_NBRS]), system->n, system->N,
               system->d_far_nbrs, system->d_max_far_nbrs,
               &workspace->d_workspace->realloc[RE_FAR_NBRS], SQR( control->bond_cut ),
-              write_dist, (gg > 0.0) ? SQR( gg ) : -1.0, (gg_cmp == TRUE) ? gpu_far_gg_end : NULL );
+              write_dist, (gg > 0.0) ? SQR( gg ) : -1.0 );
     }
     cudaCheckError( );
 
@@ -1083,10 +528,6 @@ void GPU_Estimate_Num_Neighbors( reax_system * const system,
     blocks = system->total_cap * WARP_SIZE / control->gpu_block_size
         + (system->total_cap * WARP_SIZE % control->gpu_block_size == 0 ? 0 : 1);
 
-//    k_estimate_neighbors_full <<< blocks, control->gpu_block_size, 0, control->gpu_streams[0] >>>
-//        ( system->d_my_atoms, system->my_ext_box, system->d_my_grid,
-//          system->n, system->N, system->total_cap,
-//          system->d_far_nbrs, system->d_max_far_nbrs, SQR( control->bond_cut ) );
     {
         rvec const * const pos = Nbr_Pack_Positions( system, control );
 

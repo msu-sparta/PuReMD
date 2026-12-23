@@ -889,11 +889,7 @@ GPU_GLOBAL void k_acks2_forces( reax_atom const * const my_atoms,
 
     if ( upd )
     {
-#if defined(GPU_ATOMIC_EV)
-        atomicAdd( (double *) e_ele, (double) e );
-#else
         e_ele[i] += e;
-#endif
     }
 }
 
@@ -1225,10 +1221,22 @@ static void ACKS2_Matvec( reax_system const * const system,
  * nsum sums */
 static void ACKS2_Alloc( size_t ldv, int nv, int nsum )
 {
+    size_t const V_old = V_size, w_old = w_size;
+
     sCudaCheckMalloc( (void **) &d_V, &V_size, sizeof(rvec2) * ldv * nv,
             __FILE__, __LINE__ );
     sCudaCheckMalloc( (void **) &d_w, &w_size, sizeof(rvec2) * ldv,
             __FILE__, __LINE__ );
+    /* new storage starts at zero: whole-vector copies then never copy entries that no
+     * kernel has written (ghost rows that a solver does not use) */
+    if ( V_size != V_old )
+    {
+        sCudaMemset( d_V, 0, V_size, __FILE__, __LINE__ );
+    }
+    if ( w_size != w_old )
+    {
+        sCudaMemset( d_w, 0, w_size, __FILE__, __LINE__ );
+    }
     sCudaCheckMalloc( (void **) &d_part, &part_size, sizeof(real) * ACKS2_RMAXB * nsum,
             __FILE__, __LINE__ );
     sCudaCheckMalloc( (void **) &d_out, &out_size, sizeof(real) * nsum,
@@ -2275,7 +2283,6 @@ int const * GPU_ACKS2_Row_Order( reax_system const * const system,
         control_params const * const control )
 {
     static int use = -1;
-    char const *e;
 
     if ( control->charge_method != ACKS2_CM || control->nprocs == 1
             || gpu_halo_first_ok == FALSE || control->vlist_cut <= control->nonb_cut )
@@ -2284,9 +2291,7 @@ int const * GPU_ACKS2_Row_Order( reax_system const * const system,
     }
     if ( use < 0 )
     {
-        e = getenv( "PUREMD_ACKS2_SUMS" );
-        use = (e != NULL) ? ((atoi( e ) != 0) ? 1 : 0)
-            : ((GPU_ACKS2_Large_Domains( system, control ) == TRUE) ? 0 : 1);
+        use = (GPU_ACKS2_Large_Domains( system, control ) == TRUE) ? 0 : 1;
     }
 
     return (use == 1) ? gpu_halo_first : NULL;

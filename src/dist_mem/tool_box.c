@@ -24,15 +24,9 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "tool_box.h"
 
   #include "comm_tools.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_tool_box.h"
-
-  #include "reax_comm_tools.h"
-#endif
 
 #include <stdlib.h>
 #include <ctype.h>

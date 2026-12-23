@@ -24,19 +24,11 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "basic_comm.h"
 
   #include "comm_tools.h"
   #include "tool_box.h"
   #include "vector.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_basic_comm.h"
-
-  #include "reax_comm_tools.h"
-  #include "reax_tool_box.h"
-  #include "reax_vector.h"
-#endif
 
 
 typedef void (*dist_packer)( void const * const, void * const, int const * const, int );
@@ -292,43 +284,6 @@ static coll_unpacker Get_Unpacker( int type )
 void Dist( reax_system const * const system, mpi_datatypes * const mpi_data,
         void const * const buf, int buf_type, MPI_Datatype type )
 {
-#if defined(NEUTRAL_TERRITORY)
-    int d, index, ret;
-    mpi_out_data *out_bufs;
-    MPI_Comm comm;
-    MPI_Request req[6];
-    MPI_Status stat[6];
-    dist_packer pack;
-
-    comm = mpi_data->comm_mesh3D;
-    out_bufs = mpi_data->out_nt_buffers;
-    pack = Get_Packer( buf_type );
-
-    /* initiate recvs */
-    for ( d = 0; d < 6; ++d )
-    {
-        ret = MPI_Irecv( Get_Buffer_Offset( buf, system->my_nt_nbrs[d].atoms_str, buf_type ),
-                system->my_nt_nbrs[d].atoms_cnt, type,
-                system->my_nt_nbrs[d].receive_rank, d, comm, &req[d] );
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
-    }
-
-    for ( d = 0; d < 6; ++d )
-    {
-        /* send both messages in dimension d */
-        pack( buf, out_bufs[d].out_atoms, out_bufs[d].index, out_bufs[d].cnt );
-        ret = MPI_Send( out_bufs[d].out_atoms, out_bufs[d].cnt, type,
-                system->my_nt_nbrs[d].rank, d, comm );
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
-    }
-
-    for ( d = 0; d < 6; ++d )
-    {
-        ret = MPI_Waitany( MAX_NT_NBRS, req, &index, stat );
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
-    }
-
-#else
     int d, cnt1, cnt2, ret;
     mpi_out_data *out_bufs;
     MPI_Comm comm;
@@ -460,52 +415,12 @@ void Dist( reax_system const * const system, mpi_datatypes * const mpi_data,
             Check_MPI_Error( ret, __FILE__, __LINE__ );
         }
     }
-#endif
 }
 
 
 void Coll( reax_system const * const system, mpi_datatypes * const mpi_data,
         void * const buf, int buf_type, MPI_Datatype type )
 {   
-#if defined(NEUTRAL_TERRITORY)
-    int d, index, ret;
-    void *in[6];
-    mpi_out_data *out_bufs;
-    MPI_Comm comm;
-    MPI_Request req[6];
-    MPI_Status stat[6];
-    coll_unpacker unpack;
-
-    comm = mpi_data->comm_mesh3D;
-    out_bufs = mpi_data->out_nt_buffers;
-    unpack = Get_Unpacker( buf_type );
-
-    for ( d = 0; d < 6; ++d )
-    {
-        in[d] = mpi_data->in_nt_buffer[d];
-
-        ret = MPI_Irecv( in[d], out_bufs[d].cnt, type,
-                system->my_nt_nbrs[d].rank, d, comm, &req[d] );
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
-    }
-
-    for ( d = 0; d < 6; ++d )
-    {
-        /* send both messages in direction d */
-        ret = MPI_Send( Get_Buffer_Offset( buf, system->my_nt_nbrs[d].atoms_str, buf_type ),
-                system->my_nt_nbrs[d].atoms_cnt, type,
-                system->my_nt_nbrs[d].receive_rank, d, comm );
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
-    }
-    
-    for ( d = 0; d < 6; ++d )
-    {
-        ret = MPI_Waitany( MAX_NT_NBRS, req, &index, stat);
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
-        unpack( in[index], buf, out_bufs[index].index, out_bufs[index].cnt );
-    }
-
-#else
     int d, cnt1, cnt2, ret;
     mpi_out_data *out_bufs;
     MPI_Comm comm;
@@ -632,7 +547,6 @@ void Coll( reax_system const * const system, mpi_datatypes * const mpi_data,
                     buf, out_bufs[2 * d].index, out_bufs[2 * d].cnt );
         }
     }
-#endif
 }
 
 

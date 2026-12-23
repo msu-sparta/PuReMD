@@ -41,7 +41,6 @@ void Init_List_Indices( reax_list * const, int * const );
 }
 #endif
 
-#if defined(LAMMPS_REAX) || defined(PURE_REAX)
 static inline GPU_HOST_DEVICE int Num_Entries( int i, const reax_list * const l )
 {
     assert( l != NULL );
@@ -81,7 +80,6 @@ static inline GPU_HOST_DEVICE void Set_End_Index( int i, int val, const reax_lis
 
     l->end_index[i] = val;
 }
-#endif
 
 
 #endif

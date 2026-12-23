@@ -28,6 +28,7 @@ lib_libpuremd_la_SOURCES = src/shared_mem/allocate.c \
 			   src/shared_mem/control.h \
 			   src/shared_mem/ereaxff.c \
 			   src/shared_mem/ereaxff.h \
+			   src/common/include/ereaxff_elements.h \
 			   src/shared_mem/ffield.c \
 			   src/shared_mem/ffield.h \
 			   src/shared_mem/forces.c \
@@ -133,6 +134,7 @@ lib_libpuremd_openmp_la_SOURCES = src/shared_mem/allocate.c \
 				  src/shared_mem/control.h \
 				  src/shared_mem/ereaxff.c \
 				  src/shared_mem/ereaxff.h \
+				  src/common/include/ereaxff_elements.h \
 				  src/shared_mem/ffield.c \
 				  src/shared_mem/ffield.h \
 				  src/shared_mem/forces.c \
@@ -224,8 +226,6 @@ if BUILD_MPI
 bin_PROGRAMS += bin/puremd-mpi
 bin_puremd_mpi_SOURCES = src/dist_mem/allocate.c \
 			 src/dist_mem/allocate.h \
-			 src/dist_mem/analyze.c \
-			 src/dist_mem/analyze.h \
 			 src/dist_mem/basic_comm.c \
 			 src/dist_mem/basic_comm.h \
 			 src/dist_mem/bond_orders.c \
@@ -245,6 +245,7 @@ bin_puremd_mpi_SOURCES = src/dist_mem/allocate.c \
 			 src/dist_mem/driver.c \
 			 src/dist_mem/ereaxff.c \
 			 src/dist_mem/ereaxff.h \
+			 src/common/include/ereaxff_elements.h \
 			 src/dist_mem/ffield.c \
 			 src/dist_mem/ffield.h \
 			 src/dist_mem/forces.c \
@@ -266,8 +267,6 @@ bin_puremd_mpi_SOURCES = src/dist_mem/allocate.c \
 			 src/dist_mem/lin_alg.h \
 			 src/dist_mem/list.c \
 			 src/dist_mem/list.h \
-			 src/dist_mem/lookup.c \
-			 src/dist_mem/lookup.h \
 			 src/dist_mem/multi_body.c \
 			 src/dist_mem/multi_body.h \
 			 src/dist_mem/neighbors.c \
@@ -313,8 +312,6 @@ AM_NVCCFLAGS = --compiler-options="$(DEFS) $(AM_CFLAGS) -std=c++14 @CFLAGS_EXTRA
 bin_PROGRAMS += bin/puremd-mpi-cuda
 bin_puremd_mpi_cuda_SOURCES = src/dist_mem/allocate.c \
 			      src/dist_mem/allocate.h \
-			      src/dist_mem/analyze.c \
-			      src/dist_mem/analyze.h \
 			      src/dist_mem/basic_comm.c \
 			      src/dist_mem/basic_comm.h \
 			      src/dist_mem/bond_orders.c \
@@ -334,6 +331,7 @@ bin_puremd_mpi_cuda_SOURCES = src/dist_mem/allocate.c \
 			      src/dist_mem/driver.c \
 			      src/dist_mem/ereaxff.c \
 			      src/dist_mem/ereaxff.h \
+			      src/common/include/ereaxff_elements.h \
 			      src/dist_mem/ffield.c \
 			      src/dist_mem/ffield.h \
 			      src/dist_mem/forces.c \
@@ -355,8 +353,6 @@ bin_puremd_mpi_cuda_SOURCES = src/dist_mem/allocate.c \
 			      src/dist_mem/lin_alg.h \
 			      src/dist_mem/list.c \
 			      src/dist_mem/list.h \
-			      src/dist_mem/lookup.c \
-			      src/dist_mem/lookup.h \
 			      src/dist_mem/multi_body.c \
 			      src/dist_mem/multi_body.h \
 			      src/dist_mem/neighbors.c \
@@ -417,8 +413,6 @@ bin_puremd_mpi_cuda_SOURCES = src/dist_mem/allocate.c \
 			      src/dist_mem/cuda/gpu_integrate.h \
 			      src/dist_mem/cuda/gpu_list.cu \
 			      src/dist_mem/cuda/gpu_list.h \
-			      src/dist_mem/cuda/gpu_lookup.cu \
-			      src/dist_mem/cuda/gpu_lookup.h \
 			      src/dist_mem/cuda/gpu_multi_body.cu \
 			      src/dist_mem/cuda/gpu_multi_body.h \
 			      src/dist_mem/cuda/gpu_neighbors.cu \
@@ -463,8 +457,6 @@ AM_HIPCCFLAGS = $(DEFS) $(AM_CFLAGS) -std=c++17 @CFLAGS_EXTRA@ $(CFLAGS) @OMP_CF
 bin_PROGRAMS += bin/puremd-mpi-hip
 bin_puremd_mpi_hip_SOURCES = src/dist_mem/allocate.c \
 			     src/dist_mem/allocate.h \
-			     src/dist_mem/analyze.c \
-			     src/dist_mem/analyze.h \
 			     src/dist_mem/basic_comm.c \
 			     src/dist_mem/basic_comm.h \
 			     src/dist_mem/bond_orders.c \
@@ -484,6 +476,7 @@ bin_puremd_mpi_hip_SOURCES = src/dist_mem/allocate.c \
 			     src/dist_mem/driver.c \
 			     src/dist_mem/ereaxff.c \
 			     src/dist_mem/ereaxff.h \
+			     src/common/include/ereaxff_elements.h \
 			     src/dist_mem/ffield.c \
 			     src/dist_mem/ffield.h \
 			     src/dist_mem/forces.c \
@@ -505,8 +498,6 @@ bin_puremd_mpi_hip_SOURCES = src/dist_mem/allocate.c \
 			     src/dist_mem/lin_alg.h \
 			     src/dist_mem/list.c \
 			     src/dist_mem/list.h \
-			     src/dist_mem/lookup.c \
-			     src/dist_mem/lookup.h \
 			     src/dist_mem/multi_body.c \
 			     src/dist_mem/multi_body.h \
 			     src/dist_mem/neighbors.c \
@@ -567,8 +558,6 @@ bin_puremd_mpi_hip_SOURCES = src/dist_mem/allocate.c \
 			     src/dist_mem/hip/gpu_integrate.h \
 			     src/dist_mem/hip/gpu_list.cu \
 			     src/dist_mem/hip/gpu_list.h \
-			     src/dist_mem/hip/gpu_lookup.cu \
-			     src/dist_mem/hip/gpu_lookup.h \
 			     src/dist_mem/hip/gpu_multi_body.cu \
 			     src/dist_mem/hip/gpu_multi_body.h \
 			     src/dist_mem/hip/gpu_neighbors.cu \

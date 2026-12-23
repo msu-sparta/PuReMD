@@ -32,166 +32,6 @@
 #include <string.h>
 
 
-/* mgpu step 151 (diagnostic, PUREMD_EVT_TIMING=1): host time of the parts of the atom
- * exchange of a reneighboring step, printed as means over the exchanges so far by the
- * first and the last rank after every 20 exchanges; nothing else changes */
-enum
-{
-    EVT_T_COUNT = 0, EVT_T_PACK = 1, EVT_T_MPI = 2, EVT_T_UNPACK = 3,
-    EVT_BIN = 4, EVT_REORDER = 5,
-    EVT_B_COUNT = 6, EVT_B_PACK = 7, EVT_B_MPI = 8, EVT_B_UNPACK = 9,
-    EVT_BIN_BNDRY = 10, EVT_NUM = 11,
-};
-static int evt_on = -1;
-static int evt_base = -1;
-static double evt_t[EVT_NUM];
-static long evt_n = 0;
-
-
-#if defined(NEUTRAL_TERRITORY)
-void Setup_NT_Comm( reax_system * const system, control_params * const control,
-                 mpi_datatypes * const mpi_data )
-{
-    int i, d;
-    real bndry_cut;
-    neighbor_proc *nbr_pr;
-    simulation_box *my_box;
-    ivec nbr_coords, nbr_recv_coords;
-    ivec r[12] = {
-        {0, 0, -1}, // -z
-        {0, 0, +1}, // +z
-        {0, -1, 0}, // -y
-        {-1, -1, 0}, // -x-y
-        {-1, 0, 0}, // -x
-        {-1, +1, 0},  // -x+y
-
-        {0, 0, +1}, // +z
-        {0, 0, -1}, // -z
-        {0, +1, 0}, // +y
-        {+1, +1, 0}, // +x+y
-        {+1, 0, 0}, // +x
-        {+1, -1, 0}  // +x-y
-    };
-    my_box = &system->my_box;
-    bndry_cut = system->bndry_cuts.ghost_cutoff;
-    system->num_nt_nbrs = MAX_NT_NBRS;
-
-    /* identify my neighbors */
-    for ( i = 0; i < system->num_nt_nbrs; ++i )
-    {
-        nbr_pr = &system->my_nt_nbrs[i];
-        ivec_Sum( nbr_coords, system->my_coords, r[i] ); /* actual nbr coords */
-        MPI_Cart_rank( mpi_data->comm_mesh3D, nbr_coords, &nbr_pr->rank );
-        
-        /* set the rank of the neighbor processor in the receiving direction */
-        ivec_Sum( nbr_recv_coords, system->my_coords, r[i + 6] ); /* actual nbr coords */
-        MPI_Cart_rank( mpi_data->comm_mesh3D, nbr_recv_coords, &nbr_pr->receive_rank );
-
-        for ( d = 0; d < 3; ++d )
-        {
-            /* determine the boundary area with this nbr */
-            if ( r[i][d] < 0 )
-            {
-                nbr_pr->bndry_min[d] = my_box->min[d];
-                nbr_pr->bndry_max[d] = my_box->min[d] + bndry_cut;
-            }
-            else if ( r[i][d] > 0 )
-            {
-                nbr_pr->bndry_min[d] = my_box->max[d] - bndry_cut;
-                nbr_pr->bndry_max[d] = my_box->max[d];
-            }
-            else
-            {
-                nbr_pr->bndry_min[d] = my_box->min[d];
-                nbr_pr->bndry_max[d] = my_box->max[d];
-            }
-
-            /* determine if it is a periodic neighbor */
-            if ( nbr_coords[d] < 0 )
-            {
-                nbr_pr->prdc[d] = -1;
-            }
-            else if ( nbr_coords[d] >= control->procs_by_dim[d] )
-            {
-                nbr_pr->prdc[d] = 1;
-            }
-            else
-            {
-                nbr_pr->prdc[d] = 0;
-            }
-        }
-
-    }
-}
-
-
-static int Sort_Neutral_Territory( reax_system *system, int dir, mpi_out_data *out_bufs, int write )
-{
-    int i, cnt;
-    reax_atom *atoms;
-    neighbor_proc *nbr_pr;
-
-    cnt = 0;
-    atoms = system->my_atoms;
-    /* place each atom into the appropriate outgoing list */
-    nbr_pr = &system->my_nt_nbrs[dir];
-
-    for ( i = 0; i < system->n; ++i )
-    {
-        if ( nbr_pr->bndry_min[0] <= atoms[i].x[0]
-                && atoms[i].x[0] < nbr_pr->bndry_max[0]
-                && nbr_pr->bndry_min[1] <= atoms[i].x[1]
-                && atoms[i].x[1] < nbr_pr->bndry_max[1]
-                && nbr_pr->bndry_min[2] <= atoms[i].x[2]
-                && atoms[i].x[2] < nbr_pr->bndry_max[2] )
-        {
-            if ( write )
-            {
-                out_bufs[dir].index[out_bufs[dir].cnt] = i;
-                out_bufs[dir].cnt++;
-            }
-            else
-            {
-                cnt++;
-            }
-        }
-    }
-
-    return cnt;
-}
-
-
-void Estimate_NT_Atoms( reax_system * const system, mpi_datatypes * const mpi_data )
-{
-    int d;
-    mpi_out_data *out_bufs;
-    neighbor_proc *nbr;
-
-    out_bufs = mpi_data->out_nt_buffers;
-
-    for ( d = 0; d < 6; ++d )
-    {
-        /* count the number of atoms in each processor's outgoing list */
-        nbr = &system->my_nt_nbrs[d];
-        nbr->est_send = Sort_Neutral_Territory( system, d, out_bufs, 0 );
-
-        /* estimate the space needed based on the count above */
-        nbr->est_send = MAX( MIN_SEND, nbr->est_send * SAFER_ZONE_NT );
-
-        /* allocate the estimated space */
-        out_bufs[d].index = scalloc( 2 * nbr->est_send, sizeof(int),
-                __FILE__, __LINE__ );
-        out_bufs[d].out_atoms = scalloc( 2 * nbr->est_send, sizeof(real),
-                __FILE__, __LINE__ );
-
-        /* sort the atoms to their outgoing buffers */
-        // TODO: to call or not to call?
-        //Sort_Neutral_Territory( system, d, out_bufs, 1 );
-    }
-}
-#endif
-
-
 /* Note: filename must be NULL-terminated before calling this function */
 void Check_MPI_Error( int code, const char * const filename, int line )
 {
@@ -679,7 +519,6 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
     neighbor_proc *nbr1, *nbr2;
     MPI_Aint extent, lower_bound;
     size_t type_size;
-    double evt_w[8];
     /* the messages as bytes: bmul bytes per record */
     MPI_Datatype mtype;
     int bmul;
@@ -721,17 +560,7 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
             cnt[i] = 0;
         }
 
-        if ( evt_base >= 0 )
-        {
-            evt_w[0] = MPI_Wtime( );
-        }
-
         count_func( system, start, end, d, out_bufs, cnt );
-
-        if ( evt_base >= 0 )
-        {
-            evt_w[1] = MPI_Wtime( );
-        }
 
         for ( i = 2 * d; i < 6; ++i )
         {
@@ -746,11 +575,6 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
         }
 
         sort_func( system, start, end, d, out_bufs, mpi_data );
-
-        if ( evt_base >= 0 )
-        {
-            evt_w[2] = MPI_Wtime( );
-        }
 
         start = end;
 
@@ -791,18 +615,8 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
                 nbr1->rank, 2 * d + 1, comm, MPI_STATUS_IGNORE );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
 
-        if ( evt_base >= 0 )
-        {
-            evt_w[3] = MPI_Wtime( );
-        }
-
         unpack( system, end, mpi_data->in1_buffer, cnt1, nbr1, d );
         end += cnt1;
-
-        if ( evt_base >= 0 )
-        {
-            evt_w[4] = MPI_Wtime( );
-        }
 
         /* recv and unpack atoms from nbr2 in dimension d */
         ret = MPI_Probe( nbr2->rank, 2 * d, comm, &stat2 );
@@ -824,33 +638,14 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
                 nbr2->rank, 2 * d, comm, MPI_STATUS_IGNORE );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
 
-        if ( evt_base >= 0 )
-        {
-            evt_w[5] = MPI_Wtime( );
-        }
-
         unpack( system, end, mpi_data->in2_buffer, cnt2, nbr2, d );
         end += cnt2;
-
-        if ( evt_base >= 0 )
-        {
-            evt_w[6] = MPI_Wtime( );
-        }
 
         ret = MPI_Wait( &req1, MPI_STATUS_IGNORE );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
         ret = MPI_Wait( &req2, MPI_STATUS_IGNORE );
         Check_MPI_Error( ret, __FILE__, __LINE__ );
 
-        if ( evt_base >= 0 )
-        {
-            evt_w[7] = MPI_Wtime( );
-            evt_t[evt_base + EVT_T_COUNT] += evt_w[1] - evt_w[0];
-            evt_t[evt_base + EVT_T_PACK] += evt_w[2] - evt_w[1];
-            evt_t[evt_base + EVT_T_MPI] += (evt_w[3] - evt_w[2]) + (evt_w[5] - evt_w[4])
-                + (evt_w[7] - evt_w[6]);
-            evt_t[evt_base + EVT_T_UNPACK] += (evt_w[4] - evt_w[3]) + (evt_w[6] - evt_w[5]);
-        }
     }
 
     return end;
@@ -858,7 +653,7 @@ int SendRecv( reax_system * const system, mpi_datatypes * const mpi_data,
 
 
 /* The atoms that change rank in a reneighboring step, for the atom exchange on the
- * device (PUREMD_RENBR_DEVICE): the steps of SendRecv with the transfer functions,
+ * device: the steps of SendRecv with the transfer functions,
  * applied to a list that holds only the atoms outside of the box of this rank instead
  * of to all atoms of the rank. The atoms take the same way as in Comm_Atoms (one
  * dimension after the other, forwarded by the rank that receives them) and arrive in
@@ -928,7 +723,7 @@ int Comm_Transfer_List( reax_system const * const system, mpi_datatypes * const 
         {
             if ( (size_t) (ocnt[p] + add[p]) >= (size_t) INT_MAX / sizeof(mpi_atom) )
             {
-                fprintf( stderr, "[ERROR] p%d: PUREMD_RENBR_DEVICE: a message of %d atoms that change rank does not fit an MPI count\n",
+                fprintf( stderr, "[ERROR] p%d: reneighboring on the device: a message of %d atoms that change rank does not fit an MPI count\n",
                         system->my_rank, ocnt[p] + add[p] );
                 MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
             }
@@ -978,7 +773,7 @@ int Comm_Transfer_List( reax_system const * const system, mpi_datatypes * const 
             Check_MPI_Error( ret, __FILE__, __LINE__ );
             if ( bytes == MPI_UNDEFINED || bytes % (int) sizeof(mpi_atom) != 0 )
             {
-                fprintf( stderr, "[ERROR] p%d: PUREMD_RENBR_DEVICE: message of atoms that change rank with a part of a record\n",
+                fprintf( stderr, "[ERROR] p%d: reneighboring on the device: message of atoms that change rank with a part of a record\n",
                         system->my_rank );
                 MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
             }
@@ -1040,64 +835,7 @@ void Comm_Atoms( reax_system * const system, control_params * const control,
     time = Get_Time( );
 #endif
 
-    if ( renbr == TRUE && evt_on < 0 )
-    {
-        char const * const e = getenv( "PUREMD_EVT_TIMING" );
-
-        evt_on = (e != NULL && atoi( e ) == 1) ? TRUE : FALSE;
-    }
-
-    if ( renbr == TRUE && evt_on == TRUE )
-    {
-        /* the same calls as below, with the time of each part */
-        int k;
-        double w[5];
-
-        evt_base = EVT_T_COUNT;
-        system->n = SendRecv( system, mpi_data, mpi_data->mpi_atom_type,
-                &Count_Transfer_Atoms, &Sort_Transfer_Atoms,
-                &Unpack_Transfer_Message, TRUE );
-        evt_base = -1;
-
-        w[0] = MPI_Wtime( );
-        Bin_My_Atoms( system, workspace );
-        w[1] = MPI_Wtime( );
-        Reorder_My_Atoms( system );
-        w[2] = MPI_Wtime( );
-
-        evt_base = EVT_B_COUNT;
-        system->N = SendRecv( system, mpi_data, mpi_data->boundary_atom_type,
-                &Count_Boundary_Atoms, &Sort_Boundary_Atoms,
-                &Unpack_Exchange_Message, TRUE );
-        evt_base = -1;
-
-        w[3] = MPI_Wtime( );
-        Bin_Boundary_Atoms( system );
-        w[4] = MPI_Wtime( );
-
-        evt_t[EVT_BIN] += w[1] - w[0];
-        evt_t[EVT_REORDER] += w[2] - w[1];
-        evt_t[EVT_BIN_BNDRY] += w[4] - w[3];
-        ++evt_n;
-
-        if ( evt_n % 20 == 0 && (system->my_rank == 0 || system->my_rank == control->nprocs - 1) )
-        {
-            w[0] = 0.0;
-            for ( k = 0; k < EVT_NUM; ++k )
-            {
-                w[0] += evt_t[k];
-            }
-            fprintf( stderr, "[INFO] p%d: atom exchange on the host, mean of %ld (n %d, N %d), ms: all %.3f | transfer: count %.3f pack %.3f MPI %.3f unpack %.3f | bin %.3f reorder %.3f | boundary: count %.3f pack %.3f MPI %.3f unpack %.3f | bin ghosts %.3f\n",
-                    system->my_rank, evt_n, system->n, system->N, 1.0e3 * w[0] / evt_n,
-                    1.0e3 * evt_t[EVT_T_COUNT] / evt_n, 1.0e3 * evt_t[EVT_T_PACK] / evt_n,
-                    1.0e3 * evt_t[EVT_T_MPI] / evt_n, 1.0e3 * evt_t[EVT_T_UNPACK] / evt_n,
-                    1.0e3 * evt_t[EVT_BIN] / evt_n, 1.0e3 * evt_t[EVT_REORDER] / evt_n,
-                    1.0e3 * evt_t[EVT_B_COUNT] / evt_n, 1.0e3 * evt_t[EVT_B_PACK] / evt_n,
-                    1.0e3 * evt_t[EVT_B_MPI] / evt_n, 1.0e3 * evt_t[EVT_B_UNPACK] / evt_n,
-                    1.0e3 * evt_t[EVT_BIN_BNDRY] / evt_n );
-        }
-    }
-    else if ( renbr == TRUE )
+    if ( renbr == TRUE )
     {
         /* transfer ownership of any previous local atoms
          * which have moved outside of this processor's local sim. box */

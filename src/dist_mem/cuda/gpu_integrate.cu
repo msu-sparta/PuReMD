@@ -319,7 +319,6 @@ static int gpu_grid_gen = 0;
 static int grid_box_gen = 0;
 
 
-#if !defined(GPU_DEVICE_PACK)
 /* copy positions of ghost atoms [str, str + k) from their source atoms
  * and shift them by dx along dimension dim (periodic image) */
 GPU_GLOBAL void k_self_ghost_positions( reax_atom * const my_atoms,
@@ -339,7 +338,6 @@ GPU_GLOBAL void k_self_ghost_positions( reax_atom * const my_atoms,
     my_atoms[str + i].x[2] = my_atoms[index[i]].x[2];
     my_atoms[str + i].x[dim] += dx;
 }
-#endif
 
 
 /* Device-side equivalent of the position update in Comm_Atoms on steps
@@ -356,7 +354,6 @@ static int ghost_pos_ev_ok = FALSE;
 static int GPU_Comm_Positions_Self( reax_system * const system,
         control_params * const control, mpi_datatypes * const mpi_data )
 {
-#if !defined(GPU_DEVICE_PACK)
     int d, k, cnt, blocks;
     neighbor_proc const * nbr;
 
@@ -403,9 +400,6 @@ static int GPU_Comm_Positions_Self( reax_system * const system,
     }
 
     return TRUE;
-#else
-    return FALSE;
-#endif
 }
 
 
@@ -531,6 +525,21 @@ GPU_DEVICE static inline int Rebuild_Boundary_Cell( rvec const x,
         {
             c[d] = geo->ncells[d] - 1;
         }
+
+        /* the side of the box in each dimension, as in Get_Boundary_Grid_Cell */
+        if ( x[d] < geo->box_min[d] )
+        {
+            c[d] = MIN( c[d], geo->native_str[d] - 1 );
+        }
+        else if ( x[d] >= geo->box_max[d] )
+        {
+            c[d] = MAX( c[d], geo->native_end[d] );
+        }
+        else
+        {
+            c[d] = MIN( MAX( c[d], geo->native_str[d] ), geo->native_end[d] - 1 );
+        }
+        c[d] = MIN( MAX( c[d], 0 ), geo->ncells[d] - 1 );
 
         if ( c[d] < geo->native_str[d] || c[d] >= geo->native_end[d] )
         {
@@ -902,7 +911,6 @@ static int GPU_Comm_Atoms_Self( reax_system * const system,
         control_params const * const control, storage * const workspace,
         mpi_datatypes * const mpi_data )
 {
-#if !defined(GPU_DEVICE_PACK)
     static reax_atom *d_atoms = NULL;
     static size_t d_atoms_size = 0;
     static unsigned long long *d_keys = NULL;
@@ -1175,9 +1183,6 @@ static int GPU_Comm_Atoms_Self( reax_system * const system,
     cudaStreamSynchronize( s );
 
     return TRUE;
-#else
-    return FALSE;
-#endif
 }
 
 
@@ -1194,8 +1199,7 @@ static int GPU_Comm_Atoms_Self( reax_system * const system,
  *  - the grid cells of the ghost atoms.
  * Everything is built in separate buffers. The ranks decide together (MPI_Allreduce)
  * whether the result is taken; if one rank cannot build it (capacity, a case that
- * the host treats as an error), all ranks take the host path for that step.
- * PUREMD_RENBR_DEVICE=2 builds it, takes the host path and compares all values. */
+ * the host treats as an error), all ranks take the host path for that step. */
 
 typedef struct
 {
@@ -1209,14 +1213,10 @@ typedef struct
     int rcnt[6];
 } renbr_dev_result;
 
+/* 1: reneighboring steps on the device (several ranks), 0: on the host (one rank) */
 static int renbr_dev_mode = -1;
-/* TRUE with PUREMD_RENBR_DEVICE=2: the note about the first reneighboring step, which
- * always goes through the host, is then printed */
-static int renbr_dev_show = FALSE;
 static reax_atom *rd_atoms = NULL;
 static size_t rd_atoms_size = 0;
-static int *rd_h_grid = NULL;
-static size_t rd_h_grid_size = 0;
 static long rd_n_dev = 0, rd_n_host = 0;
 /* why this rank could not build the last reneighboring step on the device (0: it could):
  * 1 preconditions, 2 atoms of the rank after the transfer, 3 ghost atoms (periodic images),
@@ -1233,18 +1233,7 @@ static int Renbr_Dev_Mode( reax_system const * const system,
 {
     if ( renbr_dev_mode == -1 )
     {
-        char const * const e = getenv( "PUREMD_RENBR_DEVICE" );
-
-        /* always with several ranks; PUREMD_RENBR_DEVICE=2 is the test mode */
-        renbr_dev_mode = (control->nprocs > 1) ? ((e != NULL && atoi( e ) == 2) ? 2 : 1) : 0;
-#if defined(GPU_DEVICE_PACK)
-        renbr_dev_mode = 0;
-#endif
-        renbr_dev_show = (renbr_dev_mode == 2) ? TRUE : FALSE;
-        if ( renbr_dev_mode == 2 && system->my_rank == MASTER_NODE )
-        {
-            fprintf( stderr, "[INFO] reneighboring steps: atoms sorted and ghost atoms exchanged on the device (PUREMD_RENBR_DEVICE=2): built, compared with the host exchange, host result used\n" );
-        }
+        renbr_dev_mode = (control->nprocs > 1) ? 1 : 0;
     }
 
     return renbr_dev_mode;
@@ -1832,7 +1821,7 @@ static int Renbr_Dev_Build( reax_system * const system,
             Check_MPI_Error( ret, __FILE__, __LINE__ );
             if ( bytes_in == MPI_UNDEFINED || bytes_in % (int) sizeof(boundary_atom) != 0 )
             {
-                fprintf( stderr, "[ERROR] p%d: PUREMD_RENBR_DEVICE: message of ghost atoms with a part of a record\n",
+                fprintf( stderr, "[ERROR] p%d: reneighboring on the device: message of ghost atoms with a part of a record\n",
                         system->my_rank );
                 MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
             }
@@ -1921,16 +1910,6 @@ static int Renbr_Dev_Build( reax_system * const system,
 
         sCudaMemcpyAsync( h_out, d_err, sizeof(int) * 2,
                 cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
-        if ( renbr_dev_mode == 2 )
-        {
-            /* grid cell ranges for the comparison: the host path overwrites them */
-            srealloc_check( (void **) &rd_h_grid, &rd_h_grid_size, sizeof(int) * 2 * total,
-                    TRUE, SAFE_ZONE, __FILE__, __LINE__ );
-            sCudaMemcpyAsync( rd_h_grid, system->d_my_grid.str, sizeof(int) * total,
-                    cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
-            sCudaMemcpyAsync( rd_h_grid + total, system->d_my_grid.end, sizeof(int) * total,
-                    cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
-        }
         cudaStreamSynchronize( s );
     }
 
@@ -2013,129 +1992,6 @@ static void Renbr_Dev_Commit( reax_system * const system,
 
     cudaStreamSynchronize( s );
     ++rd_n_dev;
-}
-
-
-/* PUREMD_RENBR_DEVICE=2: the atoms built on the device against those of Comm_Atoms
- * (called after it, before anything of it is copied to the device) */
-static void Renbr_Dev_Compare( reax_system const * const system,
-        control_params const * const control, mpi_datatypes const * const mpi_data,
-        renbr_dev_result const * const res, int built )
-{
-    static long steps = 0, not_built = 0, diffs = 0;
-    static reax_atom *h_atoms = NULL;
-    static size_t h_atoms_size = 0;
-    static int *h_idx = NULL;
-    static size_t h_idx_size = 0;
-    int i, k, p, shown;
-    long nd;
-    reax_atom const *a, *b;
-    grid const * const g = &system->my_grid;
-    cudaStream_t const s = control->gpu_streams[0];
-
-    ++steps;
-    nd = 0;
-    shown = 0;
-
-#define RD_DIFF( cond, ... ) \
-    if ( cond ) { ++nd; if ( diffs == 0 && shown < 8 ) { ++shown; fprintf( stderr, __VA_ARGS__ ); } }
-
-    if ( built == FALSE )
-    {
-        ++not_built;
-    }
-    else
-    {
-        RD_DIFF( res->n != system->n || res->N != system->N,
-                "[INFO] p%d: device n %d N %d, host n %d N %d\n",
-                system->my_rank, res->n, res->N, system->n, system->N );
-
-        for ( p = 0; p < 6; ++p )
-        {
-            RD_DIFF( res->rstr[p] != system->my_nbrs[p].atoms_str
-                    || res->rcnt[p] != system->my_nbrs[p].atoms_cnt
-                    || res->scnt[p] != mpi_data->out_buffers[p].cnt,
-                    "[INFO] p%d: neighbor %d: device ghosts %d + %d, list %d; host %d + %d, list %d\n",
-                    system->my_rank, p, res->rstr[p], res->rcnt[p], res->scnt[p],
-                    system->my_nbrs[p].atoms_str, system->my_nbrs[p].atoms_cnt,
-                    mpi_data->out_buffers[p].cnt );
-
-            if ( res->scnt[p] > 0 && res->scnt[p] == mpi_data->out_buffers[p].cnt )
-            {
-                srealloc_check( (void **) &h_idx, &h_idx_size, sizeof(int) * res->scnt[p],
-                        TRUE, SAFE_ZONE, __FILE__, __LINE__ );
-                sCudaMemcpyAsync( h_idx, mpi_data->d_out_buffers[p].index,
-                        sizeof(int) * res->scnt[p], cudaMemcpyDeviceToHost, s,
-                        __FILE__, __LINE__ );
-                cudaStreamSynchronize( s );
-                for ( i = 0; i < res->scnt[p]; ++i )
-                {
-                    RD_DIFF( h_idx[i] != mpi_data->out_buffers[p].index[i],
-                            "[INFO] p%d: list %d entry %d: device %d, host %d\n",
-                            system->my_rank, p, i, h_idx[i],
-                            mpi_data->out_buffers[p].index[i] );
-                }
-            }
-        }
-
-        if ( res->n == system->n && res->N == system->N )
-        {
-            srealloc_check( (void **) &h_atoms, &h_atoms_size, sizeof(reax_atom) * res->N,
-                    TRUE, SAFE_ZONE, __FILE__, __LINE__ );
-            sCudaMemcpyAsync( h_atoms, rd_atoms, sizeof(reax_atom) * res->N,
-                    cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
-            cudaStreamSynchronize( s );
-
-            for ( i = 0; i < res->N; ++i )
-            {
-                a = &h_atoms[i];
-                b = &system->my_atoms[i];
-                k = (a->orig_id != b->orig_id || a->type != b->type
-                        || a->num_bonds != b->num_bonds || a->num_hbonds != b->num_hbonds
-                        || a->x[0] != b->x[0] || a->x[1] != b->x[1] || a->x[2] != b->x[2]
-                        || a->q != b->q || a->imprt_id != b->imprt_id) ? 1 : 0;
-                if ( i < res->n )
-                {
-                    for ( p = 0; p < 3; ++p )
-                    {
-                        if ( a->v[p] != b->v[p] || a->f_old[p] != b->f_old[p] )
-                        {
-                            k = 1;
-                        }
-                    }
-                    for ( p = 0; p < 4; ++p )
-                    {
-                        if ( a->s[p] != b->s[p] || a->t[p] != b->t[p] )
-                        {
-                            k = 1;
-                        }
-                    }
-                }
-                RD_DIFF( k != 0,
-                        "[INFO] p%d: atom %d (%s): device id %d type %d x %.15g %.15g %.15g q %.15g import %d; host id %d type %d x %.15g %.15g %.15g q %.15g import %d\n",
-                        system->my_rank, i, (i < res->n) ? "native" : "ghost",
-                        a->orig_id, a->type, a->x[0], a->x[1], a->x[2], a->q, a->imprt_id,
-                        b->orig_id, b->type, b->x[0], b->x[1], b->x[2], b->q, b->imprt_id );
-            }
-        }
-
-        for ( i = 0; i < g->total; ++i )
-        {
-            RD_DIFF( rd_h_grid[i] != g->str[i] || rd_h_grid[g->total + i] != g->end[i],
-                    "[INFO] p%d: grid cell %d: device %d to %d, host %d to %d\n",
-                    system->my_rank, i, rd_h_grid[i], rd_h_grid[g->total + i],
-                    g->str[i], g->end[i] );
-        }
-    }
-#undef RD_DIFF
-
-    diffs += nd;
-
-    if ( steps == 1 || steps % 20 == 0 )
-    {
-        fprintf( stderr, "[INFO] p%d: reneighboring on the device against the host exchange: %ld steps, %ld differing values, %ld steps not built on the device (n %d, N %d)\n",
-                system->my_rank, steps, diffs, not_built, system->n, system->N );
-    }
 }
 
 
@@ -2378,73 +2234,6 @@ static void GPU_Update_Grid( reax_system * const system, control_params * const 
 
 
 
-/* mgpu step 151 (diagnostic, PUREMD_EVT_TIMING=1): wall time of the parts of a
- * reneighboring step of the NVE integrator, the device idle at every mark (so the
- * step itself is slower with the switch); one line per 20 such steps from the first
- * and the last rank, with the force computation of the other steps for comparison */
-enum
-{
-    EVS_TO_HOST = 0, EVS_HOST = 1, EVS_LISTS = 2, EVS_REALLOC = 3, EVS_TO_DEV = 4,
-    EVS_RESET = 5, EVS_NBRS = 6, EVS_FORCES = 7, EVS_FORCES_ORD = 8, EVS_NUM = 9
-};
-static int evs_on = -1;
-static double evs_t[EVS_NUM], evs_last = 0.0;
-static long evs_n = 0, evs_n_ord = 0;
-
-static int Evs_On( void )
-{
-    if ( evs_on < 0 ) {
-        char const * const e = getenv( "PUREMD_EVT_TIMING" );
-        int i;
-
-        evs_on = (e != NULL && atoi( e ) == 1) ? TRUE : FALSE;
-        for ( i = 0; i < EVS_NUM; ++i ) {
-            evs_t[i] = 0.0;
-        }
-    }
-
-    return evs_on;
-}
-
-/* slot < 0: start of an interval */
-static void Evs_Mark( int slot )
-{
-    double now;
-
-    if ( Evs_On( ) == FALSE ) {
-        return;
-    }
-
-    cudaDeviceSynchronize( );
-    now = MPI_Wtime( );
-    if ( slot >= 0 ) {
-        evs_t[slot] += now - evs_last;
-    }
-    evs_last = now;
-}
-
-static void Evs_Print( reax_system const * const system, control_params const * const control )
-{
-    int i;
-
-    if ( evs_n % 20 == 0 && (system->my_rank == MASTER_NODE || system->my_rank == control->nprocs - 1) ) {
-        fprintf( stderr, "[INFO] p%d: reneighboring step, mean of %ld (n %d, N %d), ms: atoms to host %.3f | exchange on the %s %.3f | exchange lists %.3f | reallocation %.3f | atoms to device %.3f | grid, reset %.3f | neighbor list %.3f | forces %.3f (other steps %.3f)\n",
-                system->my_rank, evs_n, system->n, system->N,
-                1.0e3 * evs_t[EVS_TO_HOST] / evs_n,
-                (renbr_dev_mode == 1) ? "device" : "host", 1.0e3 * evs_t[EVS_HOST] / evs_n,
-                1.0e3 * evs_t[EVS_LISTS] / evs_n, 1.0e3 * evs_t[EVS_REALLOC] / evs_n,
-                1.0e3 * evs_t[EVS_TO_DEV] / evs_n, 1.0e3 * evs_t[EVS_RESET] / evs_n,
-                1.0e3 * evs_t[EVS_NBRS] / evs_n, 1.0e3 * evs_t[EVS_FORCES] / evs_n,
-                (evs_n_ord > 0) ? 1.0e3 * evs_t[EVS_FORCES_ORD] / evs_n_ord : 0.0 );
-        for ( i = 0; i < EVS_NUM; ++i ) {
-            evs_t[i] = 0.0;
-        }
-        evs_n = 0;
-        evs_n_ord = 0;
-    }
-}
-
-
 /* One step of velocity Verlet for the NVE, Berendsen NVT, Nose-Hoover NVT and
  * Berendsen NPT (isotropic and semi-isotropic) ensembles (control->ensemble). They
  * differ only in the update of the velocities and the box: the first half step of
@@ -2522,17 +2311,14 @@ static int GPU_Velocity_Verlet_Step( reax_system *system, control_params *contro
                 && GPU_Comm_Atoms_Self( system, control, workspace, mpi_data ) == TRUE ) {
             host_comm = FALSE;
         } else if ( renbr == TRUE && Renbr_Dev_Mode( system, control ) != 0 ) {
-            /* several ranks: the atoms of a reneighboring step on the device
-             * (PUREMD_RENBR_DEVICE) */
-            Evs_Mark( -1 );
+            /* several ranks: the atoms of a reneighboring step on the device */
             rd_built = Renbr_Dev_Build( system, control, mpi_data, &rd_res );
-            if ( rd_built == TRUE && renbr_dev_mode == 1 ) {
+            if ( rd_built == TRUE ) {
                 Renbr_Dev_Commit( system, control, workspace, mpi_data, &rd_res );
                 host_comm = FALSE;
                 rd_done = TRUE;
-                Evs_Mark( EVS_HOST );
-            } else if ( renbr_dev_mode == 1 ) {
-                if ( rd_n_host < 3 && (renbr_dev_show == TRUE || rd_n_dev > 0)
+            } else {
+                if ( rd_n_host < 3 && rd_n_dev > 0
                         && system->my_rank == MASTER_NODE ) {
                     fprintf( stderr, "[INFO] step %d: reneighboring on the device not possible on at least one rank (after %ld steps on the device), exchange on the host\n",
                             data->step, rd_n_dev );
@@ -2545,55 +2331,28 @@ static int GPU_Velocity_Verlet_Step( reax_system *system, control_params *contro
         }
 
         if ( host_comm == TRUE ) {
-            if ( renbr == TRUE ) {
-                Evs_Mark( -1 );
-            }
             GPU_Copy_Atoms_Device_to_Host( system, control );
-            if ( renbr == TRUE ) {
-                Evs_Mark( EVS_TO_HOST );
-            }
             Comm_Atoms( system, control, data, workspace, mpi_data, renbr );
 
             if ( renbr == TRUE ) {
                 host_atoms_cap = system->total_cap;
-                Evs_Mark( EVS_HOST );
-                if ( renbr_dev_mode == 2 ) {
-                    Renbr_Dev_Compare( system, control, mpi_data, &rd_res, rd_built );
-                }
             }
         }
 
-#if defined(GPU_DEVICE_PACK)
-        if ( renbr == TRUE ) {
-            //TODO: remove once Comm_Atoms ported
-            GPU_Copy_MPI_Data_Host_to_Device( control, mpi_data );
-        }
-#else
         if ( renbr == TRUE && (host_comm == TRUE || rd_done == TRUE) ) {
             GPU_Copy_Self_Ghost_Index_Host_to_Device( system, control, mpi_data );
-            Evs_Mark( EVS_LISTS );
         }
-#endif
 
         GPU_Init_Block_Sizes( system, control );
 
         verlet_part1_done = TRUE;
     }
 
-    if ( renbr == TRUE ) {
-        Evs_Mark( -1 );
-    }
     GPU_Reallocate_Part2( system, control, data, workspace, lists, mpi_data );
-    if ( renbr == TRUE ) {
-        Evs_Mark( EVS_REALLOC );
-    }
 
     if ( gpu_copy == FALSE ) {
         if ( host_comm == TRUE ) {
             GPU_Copy_Atoms_Host_to_Device( system, control );
-        }
-        if ( renbr == TRUE ) {
-            Evs_Mark( EVS_TO_DEV );
         }
 
         if ( renbr == TRUE && control->reneighbor_disp != 0 ) {
@@ -2605,9 +2364,6 @@ static int GPU_Velocity_Verlet_Step( reax_system *system, control_params *contro
         }
 
         GPU_Reset( system, control, data, workspace, lists, renbr );
-        if ( renbr == TRUE ) {
-            Evs_Mark( EVS_RESET );
-        }
 
         gpu_copy = TRUE;
     }
@@ -2631,17 +2387,11 @@ static int GPU_Velocity_Verlet_Step( reax_system *system, control_params *contro
             }
         }
     }
-    if ( renbr == TRUE ) {
-        Evs_Mark( EVS_NBRS );
-    } else {
-        Evs_Mark( -1 );
-    }
 
     if ( ret == SUCCESS ) {
         ret = GPU_Compute_Forces( system, control, data, workspace,
                 lists, out_control, mpi_data );
     }
-    Evs_Mark( (renbr == TRUE) ? EVS_FORCES : EVS_FORCES_ORD );
 
     if ( ret == SUCCESS ) {
         Velocity_Verlet_Part2( system, control, dt );
@@ -2664,14 +2414,6 @@ static int GPU_Velocity_Verlet_Step( reax_system *system, control_params *contro
         gpu_copy = FALSE;
         gen_nbr_list = FALSE;
 
-        if ( Evs_On( ) == TRUE ) {
-            if ( renbr == TRUE ) {
-                ++evs_n;
-                Evs_Print( system, control );
-            } else {
-                ++evs_n_ord;
-            }
-        }
     }
 
     return ret;

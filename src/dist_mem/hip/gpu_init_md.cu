@@ -20,7 +20,6 @@
 #include "../grid.h"
 #include "../init_md.h"
 #include "../io_tools.h"
-#include "../lookup.h"
 #include "../random.h"
 #include "../reset_tools.h"
 #include "../smooth.h"
@@ -68,7 +67,6 @@ static void GPU_Init_System( reax_system * const system, control_params * const 
     GPU_Compute_Center_of_Mass( system, control, workspace,
             data, mpi_data, mpi_data->comm_mesh3D );
 
-//    Reposition_Atoms( system, control, data, mpi_data );
 
     /* initialize velocities so that desired init T can be attained */
     if ( control->restart == FALSE
@@ -297,24 +295,6 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
     control->num_threads = 1;
 #endif
 
-    /* tabulate_long_range > 0 is not used on GPUs: the direct evaluation is used.
-     * With the table, the energies of the water benchmark were wrong from step 0 in this
-     * code, in the CUDA code this work started from, and in the host code (-3.6e6,
-     * -5.1e6 and -5.4e6 kcal/mol against -6.66e6 without the table, different for each
-     * number of ranks), and the temperature rose by tens of K per step. On GPUs the
-     * direct evaluation is also the fast path (the charge solver builds its FSAI
-     * preconditioner only without the table). */
-    if ( control->tabulate > 0 )
-    {
-        if ( system->my_rank == MASTER_NODE )
-        {
-            fprintf( stderr, "[WARNING] tabulate_long_range = %d is ignored on GPUs: the long-range interactions are evaluated directly (the table gave wrong energies in tests, and the direct evaluation is the fast path on GPUs)\n",
-                    control->tabulate );
-        }
-
-        control->tabulate = 0;
-    }
-
     /* reaxff_smooth 2 changes the potential of force fields fitted to canonical
      * ReaxFF (smooth.h) */
     if ( control->reaxff_smooth >= REAXFF_SMOOTH_TAPER_2020
@@ -346,33 +326,9 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
         MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
     }
 
-#if !defined(GPU_KERNEL_ATOMIC) || defined(GPU_ATOMIC_EV) || defined(GPU_STREAM_SINGLE_ACCUM)
-    /* the smooth ReaxFF variants (smooth.h) are implemented in the kernels of the
-     * default build only (GPU_KERNEL_ATOMIC defined, GPU_ATOMIC_EV and
-     * GPU_STREAM_SINGLE_ACCUM not defined) */
-    if ( control->reaxff_smooth > 0 )
-    {
-        if ( system->my_rank == MASTER_NODE )
-        {
-            fprintf( stderr, "[ERROR] reaxff_smooth = %d needs a build with GPU_KERNEL_ATOMIC and without GPU_ATOMIC_EV and GPU_STREAM_SINGLE_ACCUM (reax_types.h). Terminating...\n",
-                    control->reaxff_smooth );
-            fflush( stderr );
-        }
-
-        MPI_Barrier( MPI_COMM_WORLD );
-        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
-    }
-
-    if ( control->ereaxff == TRUE )
-    {
-        Input_Error( system->my_rank, "ereaxff = 1 needs a build with GPU_KERNEL_ATOMIC and without"
-                " GPU_ATOMIC_EV and GPU_STREAM_SINGLE_ACCUM (reax_types.h)" );
-    }
-#endif
 
     Init_MPI_Datatypes( system, workspace, mpi_data );
 
-#if !defined(GPU_DEVICE_PACK)
     for ( int ii = 0; ii < MAX_NBRS; ++ii )
     {
         mpi_data->d_out_buffers[ii].cnt = -1;
@@ -381,30 +337,7 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
         mpi_data->d_out_buffers[ii].out_atoms = NULL;
         mpi_data->d_out_buffers[ii].out_atoms_size = 0;
     }
-#endif
 
-#if defined(GPU_DEVICE_PACK)
-    if ( MPIX_Query_rocm_support( ) != 1 )
-    {
-        fprintf( stderr, "[ERROR] ROCm device-side MPI buffer packing/unpacking enabled "
-                "but no ROCm-aware support detected. Terminating...\n" );
-        MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
-    }
-
-    mpi_data->d_in1_buffer = NULL;
-    mpi_data->d_in1_buffer_size = 0;
-    mpi_data->d_in2_buffer = NULL;
-    mpi_data->d_in2_buffer_size = 0;
-
-    for ( i = 0; i < MAX_NBRS; ++i )
-    {
-        mpi_data->d_out_buffers[i].cnt = 0;
-        mpi_data->d_out_buffers[i].index = NULL;
-        mpi_data->d_out_buffers[i].index_size = 0;
-        mpi_data->d_out_buffers[i].out_atoms = NULL;
-        mpi_data->d_out_buffers[i].out_atoms_size = 0;
-    }
-#endif
 
     GPU_Init_Simulation_Data( system, control, data );
 
@@ -449,11 +382,6 @@ extern "C" void GPU_Initialize( reax_system * const system, control_params * con
     GPU_Init_Lists( system, control, data, workspace, lists, mpi_data );
 
     Init_Output_Files( system, control, out_control, mpi_data );
-
-    if ( control->tabulate > 0 )
-    {
-        Make_LR_Lookup_Table( system, control, workspace, mpi_data );
-    }
 
     /* settings that are valid but cost time or accuracy without a sign in the output */
     if ( system->my_rank == MASTER_NODE )

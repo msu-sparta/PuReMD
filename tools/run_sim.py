@@ -1051,7 +1051,7 @@ if __name__ == '__main__':
             test_cases.append(
                 TestCase('petn_48256',
                     path.join(data_dir, 'petn/petn_48256.pdb'),
-                    path.join(data_dir, 'petn/ffield.petn'),
+                    path.join(data_dir, 'petn/ffield.budzien'),
                     params=control_params, result_header_fmt=header_fmt_str,
                     result_header = header_str, result_body_fmt=body_fmt_str,
                     geo_format=['1'], result_file=result_file,

@@ -47,7 +47,7 @@ extern int *gpu_ghost_src;
 extern int gpu_ghost_src_ok;
 /* several ranks: device halo exchange usable (gpu_copy.cu) */
 extern int gpu_halo_ok;
-/* mgpu step 151 (PUREMD_QEQ_GHOST_X, see gpu_spar_lin_alg.cu) */
+/* mgpu step 151 (ghost solution, see gpu_spar_lin_alg.cu) */
 extern int gpu_qeq_gx_x0;
 extern int gpu_qeq_gx_final;
 extern int gpu_qeq_gx_cnt;
@@ -326,82 +326,6 @@ void Sort_Matrix_Rows( sparse_matrix * const A, storage * const workspace,
 }
 
 
-/* PUREMD_QEQ_GHOST_X=2: the exchange of x that mode 1 skips is done here, the ghost
- * entries are compared with what this rank holds, and the local values are kept (the run
- * goes on as with mode 1). which: 0 initial guess, 1 solution */
-static void Ghost_X_Check( reax_system const * const system,
-        control_params const * const control, storage const * const workspace,
-        mpi_datatypes * const mpi_data, int which, cudaStream_t s )
-{
-    static void *h_loc = NULL, *h_ref = NULL;
-    static size_t loc_size = 0, ref_size = 0;
-    static double stat[6] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
-    static int calls = 0;
-    const int ng = system->N - system->n;
-    int i, ret;
-    double d, all[6];
-    rvec2 *loc, *ref;
-
-    if ( ng > 0 )
-    {
-        sCudaHostAllocCheck( &h_loc, &loc_size, sizeof(rvec2) * ng,
-                cudaHostAllocPortable, TRUE, SAFE_ZONE, __FILE__, __LINE__ );
-        sCudaHostAllocCheck( &h_ref, &ref_size, sizeof(rvec2) * ng,
-                cudaHostAllocPortable, TRUE, SAFE_ZONE, __FILE__, __LINE__ );
-        sCudaMemcpyAsync( h_loc, &workspace->d_workspace->x[system->n], sizeof(rvec2) * ng,
-                cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
-    }
-    GPU_Halo_Dist( system, mpi_data, (void *) workspace->d_workspace->x, RVEC2_PTR_TYPE,
-            control->gpu_block_size, s );
-    if ( ng > 0 )
-    {
-        sCudaMemcpyAsync( h_ref, &workspace->d_workspace->x[system->n], sizeof(rvec2) * ng,
-                cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
-        sCudaMemcpyAsync( &workspace->d_workspace->x[system->n], h_loc, sizeof(rvec2) * ng,
-                cudaMemcpyHostToDevice, s, __FILE__, __LINE__ );
-        cudaStreamSynchronize( s );
-
-        loc = (rvec2 *) h_loc;
-        ref = (rvec2 *) h_ref;
-        /* stat: entries compared, entries that differ, largest difference; per kind */
-        for ( i = 0; i < ng; ++i )
-        {
-            d = FABS( loc[i][0] - ref[i][0] );
-            if ( FABS( loc[i][1] - ref[i][1] ) > d )
-            {
-                d = FABS( loc[i][1] - ref[i][1] );
-            }
-            stat[which] += 1.0;
-            if ( d != 0.0 )
-            {
-                stat[2 + which] += 1.0;
-            }
-            if ( d > stat[4 + which] )
-            {
-                stat[4 + which] = d;
-            }
-        }
-    }
-
-    if ( which == 1 )
-    {
-        ++calls;
-        if ( calls <= 4 || calls % 250 == 0 )
-        {
-            ret = MPI_Allreduce( stat, all, 4, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
-            Check_MPI_Error( ret, __FILE__, __LINE__ );
-            ret = MPI_Allreduce( &stat[4], &all[4], 2, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
-            Check_MPI_Error( ret, __FILE__, __LINE__ );
-            if ( system->my_rank == MASTER_NODE )
-            {
-                fprintf( stderr, "[INFO] QEQ_GHOST_X test after %d solves: ghost entries of the initial guess compared %.0f, differing %.0f, largest difference %.3e; of the solution compared %.0f, differing %.0f, largest difference %.3e\n",
-                        calls, all[0], all[2], all[4], all[1], all[3], all[5] );
-            }
-        }
-    }
-}
-
-
 static void Spline_Extrapolate_Charges_QEq( reax_system const * const system,
         control_params const * const control,
         simulation_data const * const data,
@@ -410,7 +334,7 @@ static void Spline_Extrapolate_Charges_QEq( reax_system const * const system,
 {
     int nx;
 
-    /* mgpu step 151 (PUREMD_QEQ_GHOST_X): once the history of the ghost atoms holds the
+    /* mgpu step 151 (ghost solution): once the history of the ghost atoms holds the
      * last solutions, their initial guess is extrapolated here like that of the native
      * atoms and the solver does not exchange x before its first product */
     nx = system->n;
@@ -431,20 +355,6 @@ static void Spline_Extrapolate_Charges_QEq( reax_system const * const system,
           workspace->d_workspace->s, workspace->d_workspace->t,
           workspace->d_workspace->b, workspace->d_workspace->x, nx );
     cudaCheckError( );
-
-    if ( gpu_qeq_gx_x0 == TRUE && GPU_QEq_Ghost_X( system, control ) == 2 )
-    {
-        Ghost_X_Check( system, control, workspace, mpi_data, 0, s );
-    }
-}
-
-
-static void Spline_Extrapolate_Charges_EE( reax_system const * const system,
-        control_params const * const control,
-        simulation_data const * const data,
-        storage const * const workspace,
-        mpi_datatypes const * const mpi_data, cudaStream_t s )
-{
 }
 
 
@@ -511,22 +421,6 @@ static void Setup_Preconditioner_QEq( reax_system const * const system,
 #if defined(LOG_PERFORMANCE)
     Update_Timing_Info( &time, &data->timing.cm_solver_pre_comp );
 #endif
-}
-
-
-static void Setup_Preconditioner_EE( reax_system const * const system,
-        control_params const * const control,
-        simulation_data * const data, storage * const workspace,
-        mpi_datatypes const * const mpi_data, cudaStream_t s )
-{
-}
-
-
-static void Setup_Preconditioner_ACKS2( reax_system const * const system,
-        control_params const * const control,
-        simulation_data * const data, storage * const workspace,
-        mpi_datatypes const * const mpi_data, cudaStream_t s )
-{
 }
 
 
@@ -727,7 +621,7 @@ static void Calculate_Charges_QEq( reax_system const * const system,
     u = all_sum[0] / all_sum[1];
 
 #if defined(DUAL_SOLVER)
-    /* mgpu step 151 (PUREMD_QEQ_GHOST_X): the solver kept the ghost entries of x equal to
+    /* mgpu step 151 (ghost solution): the solver kept the ghost entries of x equal to
      * those of their owners, so the charge and the history of the last solutions are set
      * for the ghost atoms as for the native ones, without an exchange */
     if ( control->nprocs > 1 && GPU_QEq_Ghost_X( system, control ) != 0 )
@@ -737,10 +631,6 @@ static void Calculate_Charges_QEq( reax_system const * const system,
             real *dq;
 
             gpu_qeq_gx_final = FALSE;
-            if ( GPU_QEq_Ghost_X( system, control ) == 2 )
-            {
-                Ghost_X_Check( system, control, workspace, mpi_data, 1, s );
-            }
 
             sCudaCheckMalloc( &workspace->d_workspace->scratch[5],
                     &workspace->d_workspace->scratch_size[5],
@@ -850,117 +740,6 @@ static void Calculate_Charges_QEq( reax_system const * const system,
 }
 
 
-static void Calculate_Charges_EE( reax_system const * const system,
-        control_params const * const control,
-        storage const * const workspace,
-        mpi_datatypes * const mpi_data, cudaStream_t s )
-{
-}
-
-
-static void Calculate_Charges_ACKS2( reax_system const * const system,
-        control_params const * const control,
-        storage const * const workspace,
-        mpi_datatypes * const mpi_data, cudaStream_t s )
-{
-}
-
-
-#if defined(DUAL_SOLVER)
-/* see PUREMD_QCHECK in QEq */
-static void Charge_Check_QEq( reax_system const * const system,
-        control_params const * const control, simulation_data * const data,
-        storage * const workspace, mpi_datatypes * const mpi_data, int iters,
-        real tol, cudaStream_t s )
-{
-    int i, it, ret, dg;
-    real u, d, loc[2], glob[2], st[2], gt[2], mx, gmx, res[2], dia[8], est, gest;
-    reax_atom *at;
-    rvec2 *xt, *zt;
-
-    GPU_Dual_CG_Last_Res( res );
-    at = (reax_atom *) malloc( sizeof(reax_atom) * (system->n + 1) );
-    xt = (rvec2 *) malloc( sizeof(rvec2) * (system->n + 1) );
-    zt = (rvec2 *) malloc( sizeof(rvec2) * (system->n + 1) );
-    if ( at == NULL || xt == NULL || zt == NULL )
-    {
-        fprintf( stderr, "[ERROR] p%d: PUREMD_QCHECK: no memory\n", system->my_rank );
-        MPI_Abort( MPI_COMM_WORLD, INSUFFICIENT_MEMORY );
-    }
-
-    /* charges of this step */
-    sCudaMemcpyAsync( at, system->d_my_atoms, sizeof(reax_atom) * system->n,
-            cudaMemcpyDeviceToHost, s, __FILE__, __LINE__ );
-    cudaStreamSynchronize( s );
-
-    /* residual of the solution as it is, and what the preconditioner makes of it */
-    dg = GPU_Dual_CG_Diag( system, control, data, workspace,
-            &workspace->d_workspace->H, workspace->d_workspace->b,
-            workspace->d_workspace->x, mpi_data, dia, zt, s );
-
-    it = GPU_Dual_CG_Tight( system, control, data, workspace,
-            &workspace->d_workspace->H, workspace->d_workspace->b, tol,
-            workspace->d_workspace->x, xt, mpi_data, s );
-
-    loc[0] = 0.0;
-    loc[1] = 0.0;
-    for ( i = 0; i < system->n; ++i )
-    {
-        loc[0] += xt[i][0];
-        loc[1] += xt[i][1];
-    }
-    ret = MPI_Allreduce( loc, glob, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
-    u = glob[0] / glob[1];
-
-    st[0] = 0.0;
-    st[1] = (real) system->n;
-    mx = 0.0;
-    for ( i = 0; i < system->n; ++i )
-    {
-        d = at[i].q - (xt[i][0] - u * xt[i][1]);
-        st[0] += d * d;
-        if ( FABS( d ) > mx )
-        {
-            mx = FABS( d );
-        }
-    }
-    ret = MPI_Allreduce( st, gt, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
-    ret = MPI_Allreduce( &mx, &gmx, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
-
-    /* estimate of the charge error from the preconditioned residuals: z_s - u z_t */
-    est = 0.0;
-    for ( i = 0; dg == TRUE && i < system->n; ++i )
-    {
-        d = zt[i][0] - u * zt[i][1];
-        est += d * d;
-    }
-    ret = MPI_Allreduce( &est, &gest, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
-
-    if ( system->my_rank == MASTER_NODE )
-    {
-        fprintf( stderr, "[INFO] QCHECK step %d: %d iterations, charges against the solve continued to %.0e (%d more): rms difference %.3e, largest %.3e (e); residuals at the stop %.3e %.3e",
-                data->step, iters, tol, it, SQRT( gt[0] / gt[1] ), gmx, res[0], res[1] );
-        if ( dg == TRUE )
-        {
-            fprintf( stderr, "; recomputed |D^-1 r|/|b| %.3e %.3e, sqrt(r.Mr) %.3e %.3e, |Mr|/|b| %.3e %.3e, rms of Mr_s - u Mr_t %.3e",
-                    SQRT( dia[0] / dia[6] ), SQRT( dia[1] / dia[7] ), SQRT( FABS( dia[2] ) ),
-                    SQRT( FABS( dia[3] ) ), SQRT( dia[4] / dia[6] ), SQRT( dia[5] / dia[7] ),
-                    SQRT( gest / gt[1] ) );
-        }
-        fprintf( stderr, "\n" );
-    }
-
-    free( zt );
-    free( xt );
-    free( at );
-}
-#endif
-
-
 /* Main driver method for QEq kernel
  *  1) init / setup routines for preconditioning of linear solver
  *  2) compute preconditioner
@@ -985,34 +764,7 @@ void QEq( reax_system const * const system, control_params const * const control
         Compute_Preconditioner_QEq( system, control, data, workspace, mpi_data, s );
     }
 
-//    switch ( control->cm_init_guess_type )
-//    {
-//    case SPLINE:
-        Spline_Extrapolate_Charges_QEq( system, control, data, workspace, mpi_data, s );
-//        break;
-//
-//    case TF_FROZEN_MODEL_LSTM:
-//#if defined(HAVE_TENSORFLOW)
-//        if ( data->step < control->cm_init_guess_win_size )
-//        {
-//            Spline_Extrapolate_Charges_QEq( system, control, data, workspace, mpi_data, s );
-//        }
-//        else
-//        {
-//            Predict_Charges_TF_LSTM( system, control, data, workspace );
-//        }
-//#else
-//        fprintf( stderr, "[ERROR] Tensorflow support disabled. Re-compile to enable. Terminating...\n" );
-//        exit( INVALID_INPUT );
-//#endif
-//        break;
-//
-//    default:
-//        fprintf( stderr, "[ERROR] Unrecognized solver initial guess type (%d). Terminating...\n",
-//              control->cm_init_guess_type );
-//        exit( INVALID_INPUT );
-//        break;
-//    }
+    Spline_Extrapolate_Charges_QEq( system, control, data, workspace, mpi_data, s );
 
     switch ( control->cm_solver_type )
     {
@@ -1114,32 +866,6 @@ void QEq( reax_system const * const system, control_params const * const control
 
 #if defined(LOG_PERFORMANCE)
     data->timing.cm_solver_iters += iters;
-#endif
-
-#if defined(DUAL_SOLVER)
-    /* diagnostic, off by default: PUREMD_QCHECK=<k> compares the charges of every
-     * k-th step with those of the same solve continued to the tolerance
-     * PUREMD_QCHECK_TOL (default 1e-12); the run itself is not changed */
-    {
-        static int qcheck = -1;
-        static real qcheck_tol = 1.0e-12;
-
-        if ( qcheck < 0 )
-        {
-            char const * const e = getenv( "PUREMD_QCHECK" );
-            char const * const e2 = getenv( "PUREMD_QCHECK_TOL" );
-
-            qcheck = (e != NULL && atoi( e ) > 0) ? atoi( e ) : 0;
-            if ( e2 != NULL && atof( e2 ) > 0.0 )
-            {
-                qcheck_tol = atof( e2 );
-            }
-        }
-        if ( qcheck > 0 && control->cm_solver_type == CG_S && data->step % qcheck == 0 )
-        {
-            Charge_Check_QEq( system, control, data, workspace, mpi_data, iters, qcheck_tol, s );
-        }
-    }
 #endif
 }
 

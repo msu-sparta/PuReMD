@@ -1,10 +1,11 @@
-3.8 (December 2026): eReaxFF (explicit electrons) on CPUs and GPUs.
+3.8 (December 2026): eReaxFF (explicit electrons) on CPUs and GPUs; review fixes and cleanup.
 - eReaxFF (3.8.1; M. M. Islam et al., J. Chem. Theory Comput. 12 (2016) 3463) in the
   shared-memory programs and the GPU programs (CUDA and HIP), keyword ereaxff 1:
   electrons (element El) and holes (element Ho) with charge -1 and +1, which change the
   valency and the number of valence electrons of the atoms near them, and the energy
   eelec of their interactions (column of the .pot file). The core charges and valency
-  changes of the elements are in a table (ereaxff.c). puremd-mpi stops at the start with eReaxFF.
+  changes of the elements are in a table (src/common/include/ereaxff_elements.h since
+  3.8.5). puremd-mpi stops at the start with eReaxFF.
 - Fixed charges (3.8.1, charge_method 3): the charges of the geometry or restart file;
   the atoms of a MOLCHARGE line share its charge equally.
 - Charge groups for ACKS2 (3.8.1): every electron and hole, and the atoms of each
@@ -25,6 +26,50 @@
   date. Measured, total time per step against 3.8.3: slab on 4 GPUs -20 % (A100) and
   -16 % (MI300A), water_78480 with ACKS2 on 4 GPUs -9 % and -5 %; ACKS2 without
   electrons and more than 200,000 atoms per GPU keeps the settings of 3.8.3.
+- Fix (3.8.5): ghost atoms that lie exactly on a face of the subdomain (for example an
+  atom at x = 0 whose periodic image lies at x = box length) could be put into a native
+  cell of the grid, because (L + 2c) / c rounds to 7.999999999999999 for some box lengths;
+  the run then stopped in Bin_Boundary_Atoms ("map was unexpected"). This happened for
+  zno_6912 with vlist_buffer 2.0 on any number of ranks, CPU and GPU, also in the code
+  of 2024. Ghost atoms are now binned by their position relative to the subdomain:
+  below it at most into the last ghost cell below, at or above its upper face at least
+  into the first ghost cell above.
+- Fix (3.8.5): the GMRES solver of the shared-memory code returned the iteration count
+  of a thread-private variable when it did not converge.
+- Fix (3.8.5): file names are written with snprintf; new ACKS2 solver storage on GPUs
+  starts at zero, so copies of whole vectors never read entries that no kernel wrote.
+- PETN benchmark (3.8.5): an intact periodic crystal of 3,328 molecules (96,512 atoms)
+  with the force field of Budzien, Thompson and Zybin (2009, ffield.budzien), heated to
+  300 K at 0.1 fs. The PETN state of earlier versions was partly decomposed and heated
+  up by itself in NVE in any program.
+- Cleanup (3.8.5), no change of results (energies, forces and trajectories of the
+  benchmarks identical to 3.8.4 on 1 and 4 GPUs and on 4 CPU ranks):
+  - removed from the distributed-memory code: the tabulation of the long range
+    interactions (ignored with a warning before), trajectories with MPI I/O (traj_method 1 now
+    prints a warning and writes as traj_method 0), the molecular, dipole and diffusion
+    analyses, restraints and the repositioning of atoms (their keywords were ignored),
+    the parse branches and fields of all ignored keywords (one table and one warning
+    now), old EE and ACKS2 paths of the GPU charge code
+    that nothing called, the configure options for the neutral
+    territory method and for the LAMMPS library mode (they did not build), and the
+    application cases of the ICHOLT, ILUT and ILUTP preconditioners, which the
+    distributed-memory code does not compute;
+  - removed from the GPU programs: test modes and diagnostics behind environment
+    variables (PUREMD_GPU_HALO, PUREMD_HALO_DIRECT_COLL, PUREMD_FSAI_SELF_IMAGES,
+    PUREMD_MGPU_AUTO_WIN/WARM/CONFIRM/RECHECK, now constants 16/100/500/20000,
+    PUREMD_HALO_DIRECT=2, PUREMD_GHOST_TRIM 2 and 3, PUREMD_QCHECK, PUREMD_EVT_TIMING,
+    PUREMD_ACKS2_SUMS, PUREMD_MEMFIX_*_SHIFT, PUREMD_FSAI_ORDER, PUREMD_QEQ_GHOST_X,
+    PUREMD_RENBR_DEVICE), build switches with one value in use, 38 kernels that nothing
+    launched, about 30 unused variables, and stale commented-out code; the HIP sources
+    are generated again from the CUDA sources;
+  - one eReaxFF element table for both codes (src/common/include/ereaxff_elements.h).
+  The environment variables that remain are listed in the manual.
+- Manual (3.8.5): version 3.8; the main text describes the keywords that a simulation
+  sets, a supplementary appendix the advanced options (charge solver details, GPU
+  settings, keywords of one code only, ignored keywords, variables for developers);
+  new sections on eReaxFF and fixed charges and on running the GPU programs; the
+  keywords random_vel, include_polarization_energy, press_mode and num_threads are
+  documented.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on

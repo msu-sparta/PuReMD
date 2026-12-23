@@ -30,7 +30,7 @@ extern int gpu_vdw_pack_gen;
 /* layout of f_vdw_clmb in the current step, see gpu_nonbonded.cu */
 extern int gpu_f_vdw_clmb_soa;
 extern cudaEvent_t pack_ev;
-/* step 152, PUREMD_GHOST_TRIM (gpu_forces.cu) */
+/* step 152, ghost trim (gpu_forces.cu) */
 extern int gpu_ghost_trim_now;
 extern int *gpu_bond_hop_dev;
 extern int *gpu_bond_stamp_dev;
@@ -55,9 +55,7 @@ GPU_DEVICE void GPU_Add_dBond_to_Forces( int i, int pj,
         rvec * const f, reax_list * const bond_list, rvec * const f_i )
 {
     int j, pk, sym_index;
-#if defined(GPU_KERNEL_ATOMIC)
     int k;
-#endif
     real C1dbo, C2dbo, C3dbo;
     real C1dbopi, C2dbopi, C3dbopi, C4dbopi;
     real C1dbopi2, C2dbopi2, C3dbopi2, C4dbopi2;
@@ -90,12 +88,8 @@ GPU_DEVICE void GPU_Add_dBond_to_Forces( int i, int pj,
         /* 2nd, dBO, dDelta, dBOpi, dBOpi2 */
         rvec_Scale( temp, -(C2dbo + C2dDelta + C3dbopi + C3dbopi2), BL.dBOp[pk] );
 
-#if defined(GPU_KERNEL_ATOMIC)
         k = BL.nbr[pk];
         atomic_rvecAdd( f[k], temp );
-#else
-        atomic_rvecAdd( BL.f_bo[pk], temp );
-#endif
     }
 
     /* 1st, dBO; 1st, dBO; 2nd dBOpi; 2nd dBO_pi2 */
@@ -116,12 +110,8 @@ GPU_DEVICE void GPU_Add_dBond_to_Forces( int i, int pj,
         /* 3rd, dBO; 3rd, dDelta; 4th, dBOpi; 4th, dBOpi2 */
         rvec_Scale( temp, -(C3dbo + C3dDelta + C4dbopi + C4dbopi2), BL.dBOp[pk] );
 
-#if defined(GPU_KERNEL_ATOMIC)
         k = BL.nbr[pk];
         atomic_rvecAdd( f[k], temp );
-#else
-        atomic_rvecAdd( BL.f_bo[pk], temp );
-#endif
     }
 
     /* 1st, dBO; 1st, dBO; 2nd, dBOpi; 2nd, dBOpi2 */
@@ -136,11 +126,7 @@ GPU_DEVICE void GPU_Add_dBond_to_Forces( int i, int pj,
     /* 1st, dBOpi2 */
     rvec_ScaledAdd( temp, -C1dbopi2, BL.dln_BOp_pi2[pj] );
 
-#if defined(GPU_KERNEL_ATOMIC)
     atomic_rvecAdd( f[j], temp );
-#else
-    atomic_rvecAdd( BL.f_bo[pj], temp );
-#endif
 
 #undef BL
 }
@@ -165,198 +151,6 @@ GPU_GLOBAL void k_bond_order_part1( reax_atom const * const my_atoms,
     Deltap[i] = total_bond_order[i] - sbp[type_i].valency_bo;
     Deltap_boc[i] = total_bond_order[i] - sbp[type_i].valency_val;
     total_bond_order[i] = 0.0; 
-}
-
-
-/* Main BO calculations */
-GPU_GLOBAL void k_bond_order_part2( reax_atom const * const my_atoms, real const * const gp_l,
-        single_body_parameters const * const sbp, two_body_parameters const * const tbp,
-        real * const total_bond_order, real const * const Deltap, real const * const Deltap_boc,
-        reax_list bond_list, int num_atom_types, int N, int smooth )
-{
-    int i, j, pj, type_i, type_j;
-    int start_i, end_i, tbp_ij;
-    real f1, f2, f3, f4, f5, f4f5, exp_f4, exp_f5;
-    real exp_p1i, exp_p2i, exp_p1j, exp_p2j;
-    real temp, u1_ij, u1_ji, Cf1A_ij, Cf1B_ij, Cf1_ij, Cf1_ji;
-    real Cf45_ij, Cf45_ji;
-    real A0_ij, A1_ij, A2_ij, A2_ji, A3_ij, A3_ji;
-    real total_bond_order_i;
-#define BL (bond_list.bond_list_gpu)
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= N ) {
-        return;
-    }
-
-    const real p_boc1 = gp_l[0];
-    const real p_boc2 = gp_l[1];
-
-    /* Corrected Bond Order calculations */
-    type_i = my_atoms[i].type;
-    const real val_i = sbp[type_i].valency_bo;
-    const real Deltap_i = Deltap[i];
-    const real Deltap_boc_i = Deltap_boc[i];
-    start_i = Start_Index( i, &bond_list );
-    end_i = End_Index( i, &bond_list );
-    total_bond_order_i = 0.0;
-
-    for ( pj = start_i; pj < end_i; ++pj ) {
-        j = BL.nbr[pj];
-        type_j = my_atoms[j].type;
-
-        //if ( i < j || bond_mark[j] > 3 )
-        if ( i < j ) {
-            tbp_ij = index_tbp(type_i, type_j, num_atom_types);
-
-            if ( tbp[tbp_ij].ovc < 0.001 && tbp[tbp_ij].v13cor < 0.001 ) {
-                /* There is no correction to bond orders nor to derivatives of
-                 * bond order prime! So we leave bond orders unchanged and
-                 * set derivative of bond order coefficients s.t.
-                 * dBO = dBOp & dBOxx = dBOxxp in Add_dBO_to_Forces */
-                BL.C1dbo[pj] = 1.0;
-                BL.C2dbo[pj] = 0.0;
-                BL.C3dbo[pj] = 0.0;
-
-                BL.C1dbopi[pj] = 1.0;
-                BL.C2dbopi[pj] = 0.0;
-                BL.C3dbopi[pj] = 0.0;
-                BL.C4dbopi[pj] = 0.0;
-
-                BL.C1dbopi2[pj] = 1.0;
-                BL.C2dbopi2[pj] = 0.0;
-                BL.C3dbopi2[pj] = 0.0;
-                BL.C4dbopi2[pj] = 0.0;
-            } else {
-                const real val_j = sbp[type_j].valency_bo;
-
-                /* on page 1 */
-                if ( tbp[tbp_ij].ovc >= 0.001 ) {
-                    /* Correction for overcoordination */
-                    exp_p1i = EXP( -p_boc1 * Deltap_i );
-                    exp_p2i = EXP( -p_boc2 * Deltap_i );
-                    exp_p1j = EXP( -p_boc1 * Deltap[j] );
-                    exp_p2j = EXP( -p_boc2 * Deltap[j] );
-
-                    f2 = exp_p1i + exp_p1j;
-                    f3 = -1.0 / p_boc2 * LOG( 0.5 * ( exp_p2i  + exp_p2j ) );
-                    f1 = 0.5 * ( ( val_i + f2 ) / ( val_i + f2 + f3 )
-                            + ( val_j + f2 ) / ( val_j + f2 + f3 ) );
-
-                    /* Now come the derivates */
-                    /* Bond Order pages 5-7, derivative of f1 */
-                    temp = f2 + f3;
-                    u1_ij = val_i + temp;
-                    u1_ji = val_j + temp;
-                    Cf1A_ij = 0.5 * f3 * (1.0 / SQR( u1_ij ) + 1.0 / SQR( u1_ji ));
-                    Cf1B_ij = -0.5 * (( u1_ij - f3 ) / SQR( u1_ij )
-                            + ( u1_ji - f3 ) / SQR( u1_ji ));
-
-                    //Cf1_ij = -Cf1A_ij * p_boc1 * exp_p1i +
-                    //          Cf1B_ij * exp_p2i / ( exp_p2i + exp_p2j );
-                    Cf1_ij = 0.50 * ( -p_boc1 * exp_p1i / u1_ij -
-                            ((val_i + f2) / SQR(u1_ij)) * ( -p_boc1 * exp_p1i +
-                            exp_p2i / ( exp_p2i + exp_p2j ) ) + -p_boc1 * exp_p1i / u1_ji -
-                            ((val_j + f2) / SQR(u1_ji)) * ( -p_boc1 * exp_p1i +
-                            exp_p2i / ( exp_p2i + exp_p2j ) ));
-
-                    Cf1_ji = -Cf1A_ij * p_boc1 * exp_p1j
-                        + Cf1B_ij * exp_p2j / ( exp_p2i + exp_p2j );
-                } else {
-                    /* No overcoordination correction! */
-                    f1 = 1.0;
-                    Cf1_ij = 0.0;
-                    Cf1_ji = 0.0;
-                }
-
-                if ( tbp[tbp_ij].v13cor >= 0.001 ) {
-                    /* Correction for 1-3 bond orders */
-                    exp_f4 = EXP( -tbp[tbp_ij].p_boc3 * (tbp[tbp_ij].p_boc4 * SQR( BL.BO[pj] ) - Deltap_boc_i)
-                            + tbp[tbp_ij].p_boc5 );
-                    exp_f5 = EXP( -tbp[tbp_ij].p_boc3 * (tbp[tbp_ij].p_boc4 * SQR( BL.BO[pj] ) - Deltap_boc[j])
-                            + tbp[tbp_ij].p_boc5 );
-
-                    f4 = 1.0 / (1.0 + exp_f4);
-                    f5 = 1.0 / (1.0 + exp_f5);
-                    f4f5 = f4 * f5;
-
-                    /* Bond Order pages 8-9, derivative of f4 and f5 */
-//                    temp = tbp[tbp_ij].p_boc5
-//                        - tbp[tbp_ij].p_boc3 * tbp[tbp_ij].p_boc4 * SQR( BL.BO[pj] );
-//                    u_ij = temp + tbp[tbp_ij].p_boc3 * Deltap_boc_i;
-//                    u_ji = temp + tbp[tbp_ij].p_boc3 * Deltap_boc[j];
-//                    Cf45_ij = Cf45( u_ij, u_ji ) / f4f5;
-//                    Cf45_ji = Cf45( u_ji, u_ij ) / f4f5;
-                    Cf45_ij = -f4 * exp_f4;
-                    Cf45_ji = -f5 * exp_f5;
-                } else {
-                    f4 = 1.0;
-                    f5 = 1.0;
-                    f4f5 = 1.0;
-                    Cf45_ij = 0.0;
-                    Cf45_ji = 0.0;
-                }
-
-                /* Bond Order page 10, derivative of total bond order */
-                A0_ij = f1 * f4f5;
-                A1_ij = -2.0 * tbp[tbp_ij].p_boc3 * tbp[tbp_ij].p_boc4 * BL.BO[pj]
-                    * (Cf45_ij + Cf45_ji);
-                A2_ij = Cf1_ij / f1 + tbp[tbp_ij].p_boc3 * Cf45_ij;
-                A2_ji = Cf1_ji / f1 + tbp[tbp_ij].p_boc3 * Cf45_ji;
-                A3_ij = A2_ij + Cf1_ij / f1;
-                A3_ji = A2_ji + Cf1_ji / f1;
-
-                /* find corrected bond order values and their deriv coefs */
-                BL.BO[pj] = BL.BO[pj] * A0_ij;
-                BL.BO_pi[pj] = BL.BO_pi[pj] * A0_ij * f1;
-                BL.BO_pi2[pj] = BL.BO_pi2[pj] * A0_ij * f1;
-                BL.BO_s[pj] = BL.BO[pj] - (BL.BO_pi[pj] + BL.BO_pi2[pj]);
-
-                BL.C1dbo[pj] = A0_ij + BL.BO[pj] * A1_ij;
-                BL.C2dbo[pj] = BL.BO[pj] * A2_ij;
-                BL.C3dbo[pj] = BL.BO[pj] * A2_ji;
-
-                BL.C1dbopi[pj] = f1 * f1 * f4 * f5;
-                BL.C2dbopi[pj] = BL.BO_pi[pj] * A1_ij;
-                BL.C3dbopi[pj] = BL.BO_pi[pj] * A3_ij;
-                BL.C4dbopi[pj] = BL.BO_pi[pj] * A3_ji;
-
-                BL.C1dbopi2[pj] = f1 * f1 * f4 * f5;
-                BL.C2dbopi2[pj] = BL.BO_pi2[pj] * A1_ij;
-                BL.C3dbopi2[pj] = BL.BO_pi2[pj] * A3_ij;
-                BL.C4dbopi2[pj] = BL.BO_pi2[pj] * A3_ji;
-            }
-
-            if ( smooth == 0 ) {
-                /* neglect weak bonds */
-                if ( BL.BO[pj] < 1.0e-10 ) {
-                    BL.BO[pj] = 0.0;
-                }
-                if ( BL.BO_s[pj] < 1.0e-10 ) {
-                    BL.BO_s[pj] = 0.0;
-                }
-                if ( BL.BO_pi[pj] < 1.0e-10 ) {
-                    BL.BO_pi[pj] = 0.0;
-                }
-                if ( BL.BO_pi2[pj] < 1.0e-10 ) {
-                    BL.BO_pi2[pj] = 0.0;
-                }
-            } else if ( BL.BO_s[pj] < 0.0 ) {
-                /* smooth variants: no thresholds; sigma part kept non-negative */
-                BL.BO_s[pj] = 0.0;
-            }
-
-            /* now keeps total_BO */
-            total_bond_order_i += BL.BO[pj];
-        }
-
-        /* NOTE: handle sym_index later in k_bond_order_part3 */
-    }
-
-    total_bond_order[i] += total_bond_order_i;
-
-#undef BL
 }
 
 
@@ -416,7 +210,6 @@ GPU_GLOBAL void k_bond_order_part2_pre( reax_atom const * const my_atoms, real c
     /* Corrected Bond Order calculations */
     type_i = my_atoms[i].type;
     const real val_i = sbp[type_i].valency_bo;
-    const real Deltap_i = Deltap[i];
     const real Deltap_boc_i = Deltap_boc[i];
     start_i = Start_Index( i, &bond_list );
     end_i = End_Index( i, &bond_list );
@@ -632,7 +425,6 @@ GPU_GLOBAL void __launch_bounds__(GPU_BLOCK_SIZE, LB_BO2) k_bond_order_part2_pac
     /* Corrected Bond Order calculations */
     type_i = ap[i].type;
     const real val_i = sbp[type_i].valency_bo;
-    const real Deltap_i = Deltap[i];
     const real Deltap_boc_i = Deltap_boc[i];
     start_i = Start_Index( i, &bond_list );
     end_i = End_Index( i, &bond_list );
@@ -908,34 +700,6 @@ GPU_GLOBAL void k_bond_order_part4( reax_atom const * const my_atoms,
 }
 
 
-GPU_GLOBAL void k_total_forces_part1( rvec const * const dDeltap_self,
-        real const * const CdDelta, rvec * const f, reax_list bond_list,
-        int N )
-{
-    int i, pj;
-    rvec f_i;
-#define BL (bond_list.bond_list_gpu)
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= N ) {
-        return;
-    }
-
-    rvec_MakeZero( f_i );
-
-    for ( pj = Start_Index( i, &bond_list ); pj < End_Index( i, &bond_list ); ++pj ) {
-        if ( i < BL.nbr[pj] ) {
-            GPU_Add_dBond_to_Forces( i, pj, dDeltap_self, CdDelta, f, &bond_list, &f_i );
-        }
-    }
-
-    atomic_rvecAdd( f[i], f_i );
-
-#undef BL
-}
-
-
 /* Step 70: the bond order derivative force terms without atomics.
  * k_total_forces_part1_opt takes each bond i-j (i < j) and loops over all bonds
  * i-k and j-k, adding -A_ij dBOp[ik] and -B_ij dBOp[jk] to f[k] with atomic
@@ -1106,32 +870,6 @@ GPU_GLOBAL void k_total_forces_part1_gather( rvec const * const dDeltap_self,
 }
 
 
-#if !defined(GPU_KERNEL_ATOMIC)
-GPU_GLOBAL void k_total_forces_part1_2( reax_list bond_list, rvec * const f, int N )
-{
-    int i, pk;
-    rvec f_i;
-#define BL (bond_list.bond_list_gpu)
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= N ) {
-        return;
-    }
-
-    rvec_MakeZero( f_i );
-
-    for ( pk = Start_Index( i, &bond_list ); pk < End_Index( i, &bond_list ); ++pk ) {
-        rvec_Add( f_i, BL.f_bo[BL.sym_index[pk]] );
-    }
-
-    rvec_Add( f[i], f_i );
-
-#undef BL
-}
-#endif
-
-
 GPU_GLOBAL void k_total_forces_part2( reax_atom * const my_atoms, int n,
         rvec const * const f )
 {
@@ -1147,15 +885,10 @@ GPU_GLOBAL void k_total_forces_part2( reax_atom * const my_atoms, int n,
 }
 
 
-#if !defined(GPU_STREAM_SINGLE_ACCUM)
 GPU_GLOBAL void k_reduction_stream_part1( real const * const CdDelta_bonds,
         real const * const CdDelta_multi, real const * const CdDelta_tor,
         real * const CdDelta, rvec const * const f_hb,
-#if defined(FUSED_VDW_COULOMB)
         rvec const * const f_vdw_clmb,
-#else
-        rvec const * const f_vdw, rvec const * const f_clmb,
-#endif
         rvec const * const f_tor, rvec * const f, int N, int nb_soa, int tor_soa )
 {
     int i;
@@ -1177,7 +910,6 @@ GPU_GLOBAL void k_reduction_stream_part1( real const * const CdDelta_bonds,
     const real ft1 = ft[ta * i + tb];
     const real ft2 = ft[ta * i + 2 * tb];
 
-#if defined(FUSED_VDW_COULOMB)
     if ( nb_soa > 0 ) {
         /* one array per component, see GPU_NB_F_SOA in gpu_nonbonded.cu */
         real const * const fs = (real const *) f_vdw_clmb;
@@ -1190,34 +922,6 @@ GPU_GLOBAL void k_reduction_stream_part1( real const * const CdDelta_bonds,
         f[i][1] += f_hb[i][1] + f_vdw_clmb[i][1] + ft1;
         f[i][2] += f_hb[i][2] + f_vdw_clmb[i][2] + ft2;
     }
-#else
-    f[i][0] += f_hb[i][0] + f_vdw[i][0] + f_clmb[i][0] + ft0;
-    f[i][1] += f_hb[i][1] + f_vdw[i][1] + f_clmb[i][1] + ft1;
-    f[i][2] += f_hb[i][2] + f_vdw[i][2] + f_clmb[i][2] + ft2;
-#endif
-}
-
-
-GPU_GLOBAL void k_reduction_stream_part2( reax_list bond_list, int N )
-{
-    int i, pj;
-#define BL (bond_list.bond_list_gpu)
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= N ) {
-        return;
-    }
-
-    for ( pj = Start_Index( i, &bond_list ); pj < End_Index( i, &bond_list ); ++pj ) {
-        BL.Cdbo[pj] += BL.Cdbo_bonds[pj] + BL.Cdbo_multi[pj]
-            + BL.Cdbo_hbonds[pj] + BL.Cdbo_tor[pj];
-        BL.Cdbopi[pj] += BL.Cdbopi_bonds[pj] + BL.Cdbopi_multi[pj]
-            + BL.Cdbopi_tor[pj];
-        BL.Cdbopi2[pj] += BL.Cdbopi2_bonds[pj] + BL.Cdbopi2_multi[pj];
-    }
-
-#undef BL
 }
 
 
@@ -1251,7 +955,6 @@ GPU_GLOBAL void k_reduction_stream_part2_opt( reax_list bond_list, int N )
 
 #undef BL
 }
-#endif
 
 
 /* step 54: per-atom exponentials of the bond order correction */
@@ -1276,14 +979,6 @@ void GPU_Compute_Bond_Orders( reax_system const * const system,
           workspace->d_workspace->total_bond_order, workspace->d_workspace->Deltap,
           workspace->d_workspace->Deltap_boc, system->N );
     cudaCheckError( );
-
-//    k_bond_order_part2 <<< control->blocks_N, control->gpu_block_size,
-//                       0, control->gpu_streams[0] >>>
-//        ( system->d_my_atoms, system->reax_param.gp.d_l, system->reax_param.d_sbp, 
-//          system->reax_param.d_tbp, workspace->d_workspace->total_bond_order,
-//          workspace->d_workspace->Deltap, workspace->d_workspace->Deltap_boc,
-//          *(lists[BONDS]), system->reax_param.num_atom_types, system->N );
-//    cudaCheckError( );
 
     sCudaCheckMalloc( (void **) &d_bo_ex, &bo_ex_size,
             sizeof(real) * 2 * system->total_cap, __FILE__, __LINE__ );
@@ -1367,50 +1062,27 @@ void GPU_Compute_Bond_Orders( reax_system const * const system,
 }
 
 
-
-
 void GPU_Total_Forces_Part1( reax_system const * const system,
         control_params const * const control, simulation_data * const data,
         storage * const workspace, reax_list ** const lists )
 {
 
-#if !defined(GPU_STREAM_SINGLE_ACCUM)
     k_reduction_stream_part1 <<< control->blocks_N, control->gpu_block_size,
                          0, control->gpu_streams[0] >>>
         ( workspace->d_workspace->CdDelta_bonds, workspace->d_workspace->CdDelta_multi,
           workspace->d_workspace->CdDelta_tor, workspace->d_workspace->CdDelta,
           workspace->d_workspace->f_hb,
-#if defined(FUSED_VDW_COULOMB)
           workspace->d_workspace->f_vdw_clmb,
-#else
-          workspace->d_workspace->f_vdw, workspace->d_workspace->f_clmb,
-#endif
           workspace->d_workspace->f_tor, workspace->d_workspace->f, system->N,
-#if defined(FUSED_VDW_COULOMB)
           (gpu_f_vdw_clmb_soa > 0) ? system->N : 0
-#else
-          0
-#endif
           , GPU_BONDED_F_STRIDE( control, system )
         );
     cudaCheckError( );
-
-//    k_reduction_stream_part2 <<< control->blocks_N, control->gpu_block_size,
-//                         0, control->gpu_streams[0] >>>
-//        ( *(lists[BONDS]), system->N );
-//    cudaCheckError( );
 
     k_reduction_stream_part2_opt <<< control->blocks_warp_N, control->gpu_block_size,
                          0, control->gpu_streams[0] >>>
         ( *(lists[BONDS]), system->N );
     cudaCheckError( );
-#endif
-
-//        k_total_forces_part1 <<< control->blocks_N, control->gpu_block_size,
-//                             0, control->gpu_streams[0] >>>
-//            ( workspace->d_workspace->dDeltap_self, workspace->d_workspace->CdDelta,
-//              *workspace->d_workspace->f, *(lists[BONDS]), system->N );
-//        cudaCheckError( );
 
     const int blocks_g = (system->N * TF1_G + control->gpu_block_size - 1) / control->gpu_block_size;
 
@@ -1433,13 +1105,6 @@ void GPU_Total_Forces_Part1( reax_system const * const system,
           workspace->d_workspace->f, *(lists[BONDS]), d_tf1_s, system->N );
     cudaCheckError( );
 
-#if !defined(GPU_KERNEL_ATOMIC)
-    /* post processing for the atomic forces */
-    k_total_forces_part1_2 <<< control->blocks_N, control->gpu_block_size,
-                           0, control->gpu_streams[0] >>>
-        ( *(lists[BONDS]), workspace->d_workspace->f, system->N );
-    cudaCheckError( ); 
-#endif
 }
 
 

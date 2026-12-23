@@ -141,23 +141,6 @@ extern "C" void GPU_Make_List( int n, int max_intrs, int type,
                     sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
             sHipMalloc( (void **) &l->bond_list_gpu.dln_BOp_pi2,
                     sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
-#if !defined(GPU_KERNEL_ATOMIC)
-            sHipMalloc( (void **) &l->bond_list_gpu.CdDelta_multi,
-                    sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->bond_list_gpu.CdDelta_val,
-                    sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->bond_list_gpu.CdDelta_tor,
-                    sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->bond_list_gpu.f_val,
-                    sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->bond_list_gpu.f_tor,
-                    sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->bond_list_gpu.f_hb,
-                    sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
-            sHipMalloc( (void **) &l->bond_list_gpu.f_bo,
-                    sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
-#endif
-#if !defined(GPU_STREAM_SINGLE_ACCUM)
             sHipMalloc( (void **) &l->bond_list_gpu.Cdbo_bonds,
                     sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
             sHipMalloc( (void **) &l->bond_list_gpu.Cdbo_multi,
@@ -176,7 +159,6 @@ extern "C" void GPU_Make_List( int n, int max_intrs, int type,
                     sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
             sHipMalloc( (void **) &l->bond_list_gpu.Cdbopi2_multi,
                     sizeof(real) * l->max_intrs, __FILE__, __LINE__ );
-#endif
             break;
 
         case TYP_HBOND:
@@ -186,12 +168,6 @@ extern "C" void GPU_Make_List( int n, int max_intrs, int type,
                     sizeof(int) * l->max_intrs, __FILE__, __LINE__ );
             sHipMalloc( (void **) &l->hbond_list.ptr, 
                     sizeof(int) * l->max_intrs, __FILE__, __LINE__ );
-#if (defined(HAVE_CUDA) || defined(HAVE_HIP)) && !defined(GPU_KERNEL_ATOMIC)
-//            sHipMalloc( (void **) &l->hbond_list.sym_index, 
-//                    sizeof(int) * l->max_intrs, __FILE__, __LINE__ );
-//            sHipMalloc( (void **) &l->hbond_list.f_hb, 
-//                    sizeof(rvec) * l->max_intrs, __FILE__, __LINE__ );
-#endif
             break;            
 
         case TYP_THREE_BODY:
@@ -278,16 +254,6 @@ extern "C" void GPU_Delete_List( reax_list * const l )
             sHipFree( l->bond_list_gpu.dBOp, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.dln_BOp_pi, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.dln_BOp_pi2, __FILE__, __LINE__ );
-#if !defined(GPU_KERNEL_ATOMIC)
-            sHipFree( l->bond_list_gpu.CdDelta_multi, __FILE__, __LINE__ );
-            sHipFree( l->bond_list_gpu.CdDelta_val, __FILE__, __LINE__ );
-            sHipFree( l->bond_list_gpu.CdDelta_tor, __FILE__, __LINE__ );
-            sHipFree( l->bond_list_gpu.f_val, __FILE__, __LINE__ );
-            sHipFree( l->bond_list_gpu.f_tor, __FILE__, __LINE__ );
-            sHipFree( l->bond_list_gpu.f_hb, __FILE__, __LINE__ );
-            sHipFree( l->bond_list_gpu.f_bo, __FILE__, __LINE__ );
-#endif
-#if !defined(GPU_STREAM_SINGLE_ACCUM)
             sHipFree( l->bond_list_gpu.Cdbo_bonds, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.Cdbo_multi, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.Cdbo_hbonds, __FILE__, __LINE__ );
@@ -297,17 +263,12 @@ extern "C" void GPU_Delete_List( reax_list * const l )
             sHipFree( l->bond_list_gpu.Cdbopi_tor, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.Cdbopi2_bonds, __FILE__, __LINE__ );
             sHipFree( l->bond_list_gpu.Cdbopi2_multi, __FILE__, __LINE__ );
-#endif
             break;
 
         case TYP_HBOND:
             sHipFree( l->hbond_list.nbr, __FILE__, __LINE__ );
             sHipFree( l->hbond_list.scl, __FILE__, __LINE__ );
             sHipFree( l->hbond_list.ptr, __FILE__, __LINE__ );
-#if (defined(HAVE_CUDA) || defined(HAVE_HIP)) && !defined(GPU_KERNEL_ATOMIC)
-//            sHipFree( l->hbond_list.sym_index, __FILE__, __LINE__ );
-//            sHipFree( l->hbond_list.f_hb, __FILE__, __LINE__ );
-#endif
             break;
 
         case TYP_THREE_BODY:

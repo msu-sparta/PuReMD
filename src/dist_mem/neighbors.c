@@ -70,17 +70,6 @@ static int Generate_Neighbor_Lists_Half( reax_system * const system,
                         l < g->end[index_grid_3d(i, j, k, g)]; ++l )
                 {
                     atom1 = &system->my_atoms[l];
-#if defined(NEUTRAL_TERRITORY)
-                    if( g->type[index_grid_3d(i, j, k, g)] >= NT_NBRS
-                            && g->type[index_grid_3d(i, j, k, g)] < NT_NBRS + 6 )
-                    {
-                        atom1->nt_dir = g->type[index_grid_3d(i, j, k, g)] - NT_NBRS;
-                    }
-                    else
-                    {
-                        atom1->nt_dir = -1;
-                    }
-#endif
                     num_far = Start_Index( l, far_nbr_list );
                     itr = 0;
 
@@ -198,17 +187,6 @@ static int Generate_Neighbor_Lists_Full( reax_system * const system,
                         l < g->end[index_grid_3d(i, j, k, g)]; ++l )
                 {
                     atom1 = &system->my_atoms[l];
-#if defined(NEUTRAL_TERRITORY)
-                    if( g->type[index_grid_3d(i, j, k, g)] >= NT_NBRS
-                            && g->type[index_grid_3d(i, j, k, g)] < NT_NBRS + 6 )
-                    {
-                        atom1->nt_dir = g->type[index_grid_3d(i, j, k, g)] - NT_NBRS;
-                    }
-                    else
-                    {
-                        atom1->nt_dir = -1;
-                    }
-#endif
                     num_far = Start_Index( l, far_nbr_list );
                     itr = 0;
 
@@ -346,17 +324,6 @@ static void Estimate_Num_Neighbors_Half( reax_system * const system,
                         l < g->end[index_grid_3d(i, j, k, g)]; ++l )
                 {
                     atom1 = &system->my_atoms[l];
-#if defined(NEUTRAL_TERRITORY)
-                    if( g->type[index_grid_3d(i, j, k, g)] >= NT_NBRS
-                            && g->type[index_grid_3d(i, j, k, g)] < NT_NBRS + 6 )
-                    {
-                        atom1->nt_dir = g->type[index_grid_3d(i, j, k, g)] - NT_NBRS;
-                    }
-                    else
-                    {
-                        atom1->nt_dir = -1;
-                    }
-#endif
                     itr = 0;
 
                     while ( g->nbrs_x[index_grid_nbrs(i, j, k, itr, g)][0] >= 0 )
@@ -456,17 +423,6 @@ static void Estimate_Num_Neighbors_Full( reax_system * const system,
                         l < g->end[index_grid_3d(i, j, k, g)]; ++l )
                 {
                     atom1 = &system->my_atoms[l];
-#if defined(NEUTRAL_TERRITORY)
-                    if( g->type[index_grid_3d(i, j, k, g)] >= NT_NBRS
-                            && g->type[index_grid_3d(i, j, k, g)] < NT_NBRS + 6 )
-                    {
-                        atom1->nt_dir = g->type[index_grid_3d(i, j, k, g)] - NT_NBRS;
-                    }
-                    else
-                    {
-                        atom1->nt_dir = -1;
-                    }
-#endif
                     itr = 0;
 
                     while ( g->nbrs_x[index_grid_nbrs(i, j, k, itr, g)][0] >= 0 )

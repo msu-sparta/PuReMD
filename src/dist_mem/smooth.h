@@ -32,8 +32,9 @@
        ReaxFF: the smooth lone pair count steps at even Delta_e, so a divalent O
        (Delta_e near -4) has 1.5 lone pairs instead of 2, and with the SBO2 switch the
        O-N-O equilibrium angle of a nitrate N moves from about 121 to 155-159 degrees
-       (PETN: angle energy +459,000 kcal/mol, potential +4 kcal/mol per atom; silica
-       +0.24, bilayer -0.13, water -0.006 kcal/mol per atom against option 1).  Use
+       (ffield.petn). Against option 1: PETN crystal of data/benchmarks (version
+       3.8.5) angle energy +514,000 kcal/mol, potential +4.1 kcal/mol per atom; silica
+       +0.24, bilayer -0.13, water -0.006 kcal/mol per atom.  Use
        option 2 only with a force field fitted with these functions and a start state
        equilibrated with option 2; with other force fields use option 1.
 

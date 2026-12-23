@@ -166,20 +166,10 @@ static void Setup_Preconditioner_QEq( reax_system const * const system,
         mpi_datatypes * const mpi_data )
 {
     real time;
-    sparse_matrix *Hptr;
 
 #if defined(LOG_PERFORMANCE)
     time = Get_Time( );
 #endif
-
-    if ( control->cm_domain_sparsify_enabled == TRUE )
-    {
-        Hptr = &workspace->H_sp;
-    }
-    else
-    {
-        Hptr = &workspace->H;
-    }
 
     /* sort H needed for SpMV's in linear solver, H or H_sp needed for preconditioning */
     Sort_Matrix_Rows( &workspace->H );
@@ -249,7 +239,6 @@ static void Compute_Preconditioner_QEq( reax_system const * const system,
         simulation_data * const data, storage * const workspace,
         mpi_datatypes const * const mpi_data )
 {
-    int i;
 #if defined(LOG_PERFORMANCE)
     real time;
 #endif

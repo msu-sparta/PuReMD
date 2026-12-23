@@ -100,7 +100,6 @@ double sstrtod( const char * const, const char * const, int );
 #endif
 
 
-#if defined(LAMMPS_REAX) || defined(PURE_REAX)
 /* determine the touch point, tp, of a box to
    its neighbor denoted by the relative coordinate rl */
 static inline void Box_Touch_Point( simulation_box const * const box,
@@ -294,7 +293,6 @@ GPU_HOST_DEVICE static inline void Transform_to_UnitBox( const rvec x1,
     x2[1] /= box->box_norms[1];
     x2[2] /= box->box_norms[2];
 }
-#endif
 
 
 #endif

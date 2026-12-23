@@ -54,43 +54,7 @@
 #define SHARE_EXP_MAX (27.631021)
 
 
-/* Parameters which the force field file does not contain
- *
- * core_charge: charge of the core seen by electrons and holes
- * valency_e, valency_h: change of the valency by one electron / hole
- * lp_e, lp_h: change of the number of valence electrons by one electron / hole
- * valency_max: value above which additional electrons decrease the valency
- *   (2 * valency_max - valency), 0.0 if there is no such value */
-typedef struct
-{
-    const char *name;
-    real core_charge;
-    real valency_e;
-    real valency_h;
-    real lp_e;
-    real lp_h;
-    real valency_max;
-} ereaxff_element;
-
-
-static const ereaxff_element elements[] =
-{
-    { "C",   6.0, -1.0, -1.0, 1.0, -1.0, 0.0 },
-    { "H",   1.0, -1.0, -1.0, 1.0, -1.0, 0.0 },
-    { "O",   8.0, -1.0,  1.0, 1.0, -1.0, 0.0 },
-    { "N",   7.0, -1.0,  1.0, 1.0, -1.0, 0.0 },
-    { "F",   9.0, -1.0,  1.0, 1.0, -1.0, 0.0 },
-    { "P",  15.0,  1.0,  1.0, 1.0, -1.0, 0.0 },
-    { "B",   5.0,  1.0, -1.0, 1.0, -1.0, 4.0 },
-    { "LI",  1.0,  1.0, -1.0, 1.0, -1.0, 1.0 },
-    { "AL",  5.0, -1.0,  1.0, 1.0, -1.0, 0.0 },
-    { "OS",  5.0, -1.0,  1.0, 1.0, -1.0, 0.0 },
-    { "LV",  3.0,  1.0,  0.0, 1.0,  0.0, 0.0 },
-    { "AV",  3.0,  1.0,  0.0, 1.0,  0.0, 0.0 },
-    { "AG",  3.0,  0.0,  0.0, 0.0,  0.0, 0.0 },
-    /* dummy atom */
-    { "X",   0.0,  0.0,  0.0, 0.0,  0.0, 0.0 },
-};
+#include "../common/include/ereaxff_elements.h"
 
 
 /* Set the parameters which the force field file does not contain
@@ -178,7 +142,7 @@ void Check_eReaxFF_System( reax_system const * const system,
             }
         } else if ( sbp->el_is_valid == FALSE ) {
             fprintf( stderr, "[ERROR] eReaxFF: no core charge and valency change for element %s\n"
-                    "  [INFO] (add the element to the table in ereaxff.c). Terminating...\n",
+                    "  [INFO] (add the element to the table in src/common/include/ereaxff_elements.h). Terminating...\n",
                     sbp->name );
             exit( INVALID_INPUT );
         }

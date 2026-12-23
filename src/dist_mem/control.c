@@ -24,27 +24,22 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "control.h"
 
   #include "tool_box.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_control.h"
-
-  #include "reax_tool_box.h"
-#endif
 
 
-/* Control file parameters that are read but have no effect, so that older control
- * files still run. A run lists the ones its control file sets in one warning at the
- * start (Warn_Unused_Control_Parameters).
+/* Control file parameters of earlier versions that are accepted but have no effect,
+ * so that older control files still run. A run lists the ones its control file sets
+ * in one warning at the start (Warn_Unused_Control_Parameters).
  *
  * No program of the distributed-memory code uses these: the box is always periodic;
- * the molecular, dipole and diffusion analyses are not called; restraints from PDB
- * CONECT lines are read but not applied; atoms are not repositioned; the net charge
- * is always 0; the GMRES solvers and the incomplete factorization preconditioners
- * do not exist here. Exception: the ACKS2 solver of the GPU programs uses cm_q_net
- * and cm_solver_restart (Warn_Unused_Control_Parameters leaves them out then). */
+ * the molecular, dipole and diffusion analyses, bond restraints (PDB CONECT lines),
+ * repositioning of the atoms, compressed trajectories and the tabulated long-range
+ * terms were removed (version 3.8.5 removed what was left of them); the net charge is
+ * always 0; the GMRES solvers and the incomplete factorization preconditioners do not
+ * exist here. Exception: the ACKS2 solver of the GPU programs uses cm_q_net and
+ * cm_solver_restart (Warn_Unused_Control_Parameters leaves them out then). */
 static char const * const unused_params_all[] =
 {
     "periodic_boundaries", "reposition_atoms", "restrict_bonds", "cm_q_net",
@@ -53,7 +48,7 @@ static char const * const unused_params_all[] =
     "dipole_anal", "freq_dipole_anal", "diffusion_coef", "freq_diffusion_coef",
     "pt_mass", "compress", "cm_solver_restart", "cm_solver_pre_comp_droptol",
     "cm_solver_pre_comp_sweeps", "cm_solver_pre_app_type",
-    "cm_solver_pre_app_jacobi_iters", NULL
+    "cm_solver_pre_app_jacobi_iters", "tabulate_long_range", NULL
 };
 
 /* used only by the GPU programs */
@@ -83,6 +78,23 @@ static int Is_Number( char const * const word )
     strtod( word, &end );
 
     return (end != word && *end == '\0') ? TRUE : FALSE;
+}
+
+
+/* TRUE if the keyword has no effect in any program (unused_params_all) */
+static int Is_Unused_All( char const * const name )
+{
+    int i;
+
+    for ( i = 0; unused_params_all[i] != NULL; ++i )
+    {
+        if ( strncmp( name, unused_params_all[i], MAX_LINE ) == 0 )
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
 }
 
 
@@ -242,10 +254,7 @@ void Read_Control_File( const char * const control_file, control_params * const 
     control->restart = 0;
     out_control->restart_format = WRITE_BINARY;
     out_control->restart_freq = 0;
-    control->reposition_atoms = 0;
-    control->restrict_bonds = 0;
     control->remove_CoM_vel = 25;
-    out_control->debug_level = 0;
     out_control->energy_update_freq = 1;
 
     control->reneighbor = 1;
@@ -275,7 +284,6 @@ void Read_Control_File( const char * const control_file, control_params * const 
         control->unused_params[i][0] = '\0';
     }
 
-    control->tabulate = 0;
 
     control->charge_method = QEQ_CM;
     control->charge_freq = 1;
@@ -293,11 +301,7 @@ void Read_Control_File( const char * const control_file, control_params * const 
     control->cm_init_guess_extrap2 = 2;
     control->cm_domain_sparsity = 1.0;
     control->cm_solver_pre_comp_type = JACOBI_PC;
-    control->cm_solver_pre_comp_sweeps = 3;
     control->cm_solver_pre_comp_refactor = 1;
-    control->cm_solver_pre_comp_droptol = 0.01;
-    control->cm_solver_pre_app_type = TRI_SOLVE_PA;
-    control->cm_solver_pre_app_jacobi_iters = 50;
     control->polarization_energy_enabled = TRUE;
 
     control->T_init = 0.0;
@@ -316,27 +320,15 @@ void Read_Control_File( const char * const control_file, control_params * const 
     control->Tau_P[0] = 500.0;
     control->Tau_P[1] = 500.0;
     control->Tau_P[2] = 500.0;
-    control->Tau_PT[0] = 500.0;
-    control->Tau_PT[1] = 500.0;
-    control->Tau_PT[2] = 500.0;
-    control->compressibility = 1.0;
     control->press_mode = 0;
 
     out_control->write_steps = 0;
-    out_control->traj_compress = 0;
     out_control->traj_method = REG_TRAJ;
     strncpy( out_control->traj_title, "default_title", sizeof(out_control->traj_title) - 1 );
     out_control->traj_title[sizeof(out_control->traj_title) - 1] = '\0';
     out_control->atom_info = 0;
     out_control->bond_info = 0;
     out_control->angle_info = 0;
-
-    control->molecular_analysis = 0;
-    control->dipole_anal = 0;
-    control->freq_dipole_anal = 0;
-    control->diffusion_coef = 0;
-    control->freq_diffusion_coef = 0;
-    control->restrict_type = 0;
 
     /* memory allocations */
     s = smalloc( sizeof(char) * MAX_LINE, __FILE__, __LINE__ );
@@ -435,21 +427,6 @@ void Read_Control_File( const char * const control_file, control_params * const 
                 control->nprocs = control->procs_by_dim[0] * control->procs_by_dim[1] *
                         control->procs_by_dim[2];
             }
-            else if ( strncmp(tmp[0], "periodic_boundaries", MAX_LINE) == 0 )
-            {
-                // skip since not supported in distributed memory code
-                ;
-            }
-//            else if( strncmp(tmp[0], "restart", MAX_LINE) == 0 )
-//            {
-//                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-//                control->restart = ival;
-//            }
-//            else if( strncmp(tmp[0], "restart_from", MAX_LINE) == 0 )
-//            {
-//                strncpy( control->restart_from, tmp[1], sizeof(control->restart_from) - 1 );
-//                control->restart_from[sizeof(control->restart_from) - 1] = '\0';
-//            }
             else if ( strncmp(tmp[0], "random_vel", MAX_LINE) == 0 )
             {
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
@@ -465,25 +442,10 @@ void Read_Control_File( const char * const control_file, control_params * const 
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
                 out_control->restart_freq = ival;
             }
-            else if ( strncmp(tmp[0], "reposition_atoms", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->reposition_atoms = ival;
-            }
-            else if ( strncmp(tmp[0], "restrict_bonds", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->restrict_bonds = ival;
-            }
             else if ( strncmp(tmp[0], "remove_CoM_vel", MAX_LINE) == 0 )
             {
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
                 control->remove_CoM_vel = ival;
-            }
-            else if ( strncmp(tmp[0], "debug_level", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                out_control->debug_level = ival;
             }
             else if ( strncmp(tmp[0], "energy_update_freq", MAX_LINE) == 0 )
             {
@@ -600,16 +562,6 @@ void Read_Control_File( const char * const control_file, control_params * const 
                 }
                 control->gpu_exchange_auto = ival;
             }
-            else if ( strncmp(tmp[0], "ghost_cutoff", MAX_LINE) == 0 )
-            {
-                val = sstrtod( tmp[1], __FILE__, __LINE__ );
-                control->user_ghost_cut = val;
-            }
-            else if ( strncmp(tmp[0], "tabulate_long_range", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->tabulate = ival;
-            }
             else if ( strncmp(tmp[0], "ereaxff", MAX_LINE) == 0 )
             {
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
@@ -680,30 +632,10 @@ void Read_Control_File( const char * const control_file, control_params * const 
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
                 control->cm_solver_pre_comp_refactor = ival;
             }
-            else if ( strncmp(tmp[0], "cm_solver_pre_comp_droptol", MAX_LINE) == 0 )
-            {
-                val = sstrtod( tmp[1], __FILE__, __LINE__ );
-                control->cm_solver_pre_comp_droptol = val;
-            }
-            else if ( strncmp(tmp[0], "cm_solver_pre_comp_sweeps", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->cm_solver_pre_comp_sweeps = ival;
-            }
             else if ( strncmp(tmp[0], "cm_solver_pre_comp_sai_thres", MAX_LINE) == 0 )
             {
                 val = sstrtod( tmp[1], __FILE__, __LINE__ );
                 control->cm_solver_pre_comp_sai_thres = val;
-            }
-            else if ( strncmp(tmp[0], "cm_solver_pre_app_type", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->cm_solver_pre_app_type = ival;
-            }
-            else if ( strncmp(tmp[0], "cm_solver_pre_app_jacobi_iters", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->cm_solver_pre_app_jacobi_iters = ival;
             }
             else if ( strncmp(tmp[0], "include_polarization_energy", MAX_LINE) == 0 )
             {
@@ -780,17 +712,6 @@ void Read_Control_File( const char * const control_file, control_params * const 
                     control->Tau_P[2] = sstrtod( tmp[3], __FILE__, __LINE__ ) * 1.e-3;
                 }
             }
-            else if ( strncmp(tmp[0], "pt_mass", MAX_LINE) == 0 )
-            {
-                val = sstrtod( tmp[1], __FILE__, __LINE__ );
-                control->Tau_PT[0] = control->Tau_PT[1] = control->Tau_PT[2] =
-                                         val * 1.e-3;  // convert pt_mass from fs to ps
-            }
-            else if ( strncmp(tmp[0], "compress", MAX_LINE) == 0 )
-            {
-                val = sstrtod( tmp[1], __FILE__, __LINE__ );
-                control->compressibility = val;
-            }
             else if ( strncmp(tmp[0], "press_mode", MAX_LINE) == 0 )
             {
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
@@ -805,16 +726,6 @@ void Read_Control_File( const char * const control_file, control_params * const 
             {
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
                 out_control->write_steps = ival;
-            }
-            else if ( strncmp(tmp[0], "traj_compress", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                out_control->traj_compress = ival;
-            }
-            else if ( strncmp(tmp[0], "traj_format", MAX_LINE) == 0 )
-            {
-                // skip since not applicable to distributed memory code
-                ;
             }
             else if ( strncmp(tmp[0], "traj_method", MAX_LINE) == 0 )
             {
@@ -851,54 +762,10 @@ void Read_Control_File( const char * const control_file, control_params * const 
                 ival = sstrtol( tmp[1], __FILE__, __LINE__ );
                 out_control->angle_info = ival;
             }
-            else if ( strncmp(tmp[0], "test_forces", MAX_LINE) == 0 )
+            else if ( Is_Unused_All( tmp[0] ) == TRUE )
             {
-                // skip since not supported in distributed memory code
-                ;
-            }
-            else if ( strncmp(tmp[0], "molecular_analysis", MAX_LINE) == 0 
-                    || strncmp(tmp[0], "molec_anal", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->molecular_analysis = ival;
-            }
-            else if ( strncmp(tmp[0], "ignore", MAX_LINE) == 0 )
-            {
-                control->num_ignored = sstrtol( tmp[1], __FILE__, __LINE__ );
-                for ( i = 0; i < control->num_ignored; ++i )
-                {
-                    control->ignore[sstrtol( tmp[i + 2], __FILE__, __LINE__ )] = 1;
-                }
-            }
-            else if ( strncmp(tmp[0], "freq_molec_anal", MAX_LINE) == 0 )
-            {
-                // skip since not supported in distributed memory code
-                ;
-            }
-            else if ( strncmp(tmp[0], "dipole_anal", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->dipole_anal = ival;
-            }
-            else if ( strncmp(tmp[0], "freq_dipole_anal", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->freq_dipole_anal = ival;
-            }
-            else if ( strncmp(tmp[0], "diffusion_coef", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->diffusion_coef = ival;
-            }
-            else if ( strncmp(tmp[0], "freq_diffusion_coef", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->freq_diffusion_coef = ival;
-            }
-            else if ( strncmp(tmp[0], "restrict_type", MAX_LINE) == 0 )
-            {
-                ival = sstrtol( tmp[1], __FILE__, __LINE__ );
-                control->restrict_type = ival;
+                /* keyword of earlier versions without effect: accepted, with a
+                 * warning after the control file is read (unused_params_all) */
             }
             else
             {

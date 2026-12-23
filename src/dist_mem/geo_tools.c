@@ -337,7 +337,6 @@ void Read_PDB_File( const char * const pdb_file, reax_system * const system,
     char s_x[9], s_y[9], s_z[9];
     char occupancy[9], temp_factor[9];
     char seg_id[9], element[9], charge[9];
-    char alt_loc, chain_id, icode;
     int i, c, c1, pdb_serial, top, atom_index;
     real q;
     rvec x;
@@ -421,13 +420,10 @@ void Read_PDB_File( const char * const pdb_file, reax_system * const system,
                 atom_name[4] = '\0';
                 //strncpy( serial, &s1[6], 7 );       serial[7] = 0;
                 //strncpy( atom_name, &s1[13], 3 );   atom_name[3] = 0;
-                alt_loc = s1[16];
                 strncpy( res_name, &s1[17], 3 );
                 res_name[3] = '\0';
-                chain_id = s1[21];
                 strncpy( res_seq, &s1[22], 4 );
                 res_seq[4] = '\0';
-                icode = s1[26];
                 strncpy( s_x, &s1[30], 8 );
                 s_x[8] = '\0';
                 strncpy( s_y, &s1[38], 8 );
@@ -455,13 +451,10 @@ void Read_PDB_File( const char * const pdb_file, reax_system * const system,
                 atom_name[4] = '\0';
                 //strncpy( serial, &s1[6], 7 );       serial[7] = 0;
                 //strncpy( atom_name, &s1[13], 3 );   atom_name[3] = 0;
-                alt_loc = s1[16];
                 strncpy( res_name, &s1[17], 3 );
                 res_name[3] = '\0';
-                chain_id = s1[21];
                 strncpy( res_seq, &s1[22], 4 );
                 res_seq[4] = '\0';
-                icode = s1[26];
                 strncpy( s_x, &s1[30], 8 );
                 s_x[8] = '\0';
                 strncpy( s_y, &s1[38], 8 );
@@ -539,37 +532,10 @@ void Read_PDB_File( const char * const pdb_file, reax_system * const system,
             c++;
         }
 
-        /* IMPORTANT: We do not check for the soundness of restrictions here.
-         * When atom2 is on atom1's restricted list, and there is a restriction
-         * on atom2, then atom1 has to be on atom2's restricted list, too.
-         * However, we do not check if this is the case in the input file,
-         * this is upto the user. */
+        /* CONECT lines (bond restraints) are skipped: restraints do not exist in this code */
         else if ( !strncmp( tmp[0], "CONECT", 6 ) )
         {
-            if ( control->restrict_bonds )
-            {
-                /* error check */
-                // Check_Input_Range( c1 - 2, 0, MAX_RESTRICT,
-                // "CONECT line exceeds max num restrictions allowed.\n" );
-
-                /* read bond restrictions */
-                // if( is_Valid_Serial( workspace, pdb_serial = atoi(tmp[1]) ) )
-                //   ratom = workspace->map_serials[ pdb_serial ];
-
-                // workspace->restricted[ ratom ] = c1 - 2;
-                // for( i = 2; i < c1; ++i )
-                //  {
-                //    if( is_Valid_Serial(workspace, pdb_serial = atoi(tmp[i])) )
-                //        workspace->restricted_list[ ratom ][ i-2 ] =
-                //          workspace->map_serials[ pdb_serial ];
-                //  }
-
-                // fprintf( stderr, "restriction on %d:", ratom );
-                // for( i = 0; i < workspace->restricted[ ratom ]; ++i )
-                // fprintf( stderr, "  %d",
-                //          workspace->restricted_list[ratom][i] );
-                // fprintf( stderr, "\n" );
-            }
+            ;
         }
 
         /* clear previous input line */
@@ -750,13 +716,9 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
     char s_x[11], s_y[11], s_z[11];
     char occupancy[4], temp_factor[3];
     char element[6], charge[9];
-    char chain_id;
-    char s_a[12], s_b[12], s_c[12], s_alpha[12], s_beta[12], s_gamma[12];
-    int i, n, atom_cnt, token_cnt, bgf_serial, ratom, atom_index, file_order;
+    int i, n, atom_cnt, token_cnt, bgf_serial, atom_index, file_order;
     real q;
     rvec x;
-
-    ratom = 0;
 
     bgf = sfopen( bgf_file, "r", __FILE__, __LINE__ );
 
@@ -850,7 +812,6 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
             atom_name[sizeof(atom_name) - 1] = '\0';
             strncpy( res_name, backup + 19, sizeof(res_name) - 1 );
             res_name[sizeof(res_name) - 1] = '\0';
-            chain_id = backup[23];
             strncpy( res_seq, backup + 25, sizeof(res_seq) - 1 );
             res_seq[sizeof(res_seq) - 1] = '\0';
             strncpy( s_x, backup + 30, sizeof(s_x) - 1 );
@@ -933,31 +894,10 @@ void Read_BGF( const char * const bgf_file, reax_system * const system,
                 atom_cnt++;
             }
         }
+        /* CONECT lines (bond restraints) are skipped: restraints do not exist in this code */
         else if ( strncmp( tokens[0], "CONECT", 6 ) == 0 )
         {
-//            if ( control->restrict_bonds )
-//            {
-//                /* check number of restrictions */
-//                Check_Input_Range( token_cnt - 2, 0, MAX_RESTRICT,
-//                        "CONECT line exceeds max restrictions allowed.\n" );
-//
-//                /* read bond restrictions */
-//                bgf_serial = atoi(tokens[1]);
-//                if ( is_Valid_Serial( workspace, bgf_serial ) )
-//                {
-//                    ratom = workspace->map_serials[ bgf_serial ];
-//                }
-//
-//                workspace->restricted[ ratom ] = token_cnt - 2;
-//                for ( i = 2; i < token_cnt; ++i )
-//                {
-//                    if ( is_Valid_Serial( workspace, bgf_serial = atoi(tokens[i]) ) )
-//                    {
-//                        workspace->restricted_list[ratom][i - 2] =
-//                            workspace->map_serials[bgf_serial];
-//                    }
-//                }
-//            }
+            ;
         }
         /* charge constraint: first atom, last atom, total charge */
         else if ( strncmp( tokens[0], "MOLCHARGE", 9 ) == 0 )

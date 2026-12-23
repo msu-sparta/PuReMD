@@ -1,9 +1,10 @@
-! PuReMD benchmark petn_96512: 96,512 atoms, NVE from the 300 K restart state, canonical ReaxFF.
+! PuReMD benchmark petn_96512: 96,512 atoms, periodic PETN crystal, NVE from the 300 K restart state,
+! canonical ReaxFF, force field of Budzien, Thompson and Zybin (2009).
 ! The same file serves the GPU programs (puremd-mpi-cuda, puremd-mpi-hip) and the CPU program
 ! (puremd-mpi). starter_gpu.control and starter_cpu.control in data/benchmarks explain every
 ! parameter; a '!' or '#' starts a comment.
 ! Run in this folder with one MPI rank per GPU:
-!   mpirun -np 4 ../../../bin/puremd-mpi-cuda petn_96512.res ffield.petn petn_96512.control
+!   mpirun -np 4 ../../../bin/puremd-mpi-cuda petn_96512.res ffield.budzien petn_96512.control
 
 ! ---- Run ----
 simulation_name          petn_96512
@@ -13,7 +14,7 @@ dt                       0.25               ! fs
 geo_format               4                  ! binary restart file (.res)
 
 ! ---- ReaxFF form and charge tolerance ----
-reaxff_smooth            0                  ! canonical ReaxFF, as published and in LAMMPS (1: energy conserving)
+reaxff_smooth            0                  ! canonical ReaxFF, as published and in LAMMPS (1: tapered, see the manual)
 cm_solver_q_err          3e-7               ! default; 1e-8 with reaxff_smooth 1
 
 ! ---- GPUs and MPI ranks ----

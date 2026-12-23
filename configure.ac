@@ -3,7 +3,7 @@
 
 AC_PREREQ([2.69])
 
-AC_INIT([PuReMD], [3.8.4], [ohearnku@msu.edu hma@msu.edu])
+AC_INIT([PuReMD], [3.8.5], [ohearnku@msu.edu hma@msu.edu])
 # Do not allow AC_PROG_CC to set CFLAGS (this line must be after AC_INIT but before AC_PROG_CC)
 save_CFLAGS="${CFLAGS}"
 : ${CFLAGS=""}
@@ -51,23 +51,11 @@ AC_ARG_ENABLE([mpi-hip],
 			      [enable MPI+HIP (multi GPU) support @<:@default: no@:>@])],
 	      [pack_mpi_hip_enabled=${enableval}], [pack_mpi_hip_enabled=no])
 
-# Build standalone PuReMD code.
-AC_ARG_ENABLE([puremd-standalone],
-	      [AS_HELP_STRING([--enable-puremd-standalone],
-			      [enable build for standalone PuReMD code @<:@default: yes@:>@])],
-	      [puremd_standalone=${enableval}], [puremd_standalone=yes])
-
 # Build code in QM/MM mode.
 AC_ARG_ENABLE([qmmm],
 	      [AS_HELP_STRING([--enable-qmmm],
 			      [enable build for code in QM/MM mode @<:@default: no@:>@])],
 	      [qmmm=${enableval}], [qmmm=no])
-
-# Build LAMMPS/reaxc integration code.
-AC_ARG_ENABLE([lammps-reaxc],
-	      [AS_HELP_STRING([--enable-lammps-reaxc],
-			      [enable build for LAMMPS/reaxc integration code @<:@default: no@:>@])],
-	      [lammps_reaxc=${enableval}], [lammps_reaxc=no])
 
 # Build dual QEq solver code.
 AC_ARG_ENABLE([qeq-dual-solver],
@@ -75,13 +63,7 @@ AC_ARG_ENABLE([qeq-dual-solver],
 			      [enable dual QEq charge solver code @<:@default: yes@:>@])],
 	      [qeq_dual_solver=${enableval}], [qeq_dual_solver=yes])
 
-# Build neutral territory code.
-AC_ARG_ENABLE([neutral-territory],
-	      [AS_HELP_STRING([--enable-neutral-territory],
-			      [enable neutral territory code @<:@default: no@:>@])],
-	      [neutral_territory=${enableval}], [neutral_territory=no])
-
-# Build neutral territory code.
+# Build performance logging code.
 AC_ARG_ENABLE([log-perf],
 	      [AS_HELP_STRING([--enable-log-perf],
 			      [enable performance logging code @<:@default: yes@:>@])],
@@ -592,17 +574,8 @@ if test "x${pack_mpi_enabled}" = "xyes" || test "x${pack_mpi_cuda_enabled}" = "x
 		AM_CONDITIONAL(USE_HIP, test "x" = "xyes")
 	fi
 
-	AS_IF([test "x${puremd_standalone}" = "xyes"],
-	      [AC_DEFINE([PURE_REAX], [1], [Define to 1 to build standalone PuReMD code.])])
-	AS_IF([test "x${lammps_reaxc}" = "xyes"],
-	      [AC_DEFINE([LAMMPS_REAX], [1], [Define to 1 to build standalone PuReMD code.])])
-	if test "x${puremd_standalone}" = "xyes" && test "x${lammps_reaxc}" = "xyes"; then
-		AC_MSG_ERROR([cannot build for BOTH PuReMD standalone and LAMMPS/reaxc!])
-	fi
 	AS_IF([test "x${qeq_dual_solver}" = "xyes"],
 	      [AC_DEFINE([DUAL_SOLVER], [1], [Define to 1 to enable dual QEq solver code.])])
-	AS_IF([test "x${neutral_territory}" = "xyes"],
-	      [AC_DEFINE([NEUTRAL_TERRITORY], [1], [Define to 1 to enable neutral territory code.])])
 	AS_IF([test "x${log_perf}" = "xyes"],
 	      [AC_DEFINE([LOG_PERFORMANCE], [1], [Define to 1 to enable performance logging code.])])
 

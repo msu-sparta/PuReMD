@@ -24,19 +24,11 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "system_props.h"
 
   #include "comm_tools.h"
   #include "tool_box.h"
   #include "vector.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_system_props.h"
-
-  #include "reax_comm_tools.h"
-  #include "reax_tool_box.h"
-  #include "reax_vector.h"
-#endif
 
 #if defined(HAVE_CUDA)
   #include "cuda/gpu_copy.h"

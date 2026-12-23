@@ -51,7 +51,7 @@ void Write_Binary_Restart_File( reax_system *system, control_params *control,
     if ( me == MASTER_NODE )
     {
         /* master handles the restart file */
-        sprintf( fname, "%s.res%d", control->sim_name, data->step );
+        snprintf( fname, sizeof(fname), "%s.res%d", control->sim_name, data->step );
         fres = sfopen( fname, "wb", __FILE__, __LINE__ );
 
         /* master can write the header by itself */
@@ -166,7 +166,7 @@ void Write_Restart_File( reax_system *system, control_params *control,
 
     if ( me == MASTER_NODE )
     {
-        sprintf( fname, "%s.res%d", control->sim_name, data->step );
+        snprintf( fname, sizeof(fname), "%s.res%d", control->sim_name, data->step );
         fres = sfopen( fname, "w", __FILE__, __LINE__ );
 
         /* write the header - only master writes it */

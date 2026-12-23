@@ -24,7 +24,6 @@
 
 #include "../reax_types.h"
 
-
 void GPU_Dist_Rvec2( reax_system const * const, control_params const * const,
         storage * const, mpi_datatypes * const, rvec2 * const, hipStream_t );
 
@@ -49,18 +48,6 @@ int GPU_dual_CG( reax_system const * const, control_params const * const,
 int GPU_Dual_CG_X_Sum( real * const );
 
 int GPU_QEq_Ghost_X( reax_system const * const, control_params const * const );
-
-void GPU_Dual_CG_Last_Res( real * const );
-
-int GPU_Dual_CG_Diag( reax_system const * const, control_params const * const,
-        simulation_data * const, storage * const, sparse_matrix const * const,
-        rvec2 const * const, rvec2 * const, mpi_datatypes * const, real * const,
-        rvec2 * const, hipStream_t );
-
-int GPU_Dual_CG_Tight( reax_system const * const, control_params const * const,
-        simulation_data * const, storage * const,
-        sparse_matrix const * const, rvec2 const * const, real,
-        rvec2 * const, rvec2 * const, mpi_datatypes * const, hipStream_t );
 
 int GPU_CG( reax_system const * const, control_params const * const,
         simulation_data * const, storage * const,
@@ -99,6 +86,5 @@ int GPU_PIPECR( reax_system const * const, control_params const * const,
 
 /* transposed copy of the FSAI factor, built when the factor is (gpu_forces.cu) */
 void GPU_Fsai_Transpose( int, int, int, int, hipStream_t );
-
 
 #endif

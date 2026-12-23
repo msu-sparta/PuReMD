@@ -24,54 +24,17 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "traj.h"
 
   #include "comm_tools.h"
   #include "list.h"
   #include "tool_box.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_traj.h"
-
-  #include "reax_comm_tools.h"
-  #include "reax_list.h"
-  #include "reax_tool_box.h"
-#endif
 
 #if defined(HAVE_CUDA)
   #include "cuda/gpu_copy.h"
 #elif defined(HAVE_HIP)
   #include "hip/gpu_copy.h"
 #endif
-
-
-int Set_My_Trajectory_View( MPI_File trj, int offset, MPI_Datatype etype,
-        MPI_Comm comm, int my_rank, int my_n, int big_n )
-{
-    int my_disp, type_size, ret;
-    MPI_Aint lower_bound, extent;
-    MPI_Datatype view;
-
-    /* get old type info */
-    ret = MPI_Type_get_extent( etype, &lower_bound, &extent );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
-    type_size = MPI_Aint_add( lower_bound, extent );
-
-    /* determine where to start writing into the mpi file */
-    my_disp = SumScan( my_n, my_rank, MASTER_NODE, comm );
-    my_disp -= my_n;
-    type_size /= sizeof(char);
-
-    ret = MPI_Type_create_resized( etype, -1 * type_size * my_disp, type_size * (big_n - my_disp), &view );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
-    ret = MPI_Type_commit( &view );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
-
-    /* create atom_info_view */
-    MPI_File_set_view( trj, offset, etype, view, "native", MPI_INFO_NULL );
-
-    return my_disp;
-}
 
 
 int Reallocate_Output_Buffer( output_controls *out_control, int req_space,
@@ -100,30 +63,10 @@ int Reallocate_Output_Buffer( output_controls *out_control, int req_space,
 void Write_Skip_Line( output_controls *out_control, mpi_datatypes *mpi_data,
         int my_rank, int skip, int num_section )
 {
-    MPI_Status status;
-
-    if ( out_control->traj_method == MPI_TRAJ )
+    if ( my_rank == MASTER_NODE )
     {
-        MPI_File_set_view( out_control->trj, out_control->trj_offset,
-                           mpi_data->header_line, mpi_data->header_line,
-                           "native", MPI_INFO_NULL );
-
-        if ( my_rank == MASTER_NODE )
-        {
-            sprintf( out_control->line, INT2_LINE, "chars_to_skip_section:",
-                     skip, num_section );
-            MPI_File_write( out_control->trj, out_control->line, 1,
-                            mpi_data->header_line, &status );
-        }
-        out_control->trj_offset += HEADER_LINE_LEN;
-    }
-    else
-    {
-        if ( my_rank == MASTER_NODE )
-        {
-            fprintf( out_control->strj, INT2_LINE,
-                     "chars_to_skip_section:", skip, num_section );
-        }
+        fprintf( out_control->strj, INT2_LINE,
+                 "chars_to_skip_section:", skip, num_section );
     }
 }
 
@@ -132,14 +75,9 @@ int Write_Header( reax_system *system, control_params *control,
                   output_controls *out_control, mpi_datatypes *mpi_data )
 {
     int  num_hdr_lines, my_hdr_lines, buffer_req;
-    MPI_Status status;
     char ensembles[ens_N][25] = {
         "NVE", "NVT", "fully flexible NPT",
         "semi isotropic NPT", "isotropic NPT",
-    };
-    char reposition[3][25] = {
-        "fit to periodic box", "CoM to center of box",
-        "CoM to origin",
     };
     char t_regime[3][25] = {
         "T-coupling only", "step-wise", "constant slope",
@@ -222,24 +160,23 @@ int Write_Header( reax_system *system, control_params *control,
                  out_control->restart_freq );
         strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
 
-        /* preferences */
-        sprintf( out_control->line, STR_LINE, "tabulate_long_range_intrs?:",
-                 (control->tabulate ? "yes" : "no") );
+        /* preferences (tabulation, bond restrictions, repositioning, compression and
+         * the molecular analysis do not exist in this code: the lines keep the
+         * layout of the header, with the values of earlier versions' defaults) */
+        sprintf( out_control->line, STR_LINE, "tabulate_long_range_intrs?:", "no" );
         strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
 
-        sprintf( out_control->line, INT_LINE, "table_size:", control->tabulate );
+        sprintf( out_control->line, INT_LINE, "table_size:", 0 );
         strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
 
-        sprintf( out_control->line, STR_LINE, "restrict_bonds?:",
-                 (control->restrict_bonds ? "yes" : "no") );
+        sprintf( out_control->line, STR_LINE, "restrict_bonds?:", "no" );
         strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
 
-        sprintf( out_control->line, INT_LINE, "bond_restriction_length:",
-                 control->restrict_bonds );
+        sprintf( out_control->line, INT_LINE, "bond_restriction_length:", 0 );
         strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
 
         sprintf( out_control->line, STR_LINE, "reposition_atoms?:",
-                 reposition[control->reposition_atoms] );
+                 "fit to periodic box" );
         strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
 
         sprintf( out_control->line, INT_LINE, "remove_CoM_velocity?:",
@@ -314,8 +251,7 @@ int Write_Header( reax_system *system, control_params *control,
                  out_control->write_steps );
         strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
 
-        sprintf( out_control->line, STR_LINE, "compress_trajectory_output?:",
-                 (out_control->traj_compress ? "yes" : "no") );
+        sprintf( out_control->line, STR_LINE, "compress_trajectory_output?:", "no" );
         strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
 
         sprintf( out_control->line, STR_LINE, "trajectory_format:",
@@ -334,34 +270,14 @@ int Write_Header( reax_system *system, control_params *control,
                  angle_formats[ out_control->angle_info ] );
         strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
 
-        /* analysis */
-        //sprintf( out_control->line, STR_LINE, "molecular_analysis:",
-        //     (control->molec_anal ? "yes" : "no") );
-        //strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
-
-        sprintf( out_control->line, INT_LINE, "molecular_analysis_frequency:",
-                 control->molecular_analysis );
+        sprintf( out_control->line, INT_LINE, "molecular_analysis_frequency:", 0 );
         strncat( out_control->buffer, out_control->line, HEADER_LINE_LEN + 1 );
     }
 
     /* dump out the buffer */
-    if ( out_control->traj_method == MPI_TRAJ )
+    if ( system->my_rank == MASTER_NODE )
     {
-        out_control->trj_offset = 0;
-        Set_My_Trajectory_View( out_control->trj,
-                out_control->trj_offset, mpi_data->header_line,
-                MPI_COMM_WORLD, system->my_rank,
-                my_hdr_lines, num_hdr_lines );
-        MPI_File_write_all( out_control->trj, out_control->buffer,
-                num_hdr_lines, mpi_data->header_line, &status );
-        out_control->trj_offset = (num_hdr_lines) * HEADER_LINE_LEN;
-    }
-    else
-    {
-        if ( system->my_rank == MASTER_NODE )
-        {
-            fprintf( out_control->strj, "%s", out_control->buffer );
-        }
+        fprintf( out_control->strj, "%s", out_control->buffer );
     }
 
     return SUCCESS;
@@ -383,7 +299,7 @@ int Write_Init_Desc( reax_system *system, control_params *control,
     Write_Skip_Line( out_control, mpi_data, me,
                      system->bigN * INIT_DESC_LEN, system->bigN );
 
-    if ( out_control->traj_method == REG_TRAJ && me == MASTER_NODE )
+    if ( me == MASTER_NODE )
     {
         buffer_req = system->bigN * INIT_DESC_LEN + 1;
     }
@@ -410,40 +326,28 @@ int Write_Init_Desc( reax_system *system, control_params *control,
                  out_control->line, INIT_DESC_LEN + 1 );
     }
 
-    if ( out_control->traj_method == MPI_TRAJ )
+    if ( me != MASTER_NODE )
     {
-        Set_My_Trajectory_View( out_control->trj, out_control->trj_offset,
-                mpi_data->init_desc_line, MPI_COMM_WORLD,
-                me, system->n, system->bigN );
-        MPI_File_write( out_control->trj, out_control->buffer, system->n,
-                mpi_data->init_desc_line, &status );
-        out_control->trj_offset += system->bigN * INIT_DESC_LEN;
+        ret = MPI_Send( out_control->buffer, buffer_req - 1, MPI_CHAR, MASTER_NODE,
+                  np * INIT_DESCS + me, MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
     }
     else
     {
-        if ( me != MASTER_NODE )
+        buffer_len = system->n * INIT_DESC_LEN;
+        for ( i = 0; i < np; ++i )
         {
-            ret = MPI_Send( out_control->buffer, buffer_req - 1, MPI_CHAR, MASTER_NODE,
-                      np * INIT_DESCS + me, MPI_COMM_WORLD );
-            Check_MPI_Error( ret, __FILE__, __LINE__ );
-        }
-        else
-        {
-            buffer_len = system->n * INIT_DESC_LEN;
-            for ( i = 0; i < np; ++i )
+            if ( i != MASTER_NODE )
             {
-                if ( i != MASTER_NODE )
-                {
-                    ret = MPI_Recv( &out_control->buffer[buffer_len], buffer_req - buffer_len,
-                              MPI_CHAR, i, np * INIT_DESCS + i, MPI_COMM_WORLD, &status );
-                    Check_MPI_Error( ret, __FILE__, __LINE__ );
-                    MPI_Get_count( &status, MPI_CHAR, &cnt );
-                    buffer_len += cnt;
-                }
+                ret = MPI_Recv( &out_control->buffer[buffer_len], buffer_req - buffer_len,
+                          MPI_CHAR, i, np * INIT_DESCS + i, MPI_COMM_WORLD, &status );
+                Check_MPI_Error( ret, __FILE__, __LINE__ );
+                MPI_Get_count( &status, MPI_CHAR, &cnt );
+                buffer_len += cnt;
             }
-            out_control->buffer[buffer_len] = 0;
-            fprintf( out_control->strj, "%s", out_control->buffer );
         }
+        out_control->buffer[buffer_len] = 0;
+        fprintf( out_control->strj, "%s", out_control->buffer );
     }
 
     return SUCCESS;
@@ -460,17 +364,11 @@ void Init_Traj( reax_system *system, control_params *control,
     };
     int bond_line_len[ NR_OPT_BOND ] = { 0, BOND_BASIC_LEN, BOND_FULL_LEN };
     int angle_line_len[ NR_OPT_ANGLE ] = { 0, ANGLE_BASIC_LEN };
-    int ret;
 
-    /* traj_method 1 (MPI-IO) is not used: the regular method writes the file.
-     * The MPI-IO method does not work in this code. Write_Header passes the number of
-     * header lines to MPI_File_write_all on every rank although only the master rank
-     * holds the header, which ends a run on several ranks with a segmentation fault.
-     * Set_My_Trajectory_View resizes the line type to a whole section, so that every
-     * line is placed one section further on: on one rank the first frame of 78,480
-     * atoms asks for about 200 GB. Its offsets are also int. In the regular method
-     * the ranks send their lines to the master rank, which writes the file. */
-    if ( out_control->traj_method == MPI_TRAJ )
+    /* traj_method 1 (MPI-IO) was removed in version 3.8.5: it never worked in this
+     * code (a segmentation fault on several ranks, about 200 GB asked for on one).
+     * The master rank writes the file; the other ranks send their lines to it. */
+    if ( out_control->traj_method != REG_TRAJ )
     {
         if ( system->my_rank == MASTER_NODE )
         {
@@ -481,7 +379,7 @@ void Init_Traj( reax_system *system, control_params *control,
     }
 
     /* generate trajectory name */
-    sprintf( fname, "%s.trj", control->sim_name );
+    snprintf( fname, sizeof(fname), "%s.trj", control->sim_name );
 
     /* how should I write atoms? */
     out_control->atom_line_len = atom_line_len[ out_control->atom_info ];
@@ -506,52 +404,10 @@ void Init_Traj( reax_system *system, control_params *control,
 //            out_control->bond_line_len, out_control->angle_line_len,
 //            MAX_TRJ_LINE_LEN, MAX_TRJ_BUFFER_SIZE );
 
-    /* write trajectory header and atom info, if applicable */
-    if ( out_control->traj_method == MPI_TRAJ )
+    /* the master rank writes the file; the other ranks send their lines to it */
+    if ( system->my_rank == MASTER_NODE )
     {
-        /* attemp to delete the file to get rid of remnants of previous runs */
-        if ( system->my_rank == MASTER_NODE )
-        {
-            MPI_File_delete( fname, MPI_INFO_NULL );
-        }
-
-        /* open a fresh trajectory file */
-        ret = MPI_File_open( MPI_COMM_WORLD, fname,
-                MPI_MODE_CREATE | MPI_MODE_WRONLY, MPI_INFO_NULL,
-                &out_control->trj );
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
-
-        /* build the mpi structs for trajectory */
-        /* header_line */
-        MPI_Type_contiguous( HEADER_LINE_LEN, MPI_CHAR, &mpi_data->header_line );
-        MPI_Type_commit( &mpi_data->header_line );
-        /* init_desc_line */
-        MPI_Type_contiguous( INIT_DESC_LEN, MPI_CHAR, &mpi_data->init_desc_line );
-        MPI_Type_commit( &mpi_data->init_desc_line );
-        /* atom */
-        MPI_Type_contiguous( out_control->atom_line_len, MPI_CHAR,
-                &mpi_data->atom_line );
-        MPI_Type_commit( &mpi_data->atom_line );
-        /* bonds */
-        MPI_Type_contiguous( out_control->bond_line_len, MPI_CHAR,
-                &mpi_data->bond_line );
-        MPI_Type_commit( &mpi_data->bond_line );
-        /* angles */
-        MPI_Type_contiguous( out_control->angle_line_len, MPI_CHAR,
-                &mpi_data->angle_line );
-        MPI_Type_commit( &mpi_data->angle_line );
-    }
-    else if ( out_control->traj_method == REG_TRAJ )
-    {
-        if ( system->my_rank == MASTER_NODE )
-        {
-            out_control->strj = sfopen( fname, "w", __FILE__, __LINE__ );
-        }
-    }
-    else
-    {
-        fprintf( stderr, "[ERROR] unknown trajectory option. Terminating...\n" );
-        MPI_Abort( MPI_COMM_WORLD, UNKNOWN_OPTION );
+        out_control->strj = sfopen( fname, "w", __FILE__, __LINE__ );
     }
 
 #if defined(DEBUG_FOCUS)
@@ -577,7 +433,6 @@ int Write_Frame_Header( reax_system *system, control_params *control,
         mpi_datatypes *mpi_data )
 {
     int me, num_frm_hdr_lines, my_frm_hdr_lines, buffer_req;
-    MPI_Status status;
 
     me = system->my_rank;
     /* frame header lengths */
@@ -694,22 +549,9 @@ int Write_Frame_Header( reax_system *system, control_params *control,
     }
 
     /* dump out the buffer */
-    if ( out_control->traj_method == MPI_TRAJ )
+    if ( system->my_rank == MASTER_NODE )
     {
-        Set_My_Trajectory_View( out_control->trj, out_control->trj_offset,
-                mpi_data->header_line, MPI_COMM_WORLD,
-                me, my_frm_hdr_lines, num_frm_hdr_lines );
-
-        MPI_File_write_all(out_control->trj, out_control->buffer, my_frm_hdr_lines,
-                mpi_data->header_line, &status);
-        out_control->trj_offset += (num_frm_hdr_lines) * HEADER_LINE_LEN;
-    }
-    else
-    {
-        if ( system->my_rank == MASTER_NODE )
-        {
-            fprintf( out_control->strj, "%s", out_control->buffer );
-        }
+        fprintf( out_control->strj, "%s", out_control->buffer );
     }
 
     return SUCCESS;
@@ -730,7 +572,7 @@ int Write_Atoms( reax_system *system, control_params *control,
     Write_Skip_Line( out_control, mpi_data, me,
             system->bigN * line_len, system->bigN );
 
-    if ( out_control->traj_method == REG_TRAJ && me == MASTER_NODE )
+    if ( me == MASTER_NODE )
     {
         buffer_req = system->bigN * line_len + 1;
     }
@@ -784,40 +626,28 @@ int Write_Atoms( reax_system *system, control_params *control,
         strncpy( &out_control->buffer[i * line_len], out_control->line, line_len + 1 );
     }
 
-    if ( out_control->traj_method == MPI_TRAJ )
+    if ( me != MASTER_NODE )
     {
-        Set_My_Trajectory_View( out_control->trj, out_control->trj_offset,
-                mpi_data->atom_line, MPI_COMM_WORLD,
-                me, system->n, system->bigN );
-        MPI_File_write( out_control->trj, out_control->buffer, system->n,
-                mpi_data->atom_line, &status );
-        out_control->trj_offset += (system->bigN) * out_control->atom_line_len;
+        ret = MPI_Send( out_control->buffer, buffer_req - 1, MPI_CHAR, MASTER_NODE,
+                  np * ATOM_LINES + me, MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
     }
     else
     {
-        if ( me != MASTER_NODE )
+        buffer_len = system->n * line_len;
+        for ( i = 0; i < np; ++i )
         {
-            ret = MPI_Send( out_control->buffer, buffer_req - 1, MPI_CHAR, MASTER_NODE,
-                      np * ATOM_LINES + me, MPI_COMM_WORLD );
-            Check_MPI_Error( ret, __FILE__, __LINE__ );
-        }
-        else
-        {
-            buffer_len = system->n * line_len;
-            for ( i = 0; i < np; ++i )
+            if ( i != MASTER_NODE )
             {
-                if ( i != MASTER_NODE )
-                {
-                    ret = MPI_Recv( out_control->buffer + buffer_len, buffer_req - buffer_len,
-                              MPI_CHAR, i, np * ATOM_LINES + i, MPI_COMM_WORLD, &status );
-                    Check_MPI_Error( ret, __FILE__, __LINE__ );
-                    MPI_Get_count( &status, MPI_CHAR, &cnt );
-                    buffer_len += cnt;
-                }
+                ret = MPI_Recv( out_control->buffer + buffer_len, buffer_req - buffer_len,
+                          MPI_CHAR, i, np * ATOM_LINES + i, MPI_COMM_WORLD, &status );
+                Check_MPI_Error( ret, __FILE__, __LINE__ );
+                MPI_Get_count( &status, MPI_CHAR, &cnt );
+                buffer_len += cnt;
             }
-            out_control->buffer[buffer_len] = '\0';
-            fprintf( out_control->strj, "%s", out_control->buffer );
         }
+        out_control->buffer[buffer_len] = '\0';
+        fprintf( out_control->strj, "%s", out_control->buffer );
     }
 
     return SUCCESS;
@@ -857,7 +687,7 @@ int Write_Bonds( reax_system *system, control_params *control, reax_list *bonds,
 
     Write_Skip_Line( out_control, mpi_data, me, num_bonds * line_len, num_bonds );
 
-    if ( out_control->traj_method == REG_TRAJ && me == MASTER_NODE )
+    if ( me == MASTER_NODE )
     {
         buffer_req = num_bonds * line_len + 1;
     }
@@ -911,40 +741,28 @@ int Write_Bonds( reax_system *system, control_params *control, reax_list *bonds,
         }
     }
 
-    if ( out_control->traj_method == MPI_TRAJ )
+    if ( me != MASTER_NODE )
     {
-        Set_My_Trajectory_View( out_control->trj, out_control->trj_offset,
-                mpi_data->bond_line, MPI_COMM_WORLD,
-                me, my_bonds, num_bonds );
-        MPI_File_write( out_control->trj, out_control->buffer, my_bonds,
-                mpi_data->bond_line, &status );
-        out_control->trj_offset += num_bonds * line_len;
+        ret = MPI_Send( out_control->buffer, buffer_req - 1, MPI_CHAR, MASTER_NODE,
+                  np * BOND_LINES + me, MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
     }
     else
     {
-        if ( me != MASTER_NODE )
+        buffer_len = my_bonds * line_len;
+        for ( i = 0; i < np; ++i )
         {
-            ret = MPI_Send( out_control->buffer, buffer_req - 1, MPI_CHAR, MASTER_NODE,
-                      np * BOND_LINES + me, MPI_COMM_WORLD );
-            Check_MPI_Error( ret, __FILE__, __LINE__ );
-        }
-        else
-        {
-            buffer_len = my_bonds * line_len;
-            for ( i = 0; i < np; ++i )
+            if ( i != MASTER_NODE )
             {
-                if ( i != MASTER_NODE )
-                {
-                    ret = MPI_Recv( &out_control->buffer[buffer_len], buffer_req - buffer_len,
-                              MPI_CHAR, i, np * BOND_LINES + i, MPI_COMM_WORLD, &status );
-                    Check_MPI_Error( ret, __FILE__, __LINE__ );
-                    MPI_Get_count( &status, MPI_CHAR, &cnt );
-                    buffer_len += cnt;
-                }
+                ret = MPI_Recv( &out_control->buffer[buffer_len], buffer_req - buffer_len,
+                          MPI_CHAR, i, np * BOND_LINES + i, MPI_COMM_WORLD, &status );
+                Check_MPI_Error( ret, __FILE__, __LINE__ );
+                MPI_Get_count( &status, MPI_CHAR, &cnt );
+                buffer_len += cnt;
             }
-            out_control->buffer[buffer_len] = 0;
-            fprintf( out_control->strj, "%s", out_control->buffer );
         }
+        out_control->buffer[buffer_len] = 0;
+        fprintf( out_control->strj, "%s", out_control->buffer );
     }
 
     return SUCCESS;
@@ -999,7 +817,7 @@ int Write_Angles( reax_system *system, control_params *control,
 
     Write_Skip_Line( out_control, mpi_data, me, num_angles * line_len, num_angles );
 
-    if ( out_control->traj_method == REG_TRAJ && me == MASTER_NODE )
+    if ( me == MASTER_NODE )
     {
         buffer_req = num_angles * line_len + 1;
     }
@@ -1049,40 +867,28 @@ int Write_Angles( reax_system *system, control_params *control,
         }
     }
 
-    if ( out_control->traj_method == MPI_TRAJ )
+    if ( me != MASTER_NODE )
     {
-        Set_My_Trajectory_View( out_control->trj, out_control->trj_offset,
-                mpi_data->angle_line, MPI_COMM_WORLD,
-                me, my_angles, num_angles );
-        MPI_File_write( out_control->trj, out_control->buffer, my_angles,
-                mpi_data->angle_line, &status );
-        out_control->trj_offset += num_angles * line_len;
+        ret = MPI_Send( out_control->buffer, buffer_req - 1, MPI_CHAR, MASTER_NODE,
+                  np * ANGLE_LINES + me, MPI_COMM_WORLD );
+        Check_MPI_Error( ret, __FILE__, __LINE__ );
     }
     else
     {
-        if ( me != MASTER_NODE )
+        buffer_len = my_angles * line_len;
+        for ( i = 0; i < np; ++i )
         {
-            ret = MPI_Send( out_control->buffer, buffer_req - 1, MPI_CHAR, MASTER_NODE,
-                      np * ANGLE_LINES + me, MPI_COMM_WORLD );
-            Check_MPI_Error( ret, __FILE__, __LINE__ );
-        }
-        else
-        {
-            buffer_len = my_angles * line_len;
-            for ( i = 0; i < np; ++i )
+            if ( i != MASTER_NODE )
             {
-                if ( i != MASTER_NODE )
-                {
-                    ret = MPI_Recv( &out_control->buffer[buffer_len], buffer_req - buffer_len,
-                              MPI_CHAR, i, np * ANGLE_LINES + i, MPI_COMM_WORLD, &status );
-                    Check_MPI_Error( ret, __FILE__, __LINE__ );
-                    MPI_Get_count( &status, MPI_CHAR, &cnt );
-                    buffer_len += cnt;
-                }
+                ret = MPI_Recv( &out_control->buffer[buffer_len], buffer_req - buffer_len,
+                          MPI_CHAR, i, np * ANGLE_LINES + i, MPI_COMM_WORLD, &status );
+                Check_MPI_Error( ret, __FILE__, __LINE__ );
+                MPI_Get_count( &status, MPI_CHAR, &cnt );
+                buffer_len += cnt;
             }
-            out_control->buffer[buffer_len] = '\0';
-            fprintf( out_control->strj, "%s", out_control->buffer );
         }
+        out_control->buffer[buffer_len] = '\0';
+        fprintf( out_control->strj, "%s", out_control->buffer );
     }
 
     return SUCCESS;
@@ -1164,14 +970,7 @@ void Append_Frame( reax_system *system, control_params *control,
 
 void End_Traj( int my_rank, output_controls *out_control )
 {
-    int ret;
-
-    if ( out_control->traj_method == MPI_TRAJ )
-    {
-        ret = MPI_File_close( &out_control->trj );
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
-    }
-    else if ( my_rank == MASTER_NODE )
+    if ( my_rank == MASTER_NODE )
     {
         sfclose( out_control->strj, __FILE__, __LINE__ );
     }

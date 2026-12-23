@@ -24,15 +24,9 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "ffield.h"
 
   #include "tool_box.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_ffield.h"
-
-  #include "reax_tool_box.h"
-#endif
 
 
 void Read_Force_Field_File( const char * const ffield_file, reax_interaction * const reax,

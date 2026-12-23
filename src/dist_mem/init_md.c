@@ -24,7 +24,6 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "init_md.h"
 
   #include "allocate.h"
@@ -37,71 +36,16 @@
   #include "integrate.h"
   #include "io_tools.h"
   #include "list.h"
-  #include "lookup.h"
   #include "neighbors.h"
   #include "random.h"
   #include "reset_tools.h"
   #include "system_props.h"
   #include "tool_box.h"
   #include "vector.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_init_md.h"
-
-  #include "reax_allocate.h"
-  #include "reax_forces.h"
-  #include "reax_io_tools.h"
-  #include "reax_list.h"
-  #include "reax_lookup.h"
-  #include "reax_reset_tools.h"
-  #include "reax_system_props.h"
-  #include "reax_tool_box.h"
-  #include "reax_vector.h"
-#endif
 
 #include "smooth.h"
 
 #include <stddef.h>
-
-
-#if defined(PURE_REAX)
-/************************ initialize system ************************/
-static void Reposition_Atoms( reax_system * const system, control_params * const control,
-        simulation_data * const data, mpi_datatypes * const mpi_data )
-{
-    int i;
-    rvec dx;
-
-    /* reposition atoms */
-    /* fit atoms to periodic box */
-    if ( control->reposition_atoms == 0 )
-    {
-        rvec_MakeZero( dx );
-    }
-    /* put center of mass to center */
-    else if ( control->reposition_atoms == 1 )
-    {
-        rvec_Scale( dx, 0.5, system->big_box.box_norms );
-        rvec_ScaledAdd( dx, -1.0, data->xcm );
-    }
-    /* put center of mass to origin */
-    else if ( control->reposition_atoms == 2 )
-    {
-        rvec_Scale( dx, -1.0, data->xcm );
-    }
-    else
-    {
-        fprintf( stderr, "[ERROR] p%d: Reposition_Atoms: invalid option (%d)\n",
-              system->my_rank, control->reposition_atoms );
-        MPI_Abort( MPI_COMM_WORLD,  INVALID_INPUT );
-    }
-
-    for ( i = 0; i < system->n; ++i )
-    {
-//        Inc_on_T3_Gen( system->my_atoms[i].x, dx, &system->big_box );
-        rvec_Add( system->my_atoms[i].x, dx );
-    }
-}
-
 
 
 void Generate_Initial_Velocities( reax_system * const system,
@@ -179,9 +123,6 @@ void Init_System( reax_system * const system, control_params * const control,
     system->total_cap = MAX( (int) CEIL( system->N * SAFE_ZONE ), MIN_CAP );
 
     Bin_Boundary_Atoms( system );
-#if defined(NEUTRAL_TERRITORY)
-    Estimate_NT_Atoms( system, mpi_data );
-#endif
 
     system->num_H_atoms = 0;
     if ( system->total_H_atoms > 0 && control->hbond_cut > 0.0 )
@@ -236,7 +177,6 @@ void Init_System( reax_system * const system, control_params * const control,
 
     Compute_Center_of_Mass( system, data, mpi_data, mpi_data->comm_mesh3D );
 
-//    Reposition_Atoms( system, control, data, mpi_data );
 
     /* initialize velocities so that desired init T can be attained */
     if ( control->restart == FALSE
@@ -351,50 +291,6 @@ void Init_Simulation_Data( reax_system * const system, control_params * const co
 }
 
 
-#elif defined(LAMMPS_REAX)
-void Init_System( reax_system * const system )
-{
-    system->big_box.V = 0.0;
-    system->big_box.box_norms[0] = 0.0;
-    system->big_box.box_norms[1] = 0.0;
-    system->big_box.box_norms[2] = 0.0;
-
-    system->local_cap = (int) CEIL( system->n * SAFE_ZONE );
-    system->total_cap = (int) CEIL( system->N * SAFE_ZONE );
-
-    system->far_nbrs = NULL;
-    system->max_far_nbrs = NULL;
-    system->bonds = NULL;
-    system->max_bonds = NULL;
-    system->hbonds = NULL;
-    system->max_hbonds = NULL;
-    system->cm_entries = NULL;
-    system->max_cm_entries = NULL;
-
-#if defined(DEBUG_FOCUS)
-    fprintf( stderr, "p%d: local_cap=%d total_cap=%d\n",
-             system->my_rank, system->local_cap, system->total_cap );
-#endif
-
-    Reallocate_System_Part1( system, system->local_cap );
-    Reallocate_System_Part2( system, 0, system->total_cap );
-}
-
-
-void Init_Simulation_Data( reax_system * const system, control_params * const control,
-        simulation_data * const data )
-{
-    data->my_en = smalloc( sizeof(real) * E_N, __FILE__, __LINE__ );
-    data->sys_en = smalloc( sizeof(real) * E_N, __FILE__, __LINE__ );
-
-    Reset_Simulation_Data( data );
-    Reset_Timing( &data->timing );
-
-    //if( !control->restart )
-    data->step = 0;
-    data->prev_steps = 0;
-}
-#endif
 
 
 /************************ initialize workspace ************************/
@@ -501,7 +397,7 @@ void Init_MPI_Datatypes( reax_system * const system, storage * const workspace,
         mpi_datatypes * const mpi_data )
 {
     int i, ret, block[12];
-    MPI_Aint disp[12], base, lb, extent;
+    MPI_Aint disp[12], base;
     MPI_Datatype type[12], temp_type;
     mpi_atom m_sample[1] = {};
     boundary_atom b_sample[1] = {};
@@ -665,21 +561,6 @@ void Init_MPI_Datatypes( reax_system * const system, storage * const workspace,
         mpi_data->out_buffers[i].out_atoms_size = 0;
     }
 
-#if defined(NEUTRAL_TERRITORY)
-    for ( i = 0; i < MAX_NT_NBRS; ++i )
-    {
-        mpi_data->in_nt_buffer[i] = NULL;
-    }
-
-    for ( i = 0; i < MAX_NT_NBRS; ++i )
-    {
-        mpi_data->out_nt_buffers[i].cnt = 0;
-        mpi_data->out_nt_buffers[i].index = NULL;
-        mpi_data->out_nt_buffers[i].index_size = 0;
-        mpi_data->out_nt_buffers[i].out_atoms = NULL;
-        mpi_data->out_nt_buffers[i].out_atoms_size = 0;
-    }
-#endif
 }
 
 
@@ -698,13 +579,8 @@ void Init_Lists( reax_system * const system, control_params * const control,
     }
     else
     {
-#if defined(NEUTRAL_TERRITORY)
-        far_nbr_list_format = FULL_LIST;
-        cm_format = SYM_HALF_MATRIX;
-#else
         far_nbr_list_format = HALF_LIST;
         cm_format = SYM_HALF_MATRIX;
-#endif
     }
 
     Estimate_Num_Neighbors( system, control, data, far_nbr_list_format );
@@ -723,11 +599,7 @@ void Init_Lists( reax_system * const system, control_params * const control,
     Estimate_Storages( system, control, lists, workspace, TRUE, TRUE,
             &matrix_dim, cm_format );
     
-#if defined(NEUTRAL_TERRITORY)
-    Allocate_Matrix( &workspace->H, matrix_dim, system->local_cap, system->total_cm_entries, cm_format );
-#else
     Allocate_Matrix( &workspace->H, system->n, system->local_cap, system->total_cm_entries, cm_format );
-#endif
     Init_Matrix_Row_Indices( &workspace->H, system->max_cm_entries );
 
     if ( control->hbond_cut > 0.0 )
@@ -766,30 +638,6 @@ static void Warn_ReaxFF_Smooth_2020( reax_system const * const system,
 }
 
 
-/* tabulate_long_range > 0 is not used: the long-range interactions are
- * evaluated directly. With the table the energies of the water benchmark
- * (78,480 atoms, 10,000 points) were wrong from step 0 (-5.4e6 kcal/mol on
- * 16 ranks against -6.66e6 without the table, different for each number of
- * ranks) and the temperature rose by tens of K per step, without any
- * message. Until the fault in the table is found, the option is ignored
- * with a warning, as in the GPU builds (GPU_Initialize). */
-static void Ignore_LR_Lookup_Table( reax_system const * const system,
-        control_params * const control )
-{
-    if ( control->tabulate > 0 )
-    {
-        if ( system->my_rank == MASTER_NODE )
-        {
-            fprintf( stderr, "[WARNING] tabulate_long_range = %d is ignored: the long-range interactions are evaluated directly (the table gave wrong energies in tests)\n",
-                    control->tabulate );
-        }
-
-        control->tabulate = 0;
-    }
-}
-
-
-#if defined(PURE_REAX)
 void Initialize( reax_system * const system, control_params * const control,
         simulation_data * const data, storage * const workspace,
         reax_list ** const lists, output_controls * const out_control,
@@ -847,57 +695,15 @@ void Initialize( reax_system * const system, control_params * const control,
 
     Init_Lists( system, control, data, workspace, lists, mpi_data );
 
-    /* before the output files: the trajectory header reports the option */
-    Ignore_LR_Lookup_Table( system, control );
     Warn_ReaxFF_Smooth_2020( system, control );
     Warn_Unused_Control_Parameters( control, system->my_rank, FALSE );
 
     Init_Output_Files( system, control, out_control, mpi_data );
 
-    if ( control->tabulate > 0 )
-    {
-        Make_LR_Lookup_Table( system, control, workspace, mpi_data );
-    }
-
     Init_Force_Functions( control );
 }
 
 
-#elif defined(LAMMPS_REAX)
-void Initialize( reax_system * const system, control_params * const control,
-        simulation_data * const data, storage * const workspace,
-        reax_list ** const lists, output_controls * const out_control,
-        mpi_datatypes * const mpi_data )
-{
-    Init_Simulation_Data( system, control, data );
-
-    /* early allocation before Init_Workspace for Bin_My_Atoms inside Init_System */
-    workspace->realloc = smalloc( sizeof(int) * RE_N, __FILE__, __LINE__ );
-
-    Init_System( system );
-    /* reset for step 0 */
-    Reset_Simulation_Data( data );
-
-    Init_Workspace( system, control, workspace );
-
-    Init_MPI_Datatypes( system, workspace, mpi_data );
-
-    Init_Lists( system, control, workspace, lists );
-
-    /* before the output files: the trajectory header reports the option */
-    Ignore_LR_Lookup_Table( system, control );
-    Warn_ReaxFF_Smooth_2020( system, control );
-
-    Init_Output_Files( system, control, out_control, mpi_data );
-
-    if ( control->tabulate > 0 )
-    {
-        Make_LR_Lookup_Table( system, control, workspace, mpi_data );
-    }
-
-    Init_Force_Functions( );
-    }
-#endif
 
 
 static void Finalize_System( reax_system * const system, control_params * const control,
@@ -1117,27 +923,9 @@ static void Finalize_Workspace( reax_system * const system, control_params * con
         sfree( workspace->v_const, __FILE__, __LINE__ );
     }
 
-    /* storage for analysis */
-    if ( control->molecular_analysis || control->diffusion_coef )
-    {
-        sfree( workspace->mark, __FILE__, __LINE__ );
-        sfree( workspace->old_mark, __FILE__, __LINE__ );
-    }
-
-    if ( control->diffusion_coef )
-    {
-        sfree( workspace->x_old, __FILE__, __LINE__ );
-    }
 
     /* force-related storage */
     sfree( workspace->f, __FILE__, __LINE__ );
-
-    /* space for keeping restriction info, if any */
-    if ( control->restrict_bonds )
-    {
-        sfree( workspace->restricted, __FILE__, __LINE__ );
-        sfree( workspace->restricted_list, __FILE__, __LINE__ );
-    }
 
     sfree( workspace->realloc , __FILE__, __LINE__ );
 
@@ -1207,11 +995,6 @@ void Finalize( reax_system * const system, control_params * const control,
         output_controls * const out_control, mpi_datatypes * const mpi_data,
         const int output_enabled )
 {
-    if ( control->tabulate )
-    {
-        Finalize_LR_Lookup_Table( system, control, workspace, mpi_data );
-    }
-
     if ( output_enabled == TRUE )
     {
         Finalize_Output_Files( system, control, out_control );

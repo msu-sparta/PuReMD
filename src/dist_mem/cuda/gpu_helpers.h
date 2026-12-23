@@ -78,14 +78,9 @@ GPU_DEVICE static inline void atomic_rvecScaledAdd( rvec ret, real c, rvec v )
  * [2 N + i]), as the nonbonded kernel does (GPU_NB_F_SOA in gpu_nonbonded.cu):
  * the atoms of an angle or torsion are bonded and mostly have nearby indices,
  * so the lanes of a warp share a cache line among 8 atoms instead of 2.67.
- * That matters on GPUs that serve atomic adds from memory (seen on AMD MI300A).
- * The builds without GPU_KERNEL_ATOMIC keep the array of rvec. */
+ * That matters on GPUs that serve atomic adds from memory (seen on AMD MI300A). */
 #ifndef GPU_BONDED_F_SOA
   #define GPU_BONDED_F_SOA (1)
-#endif
-#if !defined(GPU_KERNEL_ATOMIC) || defined(GPU_STREAM_SINGLE_ACCUM) || defined(GPU_ATOMIC_EV)
-  #undef GPU_BONDED_F_SOA
-  #define GPU_BONDED_F_SOA (0)
 #endif
 /* stride of f_tor in this run: 0 for the array of rvec, else N */
 #define GPU_BONDED_F_STRIDE( control, system ) \

@@ -24,21 +24,12 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "box.h"
   
   #include "comm_tools.h"
   #include "io_tools.h"
   #include "system_props.h"
   #include "vector.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_box.h"
-  
-  #include "reax_comm_tools.h"
-  #include "reax_io_tools.h"
-  #include "reax_system_props.h"
-  #include "reax_vector.h"
-#endif
 
 
 void Make_Consistent( simulation_box * const box )
@@ -512,7 +503,7 @@ void Setup_Environment( reax_system * const system, control_params * const contr
     int ret;
     ivec periodic = {1, 1, 1};
 #if defined(DEBUG_FOCUS)
-    char temp[100];
+    char temp[MAX_STR];
 #endif
 
     /* mgpu step 2c: automatic process grid / domain-size check */
@@ -546,15 +537,15 @@ void Setup_Environment( reax_system * const system, control_params * const contr
              system->my_rank, system->my_coords[0],
              system->my_coords[1], system->my_coords[2] );
 
-    sprintf( temp, sizeof(temp) - 1, "p%d big_box", system->my_rank );
+    snprintf( temp, sizeof(temp), "p%d big_box", system->my_rank );
     temp[sizeof(temp) - 1] = '\0';
     Print_Box( &system->big_box, temp, stderr );
 
-    sprintf( temp, sizeof(temp) - 1, "p%d my_box", system->my_rank );
+    snprintf( temp, sizeof(temp), "p%d my_box", system->my_rank );
     temp[sizeof(temp) - 1] = '\0';
     Print_Box( &system->my_box, temp, stderr );
 
-    sprintf( temp, sizeof(temp) - 1, "p%d ext_box", system->my_rank );
+    snprintf( temp, sizeof(temp), "p%d ext_box", system->my_rank );
     temp[sizeof(temp) - 1] = '\0';
     Print_Box( &system->my_ext_box, temp, stderr );
 

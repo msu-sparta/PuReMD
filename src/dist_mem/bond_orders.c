@@ -24,17 +24,10 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "bond_orders.h"
 
   #include "list.h"
   #include "vector.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_bond_orders.h"
-
-  #include "reax_list.h"
-  #include "reax_vector.h"
-#endif
 
 #include "index_utils.h"
 #include "smooth.h"

@@ -24,7 +24,6 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "io_tools.h"
 
   #include "basic_comm.h"
@@ -36,26 +35,12 @@
   #include "tool_box.h"
   #include "traj.h"
   #include "vector.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_io_tools.h"
-
-  #include "reax_basic_comm.h"
-  #include "reax_comm_tools.h"
-  #include "reax_index_utils.h"
-  #include "reax_list.h"
-  #include "reax_reset_tools.h"
-  #include "reax_system_props.h"
-  #include "reax_tool_box.h"
-  #include "reax_traj.h"
-  #include "reax_vector.h"
-#endif
 
 
 /************************ initialize output controls ************************/
 void Init_Output_Files( reax_system *system, control_params *control,
         output_controls *out_control, mpi_datatypes *mpi_data )
 {
-    int ret;
     char temp[MAX_STR];
 
     /* trajectory file */
@@ -69,7 +54,7 @@ void Init_Output_Files( reax_system *system, control_params *control,
         if ( out_control->energy_update_freq > 0 )
         {
             /* out file */
-            sprintf( temp, "%s.out", control->sim_name );
+            snprintf( temp, sizeof(temp), "%s.out", control->sim_name );
             out_control->out = sfopen( temp, "w", __FILE__, __LINE__ );
 
 #if !defined(DEBUG) && !defined(DEBUG_FOCUS)
@@ -84,7 +69,7 @@ void Init_Output_Files( reax_system *system, control_params *control,
 #endif
 
             /* potential file */
-            sprintf( temp, "%s.pot", control->sim_name );
+            snprintf( temp, sizeof(temp), "%s.pot", control->sim_name );
             out_control->pot = sfopen( temp, "w", __FILE__, __LINE__ );
 
 #if !defined(DEBUG) && !defined(DEBUG_FOCUS)
@@ -114,7 +99,7 @@ void Init_Output_Files( reax_system *system, control_params *control,
 
 #if defined(LOG_PERFORMANCE)
             /* log file */
-            sprintf( temp, "%s.log", control->sim_name );
+            snprintf( temp, sizeof(temp), "%s.log", control->sim_name );
             out_control->log = sfopen( temp, "w", __FILE__, __LINE__ );
 
             fprintf( out_control->log, "%6s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s %10s\n",
@@ -135,7 +120,7 @@ void Init_Output_Files( reax_system *system, control_params *control,
                 control->ensemble == iNPT ||
                 control->ensemble == sNPT )
         {
-            sprintf( temp, "%s.prs", control->sim_name );
+            snprintf( temp, sizeof(temp), "%s.prs", control->sim_name );
             out_control->prs = sfopen( temp, "w", __FILE__, __LINE__ );
 
             fprintf( out_control->prs, "%8s%13s%13s%13s%13s%13s%13s%13s\n",
@@ -145,185 +130,140 @@ void Init_Output_Files( reax_system *system, control_params *control,
             fflush( out_control->prs );
 #endif
         }
-
-        /* electric dipole moment analysis file */
-        if ( control->dipole_anal )
-        {
-            sprintf( temp, "%s.dpl", control->sim_name );
-
-            out_control->dpl = sfopen( temp, "w", __FILE__, __LINE__ );
-
-            fprintf( out_control->dpl, "%6s%20s%30s",
-                     "step", "molecule count", "avg dipole moment norm" );
-#if defined(DEBUG)
-            fflush( out_control->dpl );
-#endif
-        }
-
-        /* diffusion coef analysis file */
-        if ( control->diffusion_coef )
-        {
-            sprintf( temp, "%s.drft", control->sim_name );
-            out_control->drft = sfopen( temp, "w", __FILE__, __LINE__ );
-
-            fprintf( out_control->drft, "%7s%20s%20s\n",
-                     "step", "type count", "avg disp^2" );
-#if defined(DEBUG)
-            fflush( out_control->drft );
-#endif
-        }
-    }
-
-    /* molecular analysis file:
-     * proc0 opens this file and shares it with everyone.
-     * then all processors write into it in a round-robin
-     * fashion controlled by their rank */
-    if ( control->molecular_analysis )
-    {
-        if ( system->my_rank == MASTER_NODE )
-        {
-            sprintf( temp, "%s.mol", control->sim_name );
-            out_control->mol = sfopen( temp, "w", __FILE__, __LINE__ );
-        }
-
-        ret = MPI_Bcast( &out_control->mol, 1, MPI_LONG, 0, MPI_COMM_WORLD );
-        Check_MPI_Error( ret, __FILE__, __LINE__ );
     }
 
 #if defined(TEST_ENERGY)
     /* bond energy file */
-    sprintf( temp, "%s.ebond.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.ebond.%d", control->sim_name, system->my_rank );
     out_control->ebond = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* lone-pair energy file */
-    sprintf( temp, "%s.elp.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.elp.%d", control->sim_name, system->my_rank );
     out_control->elp = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* overcoordination energy file */
-    sprintf( temp, "%s.eov.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.eov.%d", control->sim_name, system->my_rank );
     out_control->eov = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* undercoordination energy file */
-    sprintf( temp, "%s.eun.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.eun.%d", control->sim_name, system->my_rank );
     out_control->eun = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* angle energy file */
-    sprintf( temp, "%s.eval.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.eval.%d", control->sim_name, system->my_rank );
     out_control->eval = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* coalition energy file */
-    sprintf( temp, "%s.ecoa.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.ecoa.%d", control->sim_name, system->my_rank );
     out_control->ecoa = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* penalty energy file */
-    sprintf( temp, "%s.epen.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.epen.%d", control->sim_name, system->my_rank );
     out_control->epen = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* torsion energy file */
-    sprintf( temp, "%s.etor.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.etor.%d", control->sim_name, system->my_rank );
     out_control->etor = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* conjugation energy file */
-    sprintf( temp, "%s.econ.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.econ.%d", control->sim_name, system->my_rank );
     out_control->econ = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* hydrogen bond energy file */
-    sprintf( temp, "%s.ehb.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.ehb.%d", control->sim_name, system->my_rank );
     out_control->ehb = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* vdWaals energy file */
-    sprintf( temp, "%s.evdw.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.evdw.%d", control->sim_name, system->my_rank );
     out_control->evdw = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* coulomb energy file */
-    sprintf( temp, "%s.ecou.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.ecou.%d", control->sim_name, system->my_rank );
     out_control->ecou = sfopen( temp, "w", __FILE__, __LINE__ );
 #endif
 
 #if defined(TEST_FORCES)
     /* bond orders file */
-    sprintf( temp, "%s.fbo.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.fbo.%d", control->sim_name, system->my_rank );
     out_control->fbo = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* bond orders derivatives file */
-    sprintf( temp, "%s.fdbo.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.fdbo.%d", control->sim_name, system->my_rank );
     out_control->fdbo = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* produce a single force file - to be written by p0 */
     if ( system->my_rank == MASTER_NODE )
     {
         /* bond forces file */
-        sprintf( temp, "%s.fbond", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fbond", control->sim_name );
         out_control->fbond = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* lone-pair forces file */
-        sprintf( temp, "%s.flp", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.flp", control->sim_name );
         out_control->flp = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* overcoordination forces file */
-        sprintf( temp, "%s.fov", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fov", control->sim_name );
         out_control->fov = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* undercoordination forces file */
-        sprintf( temp, "%s.fun", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fun", control->sim_name );
         out_control->fun = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* angle forces file */
-        sprintf( temp, "%s.fang", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fang", control->sim_name );
         out_control->fang = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* coalition forces file */
-        sprintf( temp, "%s.fcoa", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fcoa", control->sim_name );
         out_control->fcoa = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* penalty forces file */
-        sprintf( temp, "%s.fpen", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fpen", control->sim_name );
         out_control->fpen = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* torsion forces file */
-        sprintf( temp, "%s.ftor", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.ftor", control->sim_name );
         out_control->ftor = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* conjugation forces file */
-        sprintf( temp, "%s.fcon", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fcon", control->sim_name );
         out_control->fcon = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* hydrogen bond forces file */
-        sprintf( temp, "%s.fhb", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fhb", control->sim_name );
         out_control->fhb = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* vdw forces file */
-        sprintf( temp, "%s.fvdw", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fvdw", control->sim_name );
         out_control->fvdw = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* nonbonded forces file */
-        sprintf( temp, "%s.fele", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fele", control->sim_name );
         out_control->fele = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* total force file */
-        sprintf( temp, "%s.ftot", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.ftot", control->sim_name );
         out_control->ftot = sfopen( temp, "w", __FILE__, __LINE__ );
 
         /* force comprison file */
-        sprintf( temp, "%s.fcomp", control->sim_name );
+        snprintf( temp, sizeof(temp), "%s.fcomp", control->sim_name );
         out_control->fcomp = sfopen( temp, "w", __FILE__, __LINE__ );
     }
 #endif
 
-#if defined(PURE_REAX)
 #if defined(TEST_FORCES) || defined(TEST_ENERGY)
     /* far neighbor list file */
-    sprintf( temp, "%s.far_nbrs_list.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.far_nbrs_list.%d", control->sim_name, system->my_rank );
     out_control->flist = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* bond list file */
-    sprintf( temp, "%s.bond_list.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.bond_list.%d", control->sim_name, system->my_rank );
     out_control->blist = sfopen( temp, "w", __FILE__, __LINE__ );
 
     /* near neighbor list file */
-    sprintf( temp, "%s.near_nbrs_list.%d", control->sim_name, system->my_rank );
+    snprintf( temp, sizeof(temp), "%s.near_nbrs_list.%d", control->sim_name, system->my_rank );
     out_control->nlist = sfopen( temp, "w", __FILE__, __LINE__ );
-#endif
 #endif
 }
 
@@ -366,20 +306,8 @@ void Finalize_Output_Files( reax_system *system, control_params *control,
             }
         }
 
-        if ( control->dipole_anal )
-        {
-            sfclose( out_control->dpl, __FILE__, __LINE__ );
-        }
 
-        if ( control->diffusion_coef )
-        {
-            sfclose( out_control->drft, __FILE__, __LINE__ );
-        }
 
-        if ( control->molecular_analysis )
-        {
-            sfclose( out_control->mol, __FILE__, __LINE__ );
-        }
     }
 
 #if defined(TEST_ENERGY)
@@ -420,12 +348,10 @@ void Finalize_Output_Files( reax_system *system, control_params *control,
     }
 #endif
 
-#if defined(PURE_REAX)
 #if defined(TEST_FORCES) || defined(TEST_ENERGY)
     sfclose( out_control->flist, __FILE__, __LINE__ );
     sfclose( out_control->blist, __FILE__, __LINE__ );
     sfclose( out_control->nlist, __FILE__, __LINE__ );
-#endif
 #endif
 }
 
@@ -544,7 +470,7 @@ void Print_Grid( grid* g, FILE *out )
 void Print_Native_GCells( reax_system *system )
 {
     int i, j, k, l;
-    char fname[100];
+    char fname[MAX_STR];
     FILE *f;
     grid *g;
     grid_cell *gc;
@@ -554,7 +480,7 @@ void Print_Native_GCells( reax_system *system )
         "NEAR_HBOND", "NEAR_FAR", "HBOND_FAR", "FULL_NBRS", "NATIVE"
     };
 
-    sprintf( fname, "native_gcells.%d", system->my_rank );
+    snprintf( fname, sizeof(fname), "native_gcells.%d", system->my_rank );
     f = sfopen( fname, "w", __FILE__, __LINE__ );
     g = &system->my_grid;
 
@@ -593,7 +519,7 @@ void Print_Native_GCells( reax_system *system )
 void Print_All_GCells( reax_system *system )
 {
     int i, j, k, l;
-    char fname[100];
+    char fname[MAX_STR];
     FILE *f;
     grid *g;
     grid_cell *gc;
@@ -603,7 +529,7 @@ void Print_All_GCells( reax_system *system )
         "NEAR_HBOND", "NEAR_FAR", "HBOND_FAR", "FULL_NBRS", "NATIVE"
     };
 
-    sprintf( fname, "all_gcells.%d", system->my_rank );
+    snprintf( fname, sizeof(fname), "all_gcells.%d", system->my_rank );
     f = sfopen( fname, "w", __FILE__, __LINE__ );
     g = &system->my_grid;
 
@@ -642,10 +568,10 @@ void Print_All_GCells( reax_system *system )
 void Print_My_Atoms( reax_system *system, control_params *control, int step )
 {
     int i;
-    char fname[100];
+    char fname[MAX_STR];
     FILE *fh;
 
-    sprintf( fname, "%s.my_atoms.%d.%d", control->sim_name, step, system->my_rank );
+    snprintf( fname, sizeof(fname), "%s.my_atoms.%d.%d", control->sim_name, step, system->my_rank );
     fh = sfopen( fname, "w", __FILE__, __LINE__ );
 
     // fprintf( stderr, "p%d had %d atoms\n",
@@ -668,10 +594,10 @@ void Print_My_Atoms( reax_system *system, control_params *control, int step )
 void Print_My_Ext_Atoms( reax_system *system )
 {
     int i;
-    char fname[100];
+    char fname[MAX_STR];
     FILE *fh;
 
-    sprintf( fname, "my_ext_atoms.%d", system->my_rank );
+    snprintf( fname, sizeof(fname), "my_ext_atoms.%d", system->my_rank );
     fh = sfopen( fname, "w", __FILE__, __LINE__ );
 
     // fprintf( stderr, "p%d had %d atoms\n",
@@ -695,11 +621,11 @@ void Print_Far_Neighbors( reax_system *system, reax_list **lists,
         control_params *control )
 {
     int i, j, id_i, id_j, nbr;
-    char fname[100];
+    char fname[MAX_STR];
     FILE *fout;
     reax_list *far_nbrs;
 
-    sprintf( fname, "%s.far_nbrs.%d", control->sim_name, system->my_rank );
+    snprintf( fname, sizeof(fname), "%s.far_nbrs.%d", control->sim_name, system->my_rank );
     fout = sfopen( fname, "w", __FILE__, __LINE__ );
     far_nbrs = lists[FAR_NBRS];
 
@@ -841,14 +767,14 @@ void Print_Linear_System( reax_system *system, control_params *control,
 {
     int i;
 //    int j;
-    char fname[100];
+    char fname[MAX_STR];
     reax_atom *ai;
 //    reax_atom *aj;
 //    sparse_matrix *H;
     FILE *out;
 
     /* print rhs and init guesses for QEq */
-    sprintf( fname, "%s.p%dstate%d", control->sim_name, system->my_rank, step );
+    snprintf( fname, sizeof(fname), "%s.p%dstate%d", control->sim_name, system->my_rank, step );
     out = sfopen( fname, "w", __FILE__, __LINE__ );
 
     for ( i = 0; i < system->n; i++ )
@@ -862,11 +788,11 @@ void Print_Linear_System( reax_system *system, control_params *control,
     sfclose( out, __FILE__, __LINE__ );
 
     /* print charge matrix */
-    sprintf( fname, "%s.p%dH%d", control->sim_name, system->my_rank, step );
+    snprintf( fname, sizeof(fname), "%s.p%dH%d", control->sim_name, system->my_rank, step );
     Print_Symmetric_Sparse( system, &workspace->H, fname ); //MATRIX CHANGES
 
     /* print the incomplete H matrix */
-//    sprintf( fname, "%s.p%dHinc%d", control->sim_name, system->my_rank, step );
+//    snprintf( fname, sizeof(fname), "%s.p%dHinc%d", control->sim_name, system->my_rank, step );
 //    out = sfopen( fname, "w", __FILE__, __LINE__ );
 //    H = workspace->H;
 //    for( i = 0; i < H->n; ++i )
@@ -888,7 +814,7 @@ void Print_Linear_System( reax_system *system, control_params *control,
 //    sfclose( out, __FILE__, __LINE__ );
 
     // print the L from incomplete cholesky decomposition
-//    sprintf( fname, "%s.p%dL%d", control->sim_name, system->my_rank, step );
+//    snprintf( fname, sizeof(fname), "%s.p%dL%d", control->sim_name, system->my_rank, step );
 //    Print_Sparse_Matrix2( system, workspace->L, fname );
 }
 
@@ -896,10 +822,10 @@ void Print_Linear_System( reax_system *system, control_params *control,
 void Print_LinSys_Soln( reax_system *system, real *x, real *b_prm, real *b )
 {
     int i;
-    char fname[100];
+    char fname[MAX_STR];
     FILE *fout;
 
-    sprintf( fname, "qeq.%d.out", system->my_rank );
+    snprintf( fname, sizeof(fname), "qeq.%d.out", system->my_rank );
     fout = sfopen( fname, "w", __FILE__, __LINE__ );
 
     for ( i = 0; i < system->n; ++i )
@@ -915,10 +841,10 @@ void Print_LinSys_Soln( reax_system *system, real *x, real *b_prm, real *b )
 void Print_Charges( reax_system *system )
 {
     int i;
-    char fname[100];
+    char fname[MAX_STR];
     FILE *fout;
 
-    sprintf( fname, "q.%d.out", system->my_rank );
+    snprintf( fname, sizeof(fname), "q.%d.out", system->my_rank );
     fout = sfopen( fname, "w", __FILE__, __LINE__ );
 
     for ( i = 0; i < system->n; ++i )
@@ -945,7 +871,7 @@ void Print_HBonds( reax_system *system, reax_list **lists,
     far_nbr_list = lists[FAR_NBRS];
     hbond_list = lists[HBONDS];
 
-    sprintf( fname, "%s.hbonds.%d.%d", control->sim_name, step, system->my_rank );
+    snprintf( fname, sizeof(fname), "%s.hbonds.%d.%d", control->sim_name, step, system->my_rank );
     fout = sfopen( fname, "w", __FILE__, __LINE__ );
 
     for ( i = 0; i < hbond_list->n; ++i )
@@ -973,7 +899,7 @@ void Print_HBond_Indices( reax_system *system, reax_list **lists,
     FILE *fout;
     reax_list *hbonds = lists[HBONDS];
 
-    sprintf( fname, "%s.hbonds_indices.%d.%d", control->sim_name, step, system->my_rank );
+    snprintf( fname, sizeof(fname), "%s.hbonds_indices.%d.%d", control->sim_name, step, system->my_rank );
     fout = sfopen( fname, "w", __FILE__, __LINE__ );
 
     for ( i = 0; i < system->N; ++i )
@@ -996,7 +922,7 @@ void Print_Bonds( reax_system *system, reax_list **lists,
     FILE *fout;
     reax_list *bonds = lists[BONDS];
 
-    sprintf( fname, "%s.bonds.%d.%d", control->sim_name, step, system->my_rank );
+    snprintf( fname, sizeof(fname), "%s.bonds.%d.%d", control->sim_name, step, system->my_rank );
     fout = sfopen( fname, "w", __FILE__, __LINE__ );
 
     for ( i = 0; i < system->N; ++i )
@@ -1027,7 +953,7 @@ void Print_Three_Bodies( reax_system *system, reax_list **lists,
     FILE *fout;
     reax_list *thb_list = lists[THREE_BODIES];
 
-    sprintf( fname, "%s.thbs.%d.%d", control->sim_name, step, system->my_rank );
+    snprintf( fname, sizeof(fname), "%s.thbs.%d.%d", control->sim_name, step, system->my_rank );
     fout = sfopen( fname, "w", __FILE__, __LINE__ );
 
     for ( i = 0; i < thb_list->n; ++i )
@@ -1117,7 +1043,7 @@ void Print_Far_Neighbors_List_Adj_Format( reax_system *system,
     char fname[MAX_STR]; 
     FILE *fout;
 
-    sprintf( fname, "%s.far.%d.%d", control->sim_name, step, system->my_rank );
+    snprintf( fname, sizeof(fname), "%s.far.%d.%d", control->sim_name, step, system->my_rank );
     fout = sfopen( fname, "w", __FILE__, __LINE__ );
 
     num_intrs = 0;

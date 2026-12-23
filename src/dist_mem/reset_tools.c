@@ -24,21 +24,12 @@
   #include "../common/include/config.h"
 #endif
 
-#if defined(PURE_REAX)
   #include "reset_tools.h"
 
   #include "index_utils.h"
   #include "list.h"
   #include "tool_box.h"
   #include "vector.h"
-#elif defined(LAMMPS_REAX)
-  #include "reax_reset_tools.h"
-
-  #include "reax_index_utils.h"
-  #include "reax_list.h"
-  #include "reax_tool_box.h"
-  #include "reax_vector.h"
-#endif
 
 
 /* Calculate atom indices of local and ghost atoms

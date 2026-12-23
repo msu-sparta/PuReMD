@@ -35,20 +35,8 @@ static void Mark_Grid_Cells( reax_system * const system, grid * const g,
 {
     int x, y, z, d;
     ivec r, nbr_coord, prdc;
-    ivec send_span, recv_span;
-    ivec str_send, end_send;
+    ivec recv_span;
     ivec str_recv, end_recv;
-#if defined(NEUTRAL_TERRITORY)
-    ivec nt_str, nt_end;
-    ivec dir[6] = {
-        {0, 0, +1}, // +z
-        {0, 0, -1}, // -z
-        {0, +1, 0}, // +y
-        {+1, +1, 0}, // +x+y
-        {+1, 0, 0}, // +x
-        {+1, -1, 0}  // +x-y
-    };
-#endif
 
     /* clear all gcell type info */
     for ( x = 0; x < g->ncells[0]; x++ )
@@ -75,41 +63,6 @@ static void Mark_Grid_Cells( reax_system * const system, grid * const g,
         }
     }
     
-#if defined(NEUTRAL_TERRITORY)
-    /* mark NT cells */
-    for ( i = 0; i < 6; ++i )
-    {
-        for ( d = 0; d < 3; ++d )
-        {
-            if ( dir[i][d] > 0 )
-            {
-                nt_str[d] = MIN( g->native_end[d], g->ncells[d] );
-                nt_end[d] = MIN( g->native_end[d] + g->vlist_span[d],
-                        g->ncells[d] );
-            }
-            else if ( dir[i][d] < 0 )
-            {
-                nt_str[d] = MAX( 0, g->native_str[d] - g->vlist_span[d] );
-                nt_end[d] = g->native_str[d];
-            }
-            else
-            {
-                nt_str[d] = g->native_str[d];
-                nt_end[d] = g->native_end[d];
-            }
-        }
-        for ( x = nt_str[0]; x < nt_end[0]; x++ )
-        {
-            for ( y = nt_str[1]; y < nt_end[1]; y++ )
-            {
-                for ( z = nt_str[2]; z < nt_end[2]; z++ )
-                {
-                    g->cells[x][y][z].type = NT_NBRS + i;
-                }
-            }
-        }
-    }
-#endif
 
     /* loop over neighbors */
     for ( r[0] = -1; r[0] <= 1; ++r[0])
@@ -119,7 +72,6 @@ static void Mark_Grid_Cells( reax_system * const system, grid * const g,
             for ( r[2] = -1; r[2] <= 1; ++r[2] )
             {
                 /* determine the width of exchange with nbr_pr */
-                ivec_Copy( send_span, g->ghost_span );
                 ivec_Copy( recv_span, g->ghost_span );
                 /* calculate actual neighbor coordinates */
                 ivec_Sum( nbr_coord, system->my_coords, r );
@@ -143,22 +95,16 @@ static void Mark_Grid_Cells( reax_system * const system, grid * const g,
                     /* determine gcells to be sent & recv'd */
                     if ( r[d] == -1 )
                     {
-                        str_send[d] = g->native_str[d];
-                        end_send[d] = g->native_str[d] + send_span[d];
                         str_recv[d] = g->native_str[d] - recv_span[d];
                         end_recv[d] = g->native_str[d];
                     }
                     else if ( r[d] == 0 )
                     {
-                        str_send[d] = g->native_str[d];
-                        end_send[d] = g->native_end[d];
                         str_recv[d] = g->native_str[d];
                         end_recv[d] = g->native_end[d];
                     }
                     else
                     {
-                        str_send[d] = g->native_end[d] - send_span[d];
-                        end_send[d] = g->native_end[d];
                         str_recv[d] = g->native_end[d];
                         end_recv[d] = g->native_end[d] + recv_span[d];
                     }
@@ -212,7 +158,6 @@ static void Find_Neighbor_Grid_Cells( grid * const g, control_params * const con
 {
     int d, top;
     ivec ci, cj, cmin, cmax, span;
-    grid_cell *gc;
 
     /* pick up a cell in the grid */
     for ( ci[0] = 0; ci[0] < g->ncells[0]; ci[0]++ )
@@ -221,26 +166,11 @@ static void Find_Neighbor_Grid_Cells( grid * const g, control_params * const con
         {
             for ( ci[2] = 0; ci[2] < g->ncells[2]; ci[2]++ )
             {
-                gc = &g->cells[index_grid_3d_v(ci, g)];
                 top = 0;
-
-//#if defined(NEUTRAL_TERRITORY)
-//                if ( gc->type == NATIVE || ( gc->type >= NT_NBRS && gc->type < NT_NBRS + 6 ) )
-//#else
-//                if ( gc->type == NATIVE )
-//#endif
-//                {
-                    g->cutoff[index_grid_3d_v(ci, g)] = control->vlist_cut;
-//                }
-//                else
-//                {
-//                    g->cutoff[index_grid_3d_v(ci, g)] = control->bond_cut;
-//                }
+                g->cutoff[index_grid_3d_v(ci, g)] = control->vlist_cut;
 
                 for ( d = 0; d < 3; ++d )
                 {
-                    //TODO: investigate which is correct
-//                    span[d] = (int) CEIL( g->cutoff[index_grid_3d_v(ci, g)] / g->cell_len[d] );
                     span[d] = (int) CEIL( control->vlist_cut / g->cell_len[d] );
                     cmin[d] = MAX( ci[d] - span[d], 0 );
                     cmax[d] = MIN( ci[d] + span[d] + 1, g->ncells[d] );
@@ -325,7 +255,6 @@ void Setup_New_Grid( reax_system * const system, control_params * const control,
     grid * const g = &system->my_grid;
     simulation_box * const my_box = &system->my_box;
     simulation_box * const my_ext_box = &system->my_ext_box;
-    boundary_cutoff * const bc = &system->bndry_cuts;
 
 #if defined(DEBUG_FOCUS)
     fprintf( stderr, "p%d: setup new grid\n", system->my_rank );
@@ -411,14 +340,11 @@ void Update_Grid( reax_system * const system, control_params * const control,
         MPI_Comm comm )
 {
     int d, i, j, k, itr;
-    ivec ci, native_cells, nonb_span, bond_span;
-    ivec ghost_span, ghost_nonb_span, ghost_bond_span, ghost_hbond_span;
+    ivec ci, native_cells, ghost_span;
     rvec cell_len, inv_len;
     grid * const g = &system->my_grid;
-    grid_cell *gc;
     simulation_box * const my_box = &system->my_box;
     simulation_box * const my_ext_box = &system->my_ext_box;
-    boundary_cutoff * const bc = &system->bndry_cuts;
 
     /* compute number of grid cells and props in each direction */
     for ( d = 0; d < 3; ++d )
@@ -438,17 +364,8 @@ void Update_Grid( reax_system * const system, control_params * const control,
 
     for ( d = 0; d < 3; ++d )
     {
-        /* # of surrounding grid cells to look into for nonbonded & bonded nbrs */
-        nonb_span[d] = (int) CEIL( control->nonb_cut / cell_len[d] );
-        bond_span[d] = (int) CEIL( control->bond_cut / cell_len[d] );
         /* span of the ghost region in terms of gcells */
         ghost_span[d] = (int) CEIL( system->bndry_cuts.ghost_cutoff
-                / cell_len[d ]);
-        ghost_nonb_span[d] = (int) CEIL( system->bndry_cuts.ghost_nonb
-                / cell_len[d] );
-        ghost_hbond_span[d] = (int) CEIL( system->bndry_cuts.ghost_hbond
-                / cell_len[d] );
-        ghost_bond_span[d] = (int) CEIL( system->bndry_cuts.ghost_bond
                 / cell_len[d] );
     }
 
@@ -491,8 +408,6 @@ void Update_Grid( reax_system * const system, control_params * const control,
             {
                 for ( ci[2] = 0; ci[2] < g->ncells[2]; ci[2]++ )
                 {
-                    gc = &g->cells[index_grid_3d_v(ci, g)];
-
                     itr = 0;
                     //while( g->nbrs[itr] != NULL ) {
                     while ( g->nbrs_x[itr][0] >= 0 )
@@ -734,8 +649,17 @@ void Reorder_My_Atoms( reax_system * const system )
 }
 
 
-/* Determine the grid cell which a boundary atom falls within */
-static void Get_Boundary_Grid_Cell( grid * const g, rvec base, rvec x, grid_cell ** const gc,
+/* Determine the grid cell which a boundary atom falls within.
+ *
+ * A ghost atom lies outside of the box of this rank in at least one dimension, so
+ * its cell is a ghost cell. The position decides the side in each dimension: below
+ * the box, a cell below the native cells; at or above the upper face, a cell above
+ * them; otherwise a native cell index in that dimension. Without this rule, the ghost
+ * image of an atom on a box face (for example x = 0 in a crystal, imaged to x = L)
+ * could be put into a native cell when (L - base) / cell length rounds down
+ * (7.999999999999999 instead of 8), and the binning below would stop. */
+static void Get_Boundary_Grid_Cell( grid * const g, simulation_box const * const my_box,
+        rvec base, rvec x, grid_cell ** const gc,
         rvec * const cur_min, rvec * const cur_max, ivec gc_coord )
 {
     int d;
@@ -750,12 +674,25 @@ static void Get_Boundary_Grid_Cell( grid * const g, rvec base, rvec x, grid_cell
         {
             c[d] = 0;
         }
-        //else if( c[d] == g->native_str[d] ) --c[d];
-        //else if( c[d] == g->native_end[d] - 1 ) ++c[d];
         else if ( c[d] >= g->ncells[d] )
         {
             c[d] = g->ncells[d] - 1;
         }
+
+        if ( x[d] < my_box->min[d] )
+        {
+            c[d] = MIN( c[d], g->native_str[d] - 1 );
+        }
+        else if ( x[d] >= my_box->max[d] )
+        {
+            c[d] = MAX( c[d], g->native_end[d] );
+        }
+        else
+        {
+            c[d] = MIN( MAX( c[d], g->native_str[d] ), g->native_end[d] - 1 );
+        }
+
+        c[d] = MIN( MAX( c[d], 0 ), g->ncells[d] - 1 );
     }
 
 #if defined(DEBUG_FOCUS)
@@ -821,7 +758,7 @@ void Bin_Boundary_Atoms( reax_system * const system )
     ext_box = &system->my_ext_box;
     rvec_Copy( base, ext_box->min );
 
-    Get_Boundary_Grid_Cell( g, base, atoms[start].x, &gc, &cur_min, &cur_max, gc_coord );
+    Get_Boundary_Grid_Cell( g, &system->my_box, base, atoms[start].x, &gc, &cur_min, &cur_max, gc_coord );
     g->str[index_grid_3d_v(gc_coord, g)] = start;
     gc->top = 1;
 
@@ -852,7 +789,7 @@ void Bin_Boundary_Atoms( reax_system * const system )
             /* mark the end index for atom indices placed in previous grid cell
              * and get the next grid cell along with its boundaries */
             g->end[index_grid_3d_v(gc_coord, g)] = i;
-            Get_Boundary_Grid_Cell( g, base, atoms[i].x, &gc,
+            Get_Boundary_Grid_Cell( g, &system->my_box, base, atoms[i].x, &gc,
                     &cur_min, &cur_max, gc_coord );
 
             /* if atoms were already placed in this grid cell, something went wrong */

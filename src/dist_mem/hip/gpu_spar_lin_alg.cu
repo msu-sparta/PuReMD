@@ -22,18 +22,13 @@
 
 #include "gpu_spar_lin_alg.h"
 
-#if defined(GPU_DEVICE_PACK)
-  #include "gpu_basic_comm.h"
-#endif
 #include "gpu_copy.h"
 #include "gpu_dense_lin_alg.h"
 #include "gpu_helpers.h"
 #include "gpu_utils.h"
 #include "gpu_reduction.h"
 
-#if !defined(GPU_DEVICE_PACK)
   #include "../basic_comm.h"
-#endif
 #include "../comm_tools.h"
 #include "../tool_box.h"
 
@@ -48,7 +43,6 @@
 #endif
 
 
-#if !defined(GPU_DEVICE_PACK)
 /* single rank: ghost atom -> native source atom (gpu_copy.cu) */
 extern int *gpu_ghost_src;
 extern int gpu_ghost_src_ok;
@@ -152,7 +146,6 @@ static int GPU_Dist_Self( reax_system const * const system,
 
     return TRUE;
 }
-#endif
 
 
 enum preconditioner_type
@@ -160,70 +153,6 @@ enum preconditioner_type
     LEFT = 0,
     RIGHT = 1,
 };
-
-
-/* Jacobi preconditioner computation */
-GPU_GLOBAL void k_jacobi_cm_half( int const * const row_ptr_start,
-        int const * const row_ptr_end, int const * const col_ind, real const * const vals,
-        real * const Hdia_inv, int N )
-{
-    int i;
-    real diag;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= N )
-    {
-        return;
-    }
-
-    if ( FABS( vals[row_ptr_end[i]] ) >= 1.0e-12 )
-    {
-        diag = 1.0 / vals[row_ptr_end[i]];
-    }
-    else
-    {
-        diag = 1.0;
-    }
-
-    Hdia_inv[i] = diag;
-}
-
-
-/* Jacobi preconditioner computation */
-GPU_GLOBAL void k_jacobi_cm_full( int const * const row_ptr_start,
-        int const * const row_ptr_end, int const * const col_ind, real const * const vals,
-        real * const Hdia_inv, int N )
-{
-    int i, pj;
-    real diag;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= N )
-    {
-        return;
-    }
-
-    for ( pj = row_ptr_start[i]; pj < row_ptr_end[i]; ++pj )
-    {
-        if ( col_ind[pj] == i )
-        {
-            if ( FABS( vals[pj] ) >= 1.0e-12 )
-            {
-                diag = 1.0 / vals[pj];
-            }
-            else
-            {
-                diag = 1.0;
-            }
-
-            break;
-        }
-    }
-
-    Hdia_inv[i] = diag;
-}
 
 
 GPU_GLOBAL void k_dual_jacobi_apply( real const * const Hdia_inv, rvec2 const * const y,
@@ -256,47 +185,6 @@ GPU_GLOBAL void k_jacobi_apply( real const * const Hdia_inv, real const * const 
     }
 
     x[i] = Hdia_inv[i] * y[i];
-}
-
-
-/* sparse matrix, dense vector multiplication Ax = b,
- * where one GPU thread multiplies a row
- *
- * A: symmetric (upper triangular portion only stored) matrix,
- *    stored in CSR format
- * x: dense vector, size equal to num. columns in A
- * b (output): dense vector, size equal to num. columns in A
- * N: number of rows in A */
-GPU_GLOBAL void k_sparse_matvec_half_csr( int const * const row_ptr_start,
-        int const * const row_ptr_end, int const * const col_ind, real const * const vals,
-        const real * const x, real * const b, int N )
-{
-    int i, pj, si, ei;
-    real sum;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= N )
-    {
-        return;
-    }
-
-    si = row_ptr_start[i];
-    ei = row_ptr_end[i];
-
-    /* A symmetric, upper triangular portion stored
-     * => diagonal only contributes once */
-    sum = vals[si] * x[i];
-
-    for ( pj = si + 1; pj < ei; ++pj )
-    {
-        sum += vals[pj] * x[col_ind[pj]];
-        /* symmetric contribution to row j */
-        atomicAdd( (double *) &b[col_ind[pj]], (double) (vals[pj] * x[i]) );
-    }
-
-    /* local contribution to row i for this thread */
-    atomicAdd( (double *) &b[i], (double) sum );
 }
 
 
@@ -361,41 +249,6 @@ GPU_GLOBAL void k_sparse_matvec_half_opt_csr( int const * const row_ptr_start,
     {
         atomicAdd( (double *) &b[warp_id], (double) sum );
     }
-}
-
-
-/* sparse matrix, dense vector multiplication Ax = b,
- * where one GPU thread multiplies a row
- *
- * A: symmetric matrix,
- *    stored in CSR format
- * x: dense vector, size equal to num. columns in A
- * b (output): dense vector, size equal to num. columns in A
- * N: number of rows in A */
-GPU_GLOBAL void k_sparse_matvec_full_csr( int const * const row_ptr_start,
-        int const * const row_ptr_end, int const * const col_ind, real const * const vals,
-        const real * const x, real * const b, int n )
-{
-    int i, pj, si, ei;
-    real sum;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= n )
-    {
-        return;
-    }
-
-    sum = 0.0;
-    si = row_ptr_start[i];
-    ei = row_ptr_end[i];
-
-    for ( pj = si; pj < ei; ++pj )
-    {
-        sum += vals[pj] * x[col_ind[pj]];
-    }
-
-    b[i] = sum;
 }
 
 
@@ -525,51 +378,6 @@ GPU_GLOBAL void k_sparse_matvec_full_opt_csr_f( int const * const row_ptr_start,
 
 
 /* sparse matrix, dense vector multiplication Ax = b,
- * where one GPU thread multiplies a row
- *
- * A: symmetric (upper triangular portion only stored) matrix,
- *    stored in CSR format
- * X: 2 dense vectors, size equal to num. columns in A
- * B (output): 2 dense vectors, size equal to num. columns in A
- * N: number of rows in A */
-GPU_GLOBAL void k_dual_sparse_matvec_half_csr( int const * const row_ptr_start,
-        int const * const row_ptr_end, int const * const col_ind, real const * const vals,
-        const rvec2 * const x, rvec2 * const b, int N )
-{
-    int i, pj, si, ei;
-    rvec2 sum;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= N )
-    {
-        return;
-    }
-
-    si = row_ptr_start[i];
-    ei = row_ptr_end[i];
-
-    /* A symmetric, upper triangular portion stored
-     * => diagonal only contributes once */
-    sum[0] = vals[si] * x[i][0];
-    sum[1] = vals[si] * x[i][1];
-
-    for ( pj = si + 1; pj < ei; ++pj )
-    {
-        sum[0] += vals[pj] * x[col_ind[pj]][0];
-        sum[1] += vals[pj] * x[col_ind[pj]][1];
-        /* symmetric contribution to row j */
-        atomicAdd( (double *) &b[col_ind[pj]][0], (double) (vals[pj] * x[i][0]) );
-        atomicAdd( (double *) &b[col_ind[pj]][1], (double) (vals[pj] * x[i][1]) );
-    }
-
-    /* local contribution to row i for this thread */
-    atomicAdd( (double *) &b[i][0], (double) sum[0] );
-    atomicAdd( (double *) &b[i][1], (double) sum[1] );
-}
-
-
-/* sparse matrix, dense vector multiplication Ax = b,
  * where warps of WARP_SIZE threads collaborate to multiply each row
  *
  * A: symmetric (upper triangular portion only stored) matrix,
@@ -628,45 +436,6 @@ GPU_GLOBAL void k_dual_sparse_matvec_half_opt_csr( int const * const row_ptr_sta
         atomicAdd( (double *) &b[warp_id][0], (double) sum[0] );
         atomicAdd( (double *) &b[warp_id][1], (double) sum[1] );
     }
-}
-
-
-/* sparse matrix, dense vector multiplication AX = B,
- * 1 thread per row implementation
- *
- * A: symmetric matrix,
- *    stored in CSR format
- * X: 2 dense vectors, size equal to num. columns in A
- * B (output): 2 dense vectors, size equal to num. columns in A
- * n: number of rows in A */
-GPU_GLOBAL void k_dual_sparse_matvec_full_csr( int const * const row_ptr_start,
-        int const * const row_ptr_end, int const * const col_ind, real const * const vals,
-
-        rvec2 const * const x, rvec2 * const b, int n )
-{
-    int i, pj, si, ei;
-    rvec2 sum;
-
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= n )
-    {
-        return;
-    }
-
-    sum[0] = 0.0;
-    sum[1] = 0.0;
-    si = row_ptr_start[i];
-    ei = row_ptr_end[i];
-
-    for ( pj = si; pj < ei; ++pj )
-    {
-        sum[0] += vals[pj] * x[col_ind[pj]][0];
-        sum[1] += vals[pj] * x[col_ind[pj]][1];
-    }
-
-    b[i][0] = sum[0];
-    b[i][1] = sum[1];
 }
 
 
@@ -875,7 +644,6 @@ static void Dual_Sparse_MatVec_Comm_Part1( const reax_system * const system,
         void const * const x, int n, int buf_type, MPI_Datatype mpi_type,
         int block_size, hipStream_t s )
 {
-#if !defined(GPU_DEVICE_PACK)
     /* charge matrix columns point at native atoms: no ghost entry is read */
     if ( gpu_ghost_src_ok == TRUE )
     {
@@ -907,10 +675,6 @@ static void Dual_Sparse_MatVec_Comm_Part1( const reax_system * const system,
 
     sHipMemcpyAsync( (void *) x, workspace->scratch[5], sizeof(rvec2) * n,
             hipMemcpyHostToDevice, s, __FILE__, __LINE__ );
-#else
-    /* exploit 3D domain decomposition of simulation space with 3-stage communication pattern */
-    GPU_Dist( system, workspace, mpi_data, x, buf_type, mpi_type, block_size, s );
-#endif
 }
 
 
@@ -935,8 +699,6 @@ static void Dual_Sparse_MatVec_local( control_params const * const control,
         sHipMemsetAsync( b, 0, sizeof(rvec2) * n, s, __FILE__, __LINE__ );
 
         /* 1 thread per row implementation */
-//        k_dual_sparse_matvec_half_csr <<< control->blocks_n, control->gpu_block_size, 0, s >>>
-//            ( A->start, A->end, A->j, A->val, x, b, A->n );
 
         blocks = A->n * WARP_SIZE / control->gpu_block_size
             + (A->n * WARP_SIZE % control->gpu_block_size == 0 ? 0 : 1);
@@ -950,8 +712,6 @@ static void Dual_Sparse_MatVec_local( control_params const * const control,
     else if ( A->format == SYM_FULL_MATRIX || A->format == FULL_MATRIX )
     {
         /* 1 thread per row implementation */
-//        k_dual_sparse_matvec_full_csr <<< control->blocks_n, control->gpu_block_size, 0, s >>>
-//             ( A->start, A->end, A->j, A->val,, x, b, A->n );
 
         blocks = ((A->n * WARP_SIZE) / control->gpu_block_size)
             + (((A->n * WARP_SIZE) % control->gpu_block_size) == 0 ? 0 : 1);
@@ -1003,7 +763,6 @@ static void Dual_Sparse_MatVec_Comm_Part2( const reax_system * const system,
     /* reduction required for symmetric half matrix */
     if ( mat_format == SYM_HALF_MATRIX )
     {
-#if !defined(GPU_DEVICE_PACK)
         sHipHostMallocCheck( &workspace->scratch[5], &workspace->scratch_size[5],
                 sizeof(rvec2) * n1, hipHostMallocPortable, TRUE, SAFE_ZONE,
                 __FILE__, __LINE__ );
@@ -1017,9 +776,6 @@ static void Dual_Sparse_MatVec_Comm_Part2( const reax_system * const system,
 
         sHipMemcpyAsync( b, workspace->scratch[5], sizeof(rvec2) * n2, hipMemcpyHostToDevice,
                 s, __FILE__, __LINE__ );
-#else
-        GPU_Coll( system, mpi_data, b, buf_type, mpi_type, block_size, s );
-#endif
     }
 }
 
@@ -1037,7 +793,7 @@ static void Dual_Sparse_MatVec_Comm_Part2( const reax_system * const system,
  * B (output): dense vector
  * s: GPU stream
  */
-/* mgpu step 151 (PUREMD_QEQ_GHOST_X): the next Dual_Sparse_MatVec does not exchange x */
+/* mgpu step 151 (ghost solution): the next Dual_Sparse_MatVec does not exchange x */
 static int dual_mv_no_dist = FALSE;
 
 
@@ -1053,7 +809,7 @@ static void Dual_Sparse_MatVec( const reax_system * const system,
     time = Get_Time( );
 #endif
 
-    /* mgpu step 151 (PUREMD_QEQ_GHOST_X): the ghost entries of x are current already */
+    /* mgpu step 151 (ghost solution): the ghost entries of x are current already */
     if ( dual_mv_no_dist == FALSE )
     {
         Dual_Sparse_MatVec_Comm_Part1( system, workspace, mpi_data,
@@ -1107,7 +863,6 @@ static void Sparse_MatVec_Comm_Part1( const reax_system * const system,
         void const * const x, int n, int buf_type, MPI_Datatype mpi_type,
         int block_size, hipStream_t s )
 {
-#if !defined(GPU_DEVICE_PACK)
     /* charge matrix columns point at native atoms: no ghost entry is read */
     if ( gpu_ghost_src_ok == TRUE )
     {
@@ -1139,10 +894,6 @@ static void Sparse_MatVec_Comm_Part1( const reax_system * const system,
 
     sHipMemcpyAsync( (void *) x, workspace->scratch[5], sizeof(real) * n,
             hipMemcpyHostToDevice, s, __FILE__, __LINE__ );
-#else
-    /* exploit 3D domain decomposition of simulation space with 3-stage communication pattern */
-    GPU_Dist( system, workspace, mpi_data, x, buf_type, mpi_type, block_size, s );
-#endif
 }
 
 
@@ -1179,8 +930,6 @@ static void Sparse_MatVec_local( control_params const * const control,
         sHipMemsetAsync( b, 0, sizeof(real) * n, s, __FILE__, __LINE__ );
 
         /* 1 thread per row implementation */
-//        k_sparse_matvec_half_csr <<< control->blocks_n, control->gpu_block_size, 0, s >>>
-//            ( A->start, A->end, A->j, A->val, x, b, A->n );
 
         blocks = (A->n * WARP_SIZE / control->gpu_block_size)
             + (A->n * WARP_SIZE % control->gpu_block_size == 0 ? 0 : 1);
@@ -1194,8 +943,6 @@ static void Sparse_MatVec_local( control_params const * const control,
     else if ( A->format == SYM_FULL_MATRIX || A->format == FULL_MATRIX )
     {
         /* 1 thread per row implementation */
-//        k_sparse_matvec_full_csr <<< control->blocks_n, control->gpu_block_size, 0, s >>>
-//             ( A->start, A->end, A->j, A->val, x, b, A->n );
 
         blocks = ((A->n * WARP_SIZE) / control->gpu_block_size)
             + (((A->n * WARP_SIZE) % control->gpu_block_size) == 0 ? 0 : 1);
@@ -1245,7 +992,6 @@ static void Sparse_MatVec_Comm_Part2( const reax_system * const system,
     /* reduction required for symmetric half matrix */
     if ( mat_format == SYM_HALF_MATRIX )
     {
-#if !defined(GPU_DEVICE_PACK)
         sHipHostMallocCheck( &workspace->scratch[5], &workspace->scratch_size[5],
                 sizeof(real) * n1, hipHostMallocPortable, TRUE, SAFE_ZONE,
                 __FILE__, __LINE__ );
@@ -1259,9 +1005,6 @@ static void Sparse_MatVec_Comm_Part2( const reax_system * const system,
 
         sHipMemcpyAsync( b, workspace->scratch[5], sizeof(real) * n2,
                 hipMemcpyHostToDevice, s, __FILE__, __LINE__ );
-#else
-        GPU_Coll( system, mpi_data, b, buf_type, mpi_type, block_size, s );
-#endif
     }
 }
 
@@ -1368,15 +1111,9 @@ static void dual_apply_preconditioner( reax_system const * const system,
             switch ( side )
             {
                 case LEFT:
-#if defined(NEUTRAL_TERRITORY)
-                    Dual_Sparse_MatVec( system, control, data, workspace, mpi_data,
-                            &workspace->d_workspace->H_app_inv,
-                            y, H->NT, x, s );
-#else
                     Dual_Sparse_MatVec( system, control, data, workspace, mpi_data,
                             &workspace->d_workspace->H_app_inv,
                             y, system->N, x, s );
-#endif
                     break;
 
                 case RIGHT:
@@ -1388,101 +1125,10 @@ static void dual_apply_preconditioner( reax_system const * const system,
             }
             break;
 
-        case ICHOLT_PC:
-        case ILUT_PC:
-        case ILUTP_PC:
-            switch ( side )
-            {
-                case LEFT:
-                    switch ( control->cm_solver_pre_app_type )
-                    {
-                        case TRI_SOLVE_PA:
-//                            tri_solve( workspace->L, y, x, workspace->L->n, LOWER );
-                            break;
-
-                        case TRI_SOLVE_LEVEL_SCHED_PA:
-//                            tri_solve_level_sched( (static_storage *) workspace,
-//                                    workspace->L, y, x, workspace->L->n, LOWER, fresh_pre );
-                            break;
-
-                        case TRI_SOLVE_GC_PA:
-//                            for ( i = 0; i < workspace->H->n; ++i )
-//                            {
-//                                workspace->y_p[i] = y[i];
-//                            }
-//
-//                            permute_vector( workspace, workspace->y_p, workspace->H->n, FALSE, LOWER );
-//                            tri_solve_level_sched( (static_storage *) workspace,
-//                                    workspace->L, workspace->y_p, x, workspace->L->n, LOWER, fresh_pre );
-                            break;
-
-                        case JACOBI_ITER_PA:
-//                            // construct D^{-1}_L
-//                            if ( fresh_pre == TRUE )
-//                            {
-//                                for ( i = 0; i < workspace->L->n; ++i )
-//                                {
-//                                    si = workspace->L->start[i + 1] - 1;
-//                                    workspace->Dinv_L[i] = 1.0 / workspace->L->val[si];
-//                                }
-//                            }
-//
-//                            jacobi_iter( workspace, workspace->L, workspace->Dinv_L,
-//                                    y, x, LOWER, control->cm_solver_pre_app_jacobi_iters );
-                            break;
-
-                        default:
-                            fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
-                            break;
-                    }
-                    break;
-
-                case RIGHT:
-                    switch ( control->cm_solver_pre_app_type )
-                    {
-                        case TRI_SOLVE_PA:
-//                            tri_solve( workspace->U, y, x, workspace->U->n, UPPER );
-                            break;
-
-                        case TRI_SOLVE_LEVEL_SCHED_PA:
-//                            tri_solve_level_sched( (static_storage *) workspace,
-//                                    workspace->U, y, x, workspace->U->n, UPPER, fresh_pre );
-                            break;
-
-                        case TRI_SOLVE_GC_PA:
-//                            tri_solve_level_sched( (static_storage *) workspace,
-//                                    workspace->U, y, x, workspace->U->n, UPPER, fresh_pre );
-//                            permute_vector( workspace, x, workspace->H->n, TRUE, UPPER );
-                            break;
-
-                        case JACOBI_ITER_PA:
-//                            if ( fresh_pre == TRUE )
-//                            {
-//                                for ( i = 0; i < workspace->U->n; ++i )
-//                                {
-//                                    si = workspace->U->start[i];
-//                                    workspace->Dinv_U[i] = 1.0 / workspace->U->val[si];
-//                                }
-//                            }
-//
-//                            jacobi_iter( workspace, workspace->U, workspace->Dinv_U,
-//                                    y, x, UPPER, control->cm_solver_pre_app_jacobi_iters );
-                            break;
-
-                        default:
-                            fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
-                            break;
-                    }
-                    break;
-            }
+        default:
+            fprintf( stderr, "Unrecognized preconditioner computation method. Terminating...\n" );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             break;
-
-            default:
-                fprintf( stderr, "Unrecognized preconditioner computation method. Terminating...\n" );
-                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
-                break;
     }
 }
 
@@ -1542,15 +1188,9 @@ static void apply_preconditioner( reax_system const * const system,
             switch ( side )
             {
                 case LEFT:
-#if defined(NEUTRAL_TERRITORY)
-                    Sparse_MatVec( system, control, data, workspace, mpi_data,
-                            &workspace->d_workspace->H_app_inv,
-                            y, H->NT, x, s );
-#else
                     Sparse_MatVec( system, control, data, workspace, mpi_data,
                             &workspace->d_workspace->H_app_inv,
                             y, system->N, x, s );
-#endif
                     break;
 
                 case RIGHT:
@@ -1562,101 +1202,10 @@ static void apply_preconditioner( reax_system const * const system,
             }
             break;
 
-        case ICHOLT_PC:
-        case ILUT_PC:
-        case ILUTP_PC:
-            switch ( side )
-            {
-                case LEFT:
-                    switch ( control->cm_solver_pre_app_type )
-                    {
-                        case TRI_SOLVE_PA:
-//                            tri_solve( workspace->L, y, x, workspace->L->n, LOWER );
-                            break;
-
-                        case TRI_SOLVE_LEVEL_SCHED_PA:
-//                            tri_solve_level_sched( (static_storage *) workspace,
-//                                    workspace->L, y, x, workspace->L->n, LOWER, fresh_pre );
-                            break;
-
-                        case TRI_SOLVE_GC_PA:
-//                            for ( i = 0; i < workspace->H->n; ++i )
-//                            {
-//                                workspace->y_p[i] = y[i];
-//                            }
-//
-//                            permute_vector( workspace, workspace->y_p, workspace->H->n, FALSE, LOWER );
-//                            tri_solve_level_sched( (static_storage *) workspace,
-//                                    workspace->L, workspace->y_p, x, workspace->L->n, LOWER, fresh_pre );
-                            break;
-
-                        case JACOBI_ITER_PA:
-//                            // construct D^{-1}_L
-//                            if ( fresh_pre == TRUE )
-//                            {
-//                                for ( i = 0; i < workspace->L->n; ++i )
-//                                {
-//                                    si = workspace->L->start[i + 1] - 1;
-//                                    workspace->Dinv_L[i] = 1.0 / workspace->L->val[si];
-//                                }
-//                            }
-//
-//                            jacobi_iter( workspace, workspace->L, workspace->Dinv_L,
-//                                    y, x, LOWER, control->cm_solver_pre_app_jacobi_iters );
-                            break;
-
-                        default:
-                            fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
-                            break;
-                    }
-                    break;
-
-                case RIGHT:
-                    switch ( control->cm_solver_pre_app_type )
-                    {
-                        case TRI_SOLVE_PA:
-//                            tri_solve( workspace->U, y, x, workspace->U->n, UPPER );
-                            break;
-
-                        case TRI_SOLVE_LEVEL_SCHED_PA:
-//                            tri_solve_level_sched( (static_storage *) workspace,
-//                                    workspace->U, y, x, workspace->U->n, UPPER, fresh_pre );
-                            break;
-
-                        case TRI_SOLVE_GC_PA:
-//                            tri_solve_level_sched( (static_storage *) workspace,
-//                                    workspace->U, y, x, workspace->U->n, UPPER, fresh_pre );
-//                            permute_vector( workspace, x, workspace->H->n, TRUE, UPPER );
-                            break;
-
-                        case JACOBI_ITER_PA:
-//                            if ( fresh_pre == TRUE )
-//                            {
-//                                for ( i = 0; i < workspace->U->n; ++i )
-//                                {
-//                                    si = workspace->U->start[i];
-//                                    workspace->Dinv_U[i] = 1.0 / workspace->U->val[si];
-//                                }
-//                            }
-//
-//                            jacobi_iter( workspace, workspace->U, workspace->Dinv_U,
-//                                    y, x, UPPER, control->cm_solver_pre_app_jacobi_iters );
-                            break;
-
-                        default:
-                            fprintf( stderr, "Unrecognized preconditioner application method. Terminating...\n" );
-                            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
-                            break;
-                    }
-                    break;
-            }
+        default:
+            fprintf( stderr, "Unrecognized preconditioner computation method. Terminating...\n" );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
             break;
-
-            default:
-                fprintf( stderr, "Unrecognized preconditioner computation method. Terminating...\n" );
-                MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
-                break;
     }
 }
 
@@ -2795,7 +2344,7 @@ GPU_GLOBAL void k_dual_fsai_update_dev( rvec2 * const x, rvec2 * const r,
         s0 += r0 * r0;
         s1 += r1 * r1;
     }
-    /* mgpu step 151 (PUREMD_QEQ_GHOST_X): x of the ghost atoms along the same direction
+    /* mgpu step 151 (ghost solution): x of the ghost atoms along the same direction
      * (ng == n: none) */
     if ( upd == TRUE )
     {
@@ -3010,8 +2559,6 @@ static void Dual_FSAI_GT_Dir( rvec2 const * const t, rvec2 * const p, rvec2 * co
  *   exchanged as before), and every GX_WIN solves the initial guess is exchanged for
  *   GX_NEED solves in a row, which removes any rounding difference between a ghost atom
  *   and its owner.
- *   PUREMD_QEQ_GHOST_X=2 = test mode: every skipped exchange is done as well, the ghost
- *   values are compared and the local ones kept; the largest difference is printed.
  * lazy test  the stopping test is made before the preconditioner is applied to the
  *   new residual (the test does not use it), so the solve that stops saves that
  *   application with its exchange of r; an iteration that goes on pays one more
@@ -3032,15 +2579,8 @@ int GPU_QEq_Ghost_X( reax_system const * const system,
 {
     if ( gpu_qeq_gx < 0 )
     {
-        char const * const e = getenv( "PUREMD_QEQ_GHOST_X" );
-
-        /* always with several ranks; PUREMD_QEQ_GHOST_X=2 is the test mode */
-        gpu_qeq_gx = (control->nprocs == 1) ? 0
-            : ((e != NULL && atoi( e ) == 2) ? 2 : 1);
-        if ( gpu_qeq_gx == 2 && system->my_rank == MASTER_NODE )
-        {
-            fprintf( stderr, "[INFO] charge solver: s and t of the ghost atoms kept current on every rank, no exchange of the initial guess or of the ghost charges (PUREMD_QEQ_GHOST_X=2, test mode)\n" );
-        }
+        /* always with several ranks */
+        gpu_qeq_gx = (control->nprocs == 1) ? 0 : 1;
     }
 
     return gpu_qeq_gx;
@@ -3071,9 +2611,6 @@ static real cg_chain_xsum[2] = { 0.0, 0.0 };
 static int cg_chain_xsum_ok = FALSE;
 /* the sums are over all ranks already (Dual_CG_Chained_Shm) */
 static int cg_chain_xsum_global = FALSE;
-/* relative residuals |D^{-1} r| / |b| of the two systems for the solution that the last
- * GPU_dual_CG call returned (diagnostic, GPU_Dual_CG_Last_Res) */
-static real cg_last_res[2] = { -1.0, -1.0 };
 
 
 /* step 55: FSAI preconditioned dual CG without a host round trip inside an
@@ -3220,8 +2757,6 @@ static int Dual_CG_Chained( reax_system const * const system,
     }
 
     cg_chain_pred = (need >= 0) ? need : done;
-    cg_last_res[0] = SQRT( h_cgs[2 + CGS_W * done + 4] ) / SQRT( h_cgs[0] );
-    cg_last_res[1] = SQRT( h_cgs[2 + CGS_W * done + 5] ) / SQRT( h_cgs[1] );
 
     /* x after the last queued update */
     cg_chain_xsum[0] = h_cgs[2 + CGS_W * done + 6];
@@ -3337,7 +2872,7 @@ static int Dual_CG_Chained_Shm( reax_system const * const system,
     int k, done, target, need, blocks, blocks_w, blocks_g, max_it, len;
     const int bs = control->gpu_block_size;
     const int n = system->n;
-    /* mgpu step 151: ghost entries of x kept current (PUREMD_QEQ_GHOST_X) */
+    /* mgpu step 151: ghost entries of x kept current (ghost solution) */
     const int gx = GPU_QEq_Ghost_X( system, control );
     /* mgpu step 151 (lazy test): the preconditioner is applied to the residual of an
      * iteration only when the next iteration is queued */
@@ -3368,7 +2903,7 @@ static int Dual_CG_Chained_Shm( reax_system const * const system,
     blocks_w = ((H->n * WARP_SIZE) / bs) + (((H->n * WARP_SIZE) % bs) == 0 ? 0 : 1);
     blocks_g = (gpu_fsai_rows + bs - 1) / bs;
 
-    /* q = A x with the ghost entries of x (current already with PUREMD_QEQ_GHOST_X once
+    /* q = A x with the ghost entries of x (current already with the ghost solution once
      * the history of the ghost atoms is filled) */
     if ( gx == 0 || gpu_qeq_gx_x0 == FALSE )
     {
@@ -3503,8 +3038,6 @@ static int Dual_CG_Chained_Shm( reax_system const * const system,
     }
 
     cg_chain_pred = (need >= 0) ? need : done;
-    cg_last_res[0] = SQRT( h_cgs[2 + CGS_W * done + 4] ) / SQRT( h_cgs[0] );
-    cg_last_res[1] = SQRT( h_cgs[2 + CGS_W * done + 5] ) / SQRT( h_cgs[1] );
 
     /* x after the last queued update, summed over all ranks */
     cg_chain_xsum[0] = h_cgs[2 + CGS_W * done + 6];
@@ -3525,118 +3058,6 @@ static int Dual_CG_Chained_Shm( reax_system const * const system,
     }
 
     return done;
-}
-
-
-/* Dual iteration for the Preconditioned Conjugate Gradient Method
- * for QEq (2 simultaneous solves) */
-/* Diagnostic (PUREMD_QCHECK): continues the solve of the last GPU_dual_CG call from x
- * down to the tolerance tol and copies the solution of the native atoms to xt
- * (host, system->n entries). x, the queue depth of the chained solvers and the
- * sums of the last solve are left as they were, so the run goes on as without
- * the check.
- *
- * returns: number of iterations of the continued solve */
-int GPU_Dual_CG_Tight( reax_system const * const system,
-        control_params const * const control,
-        simulation_data * const data, storage * const workspace,
-        sparse_matrix const * const H, rvec2 const * const b, real tol,
-        rvec2 * const x, rvec2 * const xt, mpi_datatypes * const mpi_data,
-        hipStream_t s )
-{
-    static rvec2 *xs = NULL;
-    static int xs_cap = 0;
-    const int pred = cg_chain_pred;
-    const real res0 = cg_last_res[0], res1 = cg_last_res[1];
-    int it;
-
-    if ( xs_cap < system->N )
-    {
-        hipStreamSynchronize( s );
-        if ( xs != NULL )
-        {
-            hipFree( xs );
-        }
-        xs_cap = (int) (system->N * 1.2) + 1;
-        hipMalloc( (void **) &xs, sizeof(rvec2) * xs_cap );
-        hipCheckError( );
-    }
-
-    sHipMemcpyAsync( xs, x, sizeof(rvec2) * system->N, hipMemcpyDeviceToDevice,
-            s, __FILE__, __LINE__ );
-
-    it = GPU_dual_CG( system, control, data, workspace, H, b, tol, x, mpi_data, FALSE, s );
-
-    sHipMemcpyAsync( xt, x, sizeof(rvec2) * system->n, hipMemcpyDeviceToHost,
-            s, __FILE__, __LINE__ );
-    sHipMemcpyAsync( x, xs, sizeof(rvec2) * system->N, hipMemcpyDeviceToDevice,
-            s, __FILE__, __LINE__ );
-    hipStreamSynchronize( s );
-
-    cg_chain_pred = pred;
-    cg_last_res[0] = res0;
-    cg_last_res[1] = res1;
-    cg_chain_xsum_ok = FALSE;
-    cg_chain_xsum_global = FALSE;
-
-    return it;
-}
-
-
-/* Diagnostic (PUREMD_QCHECK): for the solution x of the two systems, with r = b - H x
- * and the FSAI preconditioner M = G^T G:
- * out = { |D^{-1} r|^2 (2), r.Mr (2), |Mr|^2 (2), |b|^2 (2) }, sums over all ranks, and
- * z = M r of the native atoms (host array of n entries). Returns FALSE without FSAI.
- * Uses the work vectors of the solver: call it between two solves only. */
-int GPU_Dual_CG_Diag( reax_system const * const system,
-        control_params const * const control,
-        simulation_data * const data, storage * const workspace,
-        sparse_matrix const * const H, rvec2 const * const b,
-        rvec2 * const x, mpi_datatypes * const mpi_data, real * const out,
-        rvec2 * const z, hipStream_t s )
-{
-    const int fsai = (gpu_fsai_on == 1 && gpu_fsai_n == system->n
-            && control->cm_solver_pre_comp_type == JACOBI_PC) ? TRUE : FALSE;
-    rvec2 tmp;
-    real redux[4];
-    int ret;
-
-    if ( fsai == FALSE )
-    {
-        return FALSE;
-    }
-
-    Dual_Sparse_MatVec( system, control, data, workspace, mpi_data,
-            H, x, system->N, workspace->d_workspace->q2, s );
-    Vector_Sum_rvec2( workspace->d_workspace->r2, 1.0, 1.0, b,
-            -1.0, -1.0, workspace->d_workspace->q2, system->n, GPU_ARG );
-    tmp[0] = 0.0;
-    tmp[1] = 0.0;
-    Dual_FSAI_Step( system, mpi_data, workspace, x, tmp, FALSE, system->n, redux,
-            control->gpu_block_size, s );
-    out[0] = redux[2];
-    out[1] = redux[3];
-    out[2] = redux[0];
-    out[3] = redux[1];
-    Dot_local_rvec2( workspace, workspace->d_workspace->p2,
-            workspace->d_workspace->p2, system->n, &out[4], &out[5], GPU_ARG );
-    Dot_local_rvec2( workspace, b, b, system->n, &out[6], &out[7], GPU_ARG );
-    ret = MPI_Allreduce( MPI_IN_PLACE, out, 8, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD );
-    Check_MPI_Error( ret, __FILE__, __LINE__ );
-    sHipMemcpyAsync( z, workspace->d_workspace->p2, sizeof(rvec2) * system->n,
-            hipMemcpyDeviceToHost, s, __FILE__, __LINE__ );
-    hipStreamSynchronize( s );
-
-    return TRUE;
-}
-
-
-/* Diagnostic: relative residuals |D^{-1} r| / |b| of the two systems for the solution
- * of the last GPU_dual_CG call (negative: not set by the solver that ran) */
-void GPU_Dual_CG_Last_Res( real * const res )
-{
-    res[0] = cg_last_res[0];
-    res[1] = cg_last_res[1];
 }
 
 
@@ -3702,7 +3123,7 @@ int GPU_dual_CG( reax_system const * const system,
     }
 
     /* mgpu step 151 (default off, FSAI with the rows of ghost atoms and a full matrix):
-     * gx: the ghost entries of x are moved with every update (PUREMD_QEQ_GHOST_X);
+     * gx: the ghost entries of x are moved with every update (ghost solution);
      * lazy: stopping test before the preconditioner is applied */
     const int gx_ok = (fsai == TRUE && control->nprocs > 1 && gpu_fsai_xr == 2
             && (H->format == SYM_FULL_MATRIX || H->format == FULL_MATRIX)) ? TRUE : FALSE;
@@ -3971,11 +3392,6 @@ int GPU_dual_CG( reax_system const * const system,
         Update_Timing_Info( &time, &data->timing.cm_solver_vector_ops );
 #endif
     }
-
-    /* (with FSAI both systems stop together; otherwise the system that goes on alone
-     * below is reported as it was here) */
-    cg_last_res[0] = r_norm[0] / b_norm[0];
-    cg_last_res[1] = r_norm[1] / b_norm[1];
 
     /* mgpu step 151: the ghost entries of x followed every update, and the sums of x over
      * all ranks came with the last reduction (not if one system goes on alone below) */

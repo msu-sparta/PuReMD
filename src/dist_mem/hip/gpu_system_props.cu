@@ -60,13 +60,9 @@ GPU_GLOBAL void k_center_of_mass_xcm( single_body_parameters const * const sbp,
      * of the reduction back to global memory */
     if ( threadIdx.x == 0 )
     {
-#if defined(GPU_KERNEL_ATOMIC)
         atomicAdd( (double *) &xcm_g[0][0], (double) xcm[0] );
         atomicAdd( (double *) &xcm_g[0][1], (double) xcm[1] );
         atomicAdd( (double *) &xcm_g[0][2], (double) xcm[2] );
-#else
-        rvec_Copy( xcm_g[blockIdx.x], xcm );
-#endif
     }
 }
 
@@ -101,13 +97,9 @@ GPU_GLOBAL void k_center_of_mass_vcm( single_body_parameters const * const sbp,
      * of the reduction back to global memory */
     if ( threadIdx.x == 0 )
     {
-#if defined(GPU_KERNEL_ATOMIC)
         atomicAdd( (double *) &vcm_g[0][0], (double) vcm[0] );
         atomicAdd( (double *) &vcm_g[0][1], (double) vcm[1] );
         atomicAdd( (double *) &vcm_g[0][2], (double) vcm[2] );
-#else
-        rvec_Copy( vcm_g[blockIdx.x], vcm );
-#endif
     }
 }
 
@@ -143,13 +135,9 @@ GPU_GLOBAL void k_center_of_mass_amcm( single_body_parameters const * const sbp,
      * of the reduction back to global memory */
     if ( threadIdx.x == 0 )
     {
-#if defined(GPU_KERNEL_ATOMIC)
         atomicAdd( (double *) &amcm_g[0][0], (double) amcm[0] );
         atomicAdd( (double *) &amcm_g[0][1], (double) amcm[1] );
         atomicAdd( (double *) &amcm_g[0][2], (double) amcm[2] );
-#else
-        rvec_Copy( amcm_g[blockIdx.x], amcm );
-#endif
     }
 }
 
@@ -549,85 +537,54 @@ static void GPU_Compute_Momentum( reax_system * const system,
 
     sHipCheckMalloc( &workspace->d_workspace->scratch[0],
             &workspace->d_workspace->scratch_size[0],
-#if defined(GPU_KERNEL_ATOMIC)
             sizeof(rvec),
-#else
-            sizeof(rvec) * (blocks + 1),
-#endif
             __FILE__, __LINE__ );
     spad = (rvec *) workspace->d_workspace->scratch[0];
 
     // xcm
-#if defined(GPU_KERNEL_ATOMIC)
     /* the kernel adds into one entry, which must start from zero */
     sHipMemsetAsync( spad, 0, sizeof(rvec), control->gpu_streams[0], __FILE__, __LINE__ );
-#endif
     k_center_of_mass_xcm <<< blocks, GPU_BLOCK_SIZE,
                          sizeof(hipcub::BlockReduce<double, GPU_BLOCK_SIZE>::TempStorage),
                          control->gpu_streams[0] >>>
         ( system->reax_param.d_sbp, system->d_my_atoms, spad, system->n );
     hipCheckError( );
     
-#if !defined(GPU_KERNEL_ATOMIC)
-    GPU_Reduction_Sum( spad, &spad[blocks], blocks, 0, control->gpu_streams[0] );
-#endif
 
     sHipMemcpyAsync( xcm,
-#if defined(GPU_KERNEL_ATOMIC)
             spad,
-#else
-            &spad[blocks],
-#endif
             sizeof(rvec), hipMemcpyDeviceToHost, control->gpu_streams[0],
             __FILE__, __LINE__ );
     hipStreamSynchronize( control->gpu_streams[0] );
     
     // vcm
-#if defined(GPU_KERNEL_ATOMIC)
     /* the kernel adds into one entry, which must start from zero */
     sHipMemsetAsync( spad, 0, sizeof(rvec), control->gpu_streams[0], __FILE__, __LINE__ );
-#endif
     k_center_of_mass_vcm <<< blocks, GPU_BLOCK_SIZE,
                          sizeof(hipcub::BlockReduce<double, GPU_BLOCK_SIZE>::TempStorage),
                          control->gpu_streams[0] >>>
         ( system->reax_param.d_sbp, system->d_my_atoms, spad, system->n );
     hipCheckError( );
     
-#if !defined(GPU_KERNEL_ATOMIC)
-    GPU_Reduction_Sum( spad, &spad[blocks], blocks, 0, control->gpu_streams[0] );
-#endif
 
     sHipMemcpyAsync( vcm,
-#if defined(GPU_KERNEL_ATOMIC)
             spad,
-#else
-            &spad[blocks],
-#endif
             sizeof(rvec), hipMemcpyDeviceToHost, control->gpu_streams[0],
             __FILE__, __LINE__ );
     hipStreamSynchronize( control->gpu_streams[0] );
     
     // amcm
-#if defined(GPU_KERNEL_ATOMIC)
     /* the kernel adds into one entry, which must start from zero */
     sHipMemsetAsync( spad, 0, sizeof(rvec), control->gpu_streams[0], __FILE__, __LINE__ );
-#endif
     k_center_of_mass_amcm <<< blocks, GPU_BLOCK_SIZE,
                           sizeof(hipcub::BlockReduce<double, GPU_BLOCK_SIZE>::TempStorage),
                           control->gpu_streams[0] >>>
         ( system->reax_param.d_sbp, system->d_my_atoms, spad, system->n );
     hipCheckError( );
     
-#if !defined(GPU_KERNEL_ATOMIC)
-    GPU_Reduction_Sum( spad, &spad[blocks], blocks, 0, control->gpu_streams[0] );
-#endif
 
     sHipMemcpyAsync( amcm, 
-#if defined(GPU_KERNEL_ATOMIC)
             spad,
-#else
-            &spad[blocks],
-#endif
             sizeof(rvec), hipMemcpyDeviceToHost, control->gpu_streams[0],
             __FILE__, __LINE__ );
     hipStreamSynchronize( control->gpu_streams[0] );

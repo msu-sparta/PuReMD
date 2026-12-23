@@ -60,7 +60,6 @@
 #include "../vector.h"
 
 
-#if defined(GPU_KERNEL_ATOMIC) && !defined(GPU_ATOMIC_EV) && !defined(GPU_STREAM_SINGLE_ACCUM)
 
 /* shares below exp( -SHARE_EXP_MAX ) = 1.0e-12 are zero (as in shared_mem/ereaxff.c) */
 #define SHARE_EXP_MAX (27.631021)
@@ -774,12 +773,3 @@ void GPU_Compute_eReaxFF_Energy( reax_system const * const system,
 }
 
 
-#else
-/* eReaxFF needs the default build of the kernels (GPU_Initialize ends the run) */
-void GPU_Compute_eReaxFF_Energy( reax_system const * const system,
-        control_params const * const control, simulation_data * const data,
-        storage * const workspace, reax_list ** lists,
-        output_controls const * const out_control, mpi_datatypes * const mpi_data )
-{
-}
-#endif

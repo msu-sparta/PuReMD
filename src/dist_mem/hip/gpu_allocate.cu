@@ -13,23 +13,6 @@
 #include "../vector.h"
 
 
-GPU_GLOBAL void k_init_nbrs( ivec * const nbrs, int N )
-{
-    int i;
-   
-    i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if ( i >= N )
-    {
-        return;
-    }
-
-    nbrs[i][0] = -1; 
-    nbrs[i][1] = -1; 
-    nbrs[i][2] = -1; 
-}
-
-
 extern "C" void * sHipHostMallocWrapper( size_t n, const char * const filename, int line )
 {
     void *ptr;
@@ -306,47 +289,6 @@ void GPU_Allocate_Grid( reax_system * const system,
     sHipMalloc( (void **) &device->rel_box, sizeof(ivec) * total,
             __FILE__, __LINE__ );
 
-//    int blocks = (host->max_nbrs) / control->gpu_block_size + ((host->max_nbrs) % control->gpu_block_size == 0 ? 0 : 1); 
-//
-//    k_init_nbrs <<< blocks, control->gpu_block_size >>>
-//        ( nbrs_x, host->max_nbrs );
-//    hipCheckError( );
-//
-//    sHipMalloc( (void **)& device->cells, sizeof(grid_cell) * total,
-//            __FILE__, __LINE__ );
-//    fprintf( stderr, " Device cells address --> %ld \n", device->cells );
-//    sHipMalloc( (void **) &device->order,
-//            sizeof(ivec) * (host->total + 1), __FILE__, __LINE__ );
-//
-//    local_cell.top = local_cell.mark = local_cell.str = local_cell.end = 0;
-//    fprintf( stderr, "Total cells to be allocated -- > %d \n", total );
-//    for (int i = 0; i < total; i++)
-//    {
-//        //fprintf( stderr, "Address of the local atom -> %ld  \n", &local_cell );
-//
-//        sHipMalloc( (void **) &local_cell.atoms, sizeof(int) * host->max_atoms,
-//                __FILE__, __LINE__ );
-//        //fprintf( stderr, "Allocated address of the atoms --> %ld  (%d)\n", local_cell.atoms, host->max_atoms );
-//
-//        sHipMalloc( (void **) &local_cell.nbrs_x, sizeof(ivec) * host->max_nbrs,
-//                __FILE__, __LINE__ );
-//        sHipMemcpyAsync( local_cell.nbrs_x, nbrs_x, host->max_nbrs * sizeof(ivec),
-//                hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-//        hipStreamSynchronize( control->gpu_streams[0] );
-//        //fprintf( stderr, "Allocated address of the nbrs_x--> %ld \n", local_cell.nbrs_x );
-//
-//        sHipMalloc( (void **) &local_cell.nbrs_cp, sizeof(rvec) * host->max_nbrs,
-//                __FILE__, __LINE__ );
-//        //fprintf( stderr, "Allocated address of the nbrs_cp--> %ld \n", local_cell.nbrs_cp );
-//
-//        //sHipMalloc( (void **) &local_cell.nbrs, sizeof(grid_cell *) * host->max_nbrs,
-//        //      __FILE__, __LINE__ );
-//        //fprintf( stderr, "Allocated address of the nbrs--> %ld \n", local_cell.nbrs );
-//
-//        sHipMemcpyAsync( &device->cells[i], &local_cell, sizeof(grid_cell),
-//                hipMemcpyHostToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-//        hipStreamSynchronize( control->gpu_streams[0] );
-//    }
 }
 
 
@@ -513,30 +455,6 @@ void GPU_Allocate_Workspace_Part1( control_params const * const control,
 {
     /* the Nose-Hoover integrator needs no storage on the device (it kept an
      * array of trial velocities, v_const, until Dec 2026) */
-
-    /* storage for analysis */
-    if ( control->molecular_analysis || control->diffusion_coef )
-    {
-        sHipMalloc( (void **) &workspace->mark, local_cap * sizeof(int),
-                __FILE__, __LINE__ );
-        sHipMalloc( (void **) &workspace->old_mark, local_cap * sizeof(int),
-                __FILE__, __LINE__ );
-    }
-    else
-    {
-        workspace->mark = NULL;
-        workspace->old_mark = NULL;
-    }
-
-    if ( control->diffusion_coef )
-    {
-        sHipMalloc( (void **) &workspace->x_old, local_cap * sizeof(rvec),
-                __FILE__, __LINE__ );
-    }
-    else
-    {
-        workspace->x_old = NULL;
-    }
 }
 
 
@@ -723,45 +641,19 @@ void GPU_Allocate_Workspace_Part2( control_params const * const control,
     /* force related storage */
     sHipMalloc( (void **) &workspace->CdDelta, total_real, __FILE__, __LINE__ );
     sHipMalloc( (void **) &workspace->f, total_rvec, __FILE__, __LINE__ );
-#if !defined(GPU_STREAM_SINGLE_ACCUM)
     sHipMalloc( (void **) &workspace->CdDelta_bonds, total_real, __FILE__, __LINE__ );
     sHipMalloc( (void **) &workspace->CdDelta_multi, total_real, __FILE__, __LINE__ );
     sHipMalloc( (void **) &workspace->CdDelta_tor, total_real, __FILE__, __LINE__ );
     sHipMalloc( (void **) &workspace->f_hb, total_rvec, __FILE__, __LINE__ );
-#if defined(FUSED_VDW_COULOMB)
     sHipMalloc( (void **) &workspace->f_vdw_clmb, total_rvec, __FILE__, __LINE__ );
-#else
-    sHipMalloc( (void **) &workspace->f_vdw, total_rvec, __FILE__, __LINE__ );
-    sHipMalloc( (void **) &workspace->f_clmb, total_rvec, __FILE__, __LINE__ );
-#endif
     sHipMalloc( (void **) &workspace->f_tor, total_rvec, __FILE__, __LINE__ );
-#endif
 }
 
 
 void GPU_Deallocate_Workspace_Part1( control_params const * const control,
         storage * const workspace )
 {
-    /* storage for analysis */
-    if ( control->molecular_analysis || control->diffusion_coef )
-    {
-        sHipFree( workspace->mark, __FILE__, __LINE__ );
-        sHipFree( workspace->old_mark, __FILE__, __LINE__ );
-    }
-    else
-    {
-        workspace->mark = NULL;
-        workspace->old_mark = NULL;
-    }
-
-    if ( control->diffusion_coef )
-    {
-        sHipFree( workspace->x_old, __FILE__, __LINE__ );
-    }
-    else
-    {
-        workspace->x_old = NULL;
-    }
+    /* nothing on the device (see GPU_Allocate_Workspace_Part1) */
 }
 
 
@@ -926,19 +818,12 @@ void GPU_Deallocate_Workspace_Part2( control_params const * const control,
     /* force related storage */
     sHipFree( workspace->CdDelta, __FILE__, __LINE__ );
     sHipFree( workspace->f, __FILE__, __LINE__ );
-#if !defined(GPU_STREAM_SINGLE_ACCUM)
     sHipFree( workspace->CdDelta_bonds, __FILE__, __LINE__ );
     sHipFree( workspace->CdDelta_multi, __FILE__, __LINE__ );
     sHipFree( workspace->CdDelta_tor, __FILE__, __LINE__ );
     sHipFree( workspace->f_hb, __FILE__, __LINE__ );
-#if defined(FUSED_VDW_COULOMB)
     sHipFree( workspace->f_vdw_clmb, __FILE__, __LINE__ );
-#else
-    sHipFree( workspace->f_vdw, __FILE__, __LINE__ );
-    sHipFree( workspace->f_clmb, __FILE__, __LINE__ );
-#endif
     sHipFree( workspace->f_tor, __FILE__, __LINE__ );
-#endif
 }
 
 

@@ -7,20 +7,28 @@ All are periodic and run with a time step of 0.25 fs.
 | System | Atoms | Folder | Force field | Original structure |
 | --- | --- | --- | --- | --- |
 | `water_78480` | 78,480 | `water` | `ffield.water` | `water_78480.geo` |
-| `petn_96512` | 96,512 | `petn` | `ffield.petn` | `petn_96512.pdb` |
+| `petn_96512` | 96,512 | `petn` | `ffield.budzien` | `petn_96512.pdb` |
 | `silica_72000` | 72,000 | `silica` | `ffield-bio` | `silica_72000.geo` |
 | `bilayer_56800` | 56,800 | `bilayer` | `ffield-bio` | `bilayer_56800.pdb` |
 
 Files of each system:
 
 - `<system>.res`: binary restart file (`geo_format 4`) with the positions and velocities of the 300 K state
-  that the benchmark runs start from. Its step counter is 300000, so a run continues from there.
+  that the benchmark runs start from. Its step counter is 300000 (750000 for PETN), so a run continues from
+  there.
 - `<system>.data`: the same state as a LAMMPS data file.
 - `<system>.control`: control file for a run from the restart file: NVE, canonical ReaxFF, 5,000 steps,
   energies every 10 steps, charge tolerance 3e-7, no trajectory or restart output. The same file serves the GPU
   programs and the CPU program; the CPU program says in a warning that it does not use `gpus_per_node`.
-- `.geo` or `.pdb`: the original structure without velocities. To start from it, set `geo_format` to 0 (`.geo`)
-  or 1 (`.pdb`) in the control file.
+- `.geo` or `.pdb`: the original structure without velocities (for PETN, the positions of the 300 K state). To
+  start from it, set `geo_format` to 0 (`.geo`) or 1 (`.pdb`) in the control file.
+
+PETN (since version 3.8.5) is a periodic crystal of 3,328 molecules (52 x 4 x 8 unit cells, 493.5 x 38.0 x
+55.9 A, 1.667 g/cm3) with the PETN force field of Budzien, Thompson and Zybin, J. Phys. Chem. B 113, 13142
+(2009), as distributed with LAMMPS (`ffield.budzien`). It was heated from 10 K to 300 K and held at 300 K (50 ps in
+all, time step 0.1 fs); all molecules are intact and the temperature is even along the crystal. The PETN files of earlier versions (a slab with
+the older `ffield.petn`, heated unevenly) held a partly decomposed state that heated up by itself in NVE in any
+program. `ffield.petn` and `petn_48256.pdb` are kept for older inputs.
 
 ### How to run
 
@@ -69,5 +77,8 @@ preconditioner) the energies are the same and the solver needs about 104 product
 
 - Reference for `water_78480` at the first step (300000): total energy -6,658,212 kcal/mol, potential energy
   -6,728,357 kcal/mol, temperature 299.85 K.
-- PETN heats up by itself from this state, by about 1,300 kcal/mol per ps in PuReMD and in LAMMPS. That is a
-  property of the input and not a fault of the run, so do not use it to judge energy conservation.
+- Reference for `petn_96512` at the first step (750000): total energy -9,500,339 kcal/mol, potential energy
+  -9,586,585 kcal/mol, temperature 299.79 K. PETN at 300 K stays intact in NVE: in 5 ps (20,000 steps of
+  0.25 fs, 4 A100 GPUs) the total energy changed by +136 kcal/mol with canonical ReaxFF (tolerance 3e-7) and by
+  -0.6 kcal/mol with `reaxff_smooth 1` (tolerance 1e-8). For hot, reacting PETN use a time step of 0.1 fs or
+  less.
