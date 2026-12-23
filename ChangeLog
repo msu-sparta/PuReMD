@@ -76,6 +76,16 @@
   For standard ReaxFF valency_coa equals valency_boc and nothing changes (energies,
   forces and charges identical to 3.8.5 on 1 and 4 ranks); with eReaxFF the CPU program
   now computes the same term as the GPU programs.
+- 3.8.7: on several GPUs with the host-driven charge solver (A100), the van der Waals
+  part of the nonbonded forces runs on its own low-priority stream while the charges are
+  solved, and the Coulomb part follows the solve; the GPU computes while the solver
+  waits for halo exchanges and sums over ranks. Results identical to 3.8.5 (energies,
+  forces, charges on 1 and 4 GPUs, ACKS2 and eReaxFF included). Measured on 4 A100, time
+  per step: bilayer_56800 -2.6 %, water, PETN and silica within 0.5 %. Not used on one
+  GPU or with the solver queued on the device (MI300A), where the second pass over the
+  pairs made the step 3 to 5 % slower (build switch NB_SPLIT: -1 default, 0 never,
+  1 always). The nonbonded kernels now also wait for the reset of the force arrays
+  through a stream event, instead of relying on the order of earlier work.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on

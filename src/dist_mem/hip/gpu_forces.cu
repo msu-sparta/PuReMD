@@ -3725,6 +3725,11 @@ extern "C" int GPU_Compute_Forces( reax_system * const system, control_params * 
         time = Get_Time( );
 #endif
 
+        /* version 3.9: with several ranks the van der Waals part of the nonbonded
+         * forces runs on stream 4 during the charge solve */
+        GPU_Compute_NonBonded_Forces_VdW( system, control, data, workspace,
+                lists, out_control );
+
         /* A step that is computed again (Repeat_Step below) keeps the charges of its
          * first pass: positions and charge matrix are the same. A second solve would
          * also store its solution a second time in the history of earlier solutions,

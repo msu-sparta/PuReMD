@@ -2798,6 +2798,11 @@ static int cg_shm_mode = -1;
 
 /* TRUE if this solve runs queued on all ranks (decided together after each setup of
  * the ghost region, when the preconditioner and the exchange lists are rebuilt) */
+/* version 3.9: TRUE if the last charge solve was queued on the device across
+ * ranks (Dual_CG_Chained_Shm); read by GPU_Compute_NonBonded_Forces_VdW */
+int gpu_cg_shm_last = FALSE;
+
+
 static int Dual_CG_Shm_Use( reax_system const * const system,
         control_params const * const control, sparse_matrix const * const H, int fsai )
 {
@@ -2823,6 +2828,7 @@ static int Dual_CG_Shm_Use( reax_system const * const system,
     }
     if ( cg_shm_mode == 0 || control->nprocs == 1 )
     {
+        gpu_cg_shm_last = FALSE;
         return FALSE;
     }
 
@@ -2857,6 +2863,8 @@ static int Dual_CG_Shm_Use( reax_system const * const system,
                 system->my_rank );
         MPI_Abort( MPI_COMM_WORLD, RUNTIME_ERROR );
     }
+
+    gpu_cg_shm_last = use;
 
     return use;
 }

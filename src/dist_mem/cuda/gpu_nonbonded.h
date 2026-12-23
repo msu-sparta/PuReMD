@@ -25,6 +25,10 @@
 #include "../reax_types.h"
 
 
+void GPU_Compute_NonBonded_Forces_VdW( reax_system const * const,
+        control_params const * const, simulation_data * const, storage * const,
+        reax_list **, output_controls const * const );
+
 void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const,
         control_params const * const, simulation_data * const, storage * const,
         reax_list **, output_controls const * const );

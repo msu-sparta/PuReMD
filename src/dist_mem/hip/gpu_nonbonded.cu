@@ -619,6 +619,10 @@ GPU_GLOBAL void k_vdW_coulomb_energy_pack_opt( vdw_atom const * const pk,
  * left idle on candidates of the skin, and (3) at most 80 registers per thread
  * (launch bounds 256 threads, 3 blocks per SM) for higher occupancy.
  * Block size at most WARP_SIZE * VDWF_MAX_WARPS. */
+/* MODE 0: van der Waals and Coulomb terms of a pair; 1: van der Waals only; 2: Coulomb only
+ * (version 3.9: on several GPUs the van der Waals part runs while the charges are solved,
+ * see GPU_Compute_NonBonded_Forces_VdW) */
+template <int MODE>
 __device__ __forceinline__ static void vdwf_pair( vdw_atom const * const pk, vdw_pp const * const pp,
         int j, real r_ij, rvec x_i, real q_i, int orig_i, int type_i, int num_atom_types,
         int vdw_type, real p_vdW1, real p_vdW1i,
@@ -627,7 +631,7 @@ __device__ __forceinline__ static void vdwf_pair( vdw_atom const * const pk, vdw
 {
     rvec dv, temp;
     real tap, dtap, inv_r, self_coef, exp1, exp2, e_base, de_base, e_core, de_core;
-    real CEvd, CEclmb, d1, d3, qq, e_clb, de_clb;
+    real CEvd = 0.0, CEclmb = 0.0, d1, d3, qq, e_clb, de_clb;
 
     dv[0] = pk[j].x[0] - x_i[0];
     dv[1] = pk[j].x[1] - x_i[1];
@@ -651,41 +655,51 @@ __device__ __forceinline__ static void vdwf_pair( vdw_atom const * const pk, vdw
     dtap = dtap * r_ij + dtap_coef[1];
     dtap = dtap * r_ij + dtap_coef[0];
 
-    if ( vdw_type == 1 || vdw_type == 3 ) {
-        const real powr = exp( p_vdW1 * log( r_ij ) );
-        const real sum = powr + P.powgi;
-        const real fn13 = exp( p_vdW1i * log( sum ) );
-        exp2 = exp( P.ha - P.hb * fn13 );
-        exp1 = exp2 * exp2;
-        e_base = P.D * (exp1 - 2.0 * exp2);
-        de_base = P.dar * (exp2 - exp1) * ((powr * inv_r) * (fn13 / sum));
-    } else {
-        exp2 = exp( P.ha - P.hb * r_ij );
-        exp1 = exp2 * exp2;
-        e_base = P.D * (exp1 - 2.0 * exp2);
-        de_base = P.dar * (exp2 - exp1);
+    if ( MODE != 2 ) {
+        if ( vdw_type == 1 || vdw_type == 3 ) {
+            const real powr = exp( p_vdW1 * log( r_ij ) );
+            const real sum = powr + P.powgi;
+            const real fn13 = exp( p_vdW1i * log( sum ) );
+            exp2 = exp( P.ha - P.hb * fn13 );
+            exp1 = exp2 * exp2;
+            e_base = P.D * (exp1 - 2.0 * exp2);
+            de_base = P.dar * (exp2 - exp1) * ((powr * inv_r) * (fn13 / sum));
+        } else {
+            exp2 = exp( P.ha - P.hb * r_ij );
+            exp1 = exp2 * exp2;
+            e_base = P.D * (exp1 - 2.0 * exp2);
+            de_base = P.dar * (exp2 - exp1);
+        }
+
+        if ( vdw_type == 2 || vdw_type == 3 ) {
+            e_core = P.ecore * exp( P.acore - P.acr * r_ij );
+            de_core = -P.acr * e_core;
+        } else {
+            e_core = 0.0;
+            de_core = 0.0;
+        }
+
+        *e_vdW_ += self_coef * ((e_base + e_core) * tap);
+        CEvd = self_coef * ( (de_base + de_core) * tap + (e_base + e_core) * dtap );
     }
 
-    if ( vdw_type == 2 || vdw_type == 3 ) {
-        e_core = P.ecore * exp( P.acore - P.acr * r_ij );
-        de_core = -P.acr * e_core;
-    } else {
-        e_core = 0.0;
-        de_core = 0.0;
+    if ( MODE != 1 ) {
+        d1 = r_ij * r_ij * r_ij + P.gam;
+        d3 = rcbrt( d1 );
+        qq = C_ELE * (q_i * pk[j].q);
+        e_clb = qq * d3;
+        *e_ele_ += self_coef * (e_clb * tap);
+        de_clb = -qq * (r_ij * r_ij) * SQR( SQR( d3 ) );
+        CEclmb = self_coef * (de_clb * tap + e_clb * dtap);
     }
 
-    *e_vdW_ += self_coef * ((e_base + e_core) * tap);
-    CEvd = self_coef * ( (de_base + de_core) * tap + (e_base + e_core) * dtap );
-
-    d1 = r_ij * r_ij * r_ij + P.gam;
-    d3 = rcbrt( d1 );
-    qq = C_ELE * (q_i * pk[j].q);
-    e_clb = qq * d3;
-    *e_ele_ += self_coef * (e_clb * tap);
-    de_clb = -qq * (r_ij * r_ij) * SQR( SQR( d3 ) );
-    CEclmb = self_coef * (de_clb * tap + e_clb * dtap);
-
-    rvec_Scale( temp, -(CEvd + CEclmb) * inv_r, dv );
+    if ( MODE == 0 ) {
+        rvec_Scale( temp, -(CEvd + CEclmb) * inv_r, dv );
+    } else if ( MODE == 1 ) {
+        rvec_Scale( temp, -CEvd * inv_r, dv );
+    } else {
+        rvec_Scale( temp, -CEclmb * inv_r, dv );
+    }
     rvec_Add( f_i, temp );
     if ( f_soa > 0 ) {
         /* one array per component, see GPU_NB_F_SOA */
@@ -704,6 +718,7 @@ __device__ __forceinline__ static void vdwf_pair( vdw_atom const * const pk, vdw
 #ifndef LB_NB
 #define LB_NB (3)
 #endif
+template <int MODE>
 GPU_GLOBAL void __launch_bounds__(256, LB_NB) k_vdW_coulomb_energy_pack_fast( vdw_atom const * const pk,
         vdw_pp const * const pp, real const * const gp_l, int vdw_type,
         real cutoff, double const * const tap_coef, double const * const dtap_coef, rvec * const f,
@@ -740,7 +755,8 @@ GPU_GLOBAL void __launch_bounds__(256, LB_NB) k_vdW_coulomb_energy_pack_fast( vd
     end_i = cand_end[i];
     orig_i = pk[i].orig_id;
     const int type_i = pk[i].type;
-    const real q_i = pk[i].q;
+    /* MODE 1 does not read the charges: they may be packed meanwhile on stream 5 */
+    const real q_i = (MODE != 1) ? pk[i].q : 0.0;
     x_i[0] = pk[i].x[0];
     x_i[1] = pk[i].x[1];
     x_i[2] = pk[i].x[2];
@@ -767,7 +783,7 @@ GPU_GLOBAL void __launch_bounds__(256, LB_NB) k_vdW_coulomb_energy_pack_fast( vd
         __syncwarp( );
 
         if ( qn >= WARP_SIZE ) {
-            vdwf_pair( pk, pp, q_j[wb][lane_id], q_r[wb][lane_id], x_i, q_i, orig_i, type_i,
+            vdwf_pair<MODE>( pk, pp, q_j[wb][lane_id], q_r[wb][lane_id], x_i, q_i, orig_i, type_i,
                     num_atom_types, vdw_type, p_vdW1, p_vdW1i, tap_coef, dtap_coef,
                     f, f_soa, f_i, &e_vdW_, &e_ele_ );
             __syncwarp( );
@@ -781,14 +797,18 @@ GPU_GLOBAL void __launch_bounds__(256, LB_NB) k_vdW_coulomb_energy_pack_fast( vd
     }
 
     if ( lane_id < qn ) {
-        vdwf_pair( pk, pp, q_j[wb][lane_id], q_r[wb][lane_id], x_i, q_i, orig_i, type_i,
+        vdwf_pair<MODE>( pk, pp, q_j[wb][lane_id], q_r[wb][lane_id], x_i, q_i, orig_i, type_i,
                 num_atom_types, vdw_type, p_vdW1, p_vdW1i, tap_coef, dtap_coef,
                 f, f_soa, f_i, &e_vdW_, &e_ele_ );
     }
 
     if ( upd ) {
-        e_vdW_ = hipcub::WarpReduce<double>(temp_storage[wb]).Sum(e_vdW_);
-        e_ele_ = hipcub::WarpReduce<double>(temp_storage[wb]).Sum(e_ele_);
+        if ( MODE != 2 ) {
+            e_vdW_ = hipcub::WarpReduce<double>(temp_storage[wb]).Sum(e_vdW_);
+        }
+        if ( MODE != 1 ) {
+            e_ele_ = hipcub::WarpReduce<double>(temp_storage[wb]).Sum(e_ele_);
+        }
     }
     f_i[0] = hipcub::WarpReduce<double>(temp_storage[wb]).Sum(f_i[0]);
     f_i[1] = hipcub::WarpReduce<double>(temp_storage[wb]).Sum(f_i[1]);
@@ -805,8 +825,12 @@ GPU_GLOBAL void __launch_bounds__(256, LB_NB) k_vdW_coulomb_energy_pack_fast( vd
             atomic_rvecAdd( f[i], f_i );
         }
         if ( upd ) {
-            e_vdW_g[i] = e_vdW_;
-            e_ele_g[i] = e_ele_;
+            if ( MODE != 2 ) {
+                e_vdW_g[i] = e_vdW_;
+            }
+            if ( MODE != 1 ) {
+                e_ele_g[i] = e_ele_;
+            }
         }
     }
 }
@@ -839,6 +863,218 @@ static void GPU_Compute_Polarization_Energy( reax_system const * const system,
 }
 
 
+/* version 3.9: the van der Waals part of the nonbonded forces on stream 4 while the
+ * charges are solved on stream 5 (it does not depend on the charges), so that the
+ * GPU computes while the host-driven solver waits for halo exchanges and sums over
+ * ranks; the Coulomb part follows after the solve. The pairs are visited twice, so
+ * the split pays only where the GPU waits: -1 (default) with several ranks and the
+ * host-driven solver (A100: 0.3 to 2.4 % faster on 4 GPUs; with the solver queued on
+ * the device, MI300A, 3 to 5 % slower, so not there), 0: never, 1: always */
+#ifndef NB_SPLIT
+  #define NB_SPLIT (-1)
+#endif
+extern int gpu_cg_shm_last;
+static int nb_split_pass = FALSE;
+static int const *nb_split_cand = NULL, *nb_split_cand_end = NULL;
+static hipEvent_t nb_prep_ev, nb_vdw_ev;
+static int nb_ev_ok = FALSE;
+
+
+/* TRUE if the fast kernel computes the pairs */
+static int NB_Fast( control_params const * const control )
+{
+    return (control->vdw_cand > 0 && control->nonb_single <= 0
+            && control->gpu_block_size <= WARP_SIZE * VDWF_MAX_WARPS
+            && control->gpu_block_size % WARP_SIZE == 0) ? TRUE : FALSE;
+}
+
+
+/* Lists and tables of the nonbonded kernels with vdw_cand > 0, on stream s: half list
+ * of the candidate pairs after a new neighbor list, compact atom records, pairs within
+ * the tight skin, pair parameters.
+ *
+ * split: TRUE when the van der Waals part runs before the charges are known
+ * (GPU_Compute_NonBonded_Forces_VdW); the charges are then packed later, on stream 5 */
+static void NB_Prepare( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        reax_list **lists, int split, hipStream_t s,
+        int const ** const cand_out, int const ** const cand_end_out )
+{
+    if ( d_vdw_powgi == NULL ) {
+        const int nt2 = system->reax_param.num_atom_types * system->reax_param.num_atom_types;
+        real * const h_powgi = (real *) malloc( sizeof(real) * nt2 );
+
+        for ( int tt = 0; tt < nt2; ++tt ) {
+            h_powgi[tt] = pow( 1.0 / system->reax_param.tbp[tt].gamma_w,
+                    system->reax_param.gp.l[28] );
+        }
+        sHipMalloc( (void **) &d_vdw_powgi, sizeof(real) * nt2, __FILE__, __LINE__ );
+        hipMemcpy( d_vdw_powgi, h_powgi, sizeof(real) * nt2, hipMemcpyHostToDevice );
+        hipCheckError( );
+        free( h_powgi );
+    }
+
+    int vdw_outer_rebuilt = FALSE;
+
+    if ( IS_RENBR_STEP( control, data ) == TRUE || d_vdw_cand == NULL ) {
+        vdw_outer_rebuilt = TRUE;
+        /* new neighbor list: collect the half list of pairs again */
+        sHipCheckMalloc( (void **) &d_vdw_cand, &vdw_cand_size,
+                sizeof(int) * Far_Local_Cap_NB( lists[FAR_NBRS] ), __FILE__, __LINE__ );
+        sHipCheckMalloc( (void **) &d_vdw_cand_end, &vdw_cand_end_size,
+                sizeof(int) * system->total_cap, __FILE__, __LINE__ );
+
+        k_build_vdw_cand <<< control->blocks_warp_n, control->gpu_block_size,
+                         0, s >>>
+            ( system->d_my_atoms, *(lists[FAR_NBRS]), system->n,
+              d_vdw_cand, d_vdw_cand_end );
+        hipCheckError( );
+
+        k_vdw_cand_to_j <<< control->blocks_warp_n, control->gpu_block_size,
+                        0, s >>>
+            ( *(lists[FAR_NBRS]), system->n, d_vdw_cand, d_vdw_cand_end );
+        hipCheckError( );
+    }
+
+    /* compact atom records (step 48) */
+    sHipCheckMalloc( (void **) &d_vdw_pack, &vdw_pack_size,
+            sizeof(vdw_atom) * system->total_cap, __FILE__, __LINE__ );
+
+    if ( gpu_vdw_pack_gen != vdw_pack_gen_seen ) {
+        /* positions, types and ids were packed for the charge matrix
+         * build of this step: only the charges are new */
+        vdw_pack_gen_seen = gpu_vdw_pack_gen;
+        if ( split == FALSE ) {
+            k_vdw_pack_q <<< (system->N + control->gpu_block_size - 1) / control->gpu_block_size,
+                         control->gpu_block_size, 0, s >>>
+                ( system->d_my_atoms, d_vdw_pack, system->N );
+        }
+    } else {
+        k_vdw_pack_atoms <<< (system->N + control->gpu_block_size - 1) / control->gpu_block_size,
+                         control->gpu_block_size, 0, s >>>
+            ( system->d_my_atoms, d_vdw_pack, system->N );
+    }
+    hipCheckError( );
+
+    int const *nb_cand = d_vdw_cand;
+    int const *nb_cand_end = d_vdw_cand_end;
+
+    if ( gpu_bond_cand_tight_skin > 0.0 ) {
+        if ( vdw_outer_rebuilt == TRUE || d_vdw_tight == NULL
+                || vdw_tight_gen_seen != gpu_bond_cand_gen ) {
+            sHipCheckMalloc( (void **) &d_vdw_tight, &vdw_tight_size,
+                    sizeof(int) * Far_Local_Cap_NB( lists[FAR_NBRS] ), __FILE__, __LINE__ );
+            sHipCheckMalloc( (void **) &d_vdw_tight_end, &vdw_tight_end_size,
+                    sizeof(int) * system->total_cap, __FILE__, __LINE__ );
+
+            k_build_vdw_tight <<< control->blocks_warp_n, control->gpu_block_size,
+                              0, s >>>
+                ( d_vdw_pack, *(lists[FAR_NBRS]), system->n,
+                  d_vdw_cand, d_vdw_cand_end, d_vdw_tight, d_vdw_tight_end,
+                  SQR( control->nonb_cut + gpu_bond_cand_tight_skin ) );
+            hipCheckError( );
+            vdw_tight_gen_seen = gpu_bond_cand_gen;
+        }
+
+        nb_cand = d_vdw_tight;
+        nb_cand_end = d_vdw_tight_end;
+    }
+
+    if ( d_vdw_pp == NULL ) {
+        const int nt2 = system->reax_param.num_atom_types * system->reax_param.num_atom_types;
+        vdw_pp * const h_pp = (vdw_pp *) malloc( sizeof(vdw_pp) * nt2 );
+
+        for ( int tt = 0; tt < nt2; ++tt ) {
+            two_body_parameters const * const t = &system->reax_param.tbp[tt];
+            h_pp[tt].ha = 0.5 * t->alpha;
+            h_pp[tt].hb = 0.5 * t->alpha / t->r_vdW;
+            h_pp[tt].dar = t->D * t->alpha / t->r_vdW;
+            h_pp[tt].D = t->D;
+            h_pp[tt].gam = t->gamma;
+            h_pp[tt].ecore = t->ecore;
+            h_pp[tt].acore = t->acore;
+            h_pp[tt].acr = t->acore / t->rcore;
+            h_pp[tt].powgi = pow( 1.0 / t->gamma_w, system->reax_param.gp.l[28] );
+            h_pp[tt].pad = 0.0;
+        }
+        sHipMalloc( (void **) &d_vdw_pp, sizeof(vdw_pp) * nt2, __FILE__, __LINE__ );
+        hipMemcpy( d_vdw_pp, h_pp, sizeof(vdw_pp) * nt2, hipMemcpyHostToDevice );
+        hipCheckError( );
+        free( h_pp );
+    }
+
+    *cand_out = nb_cand;
+    *cand_end_out = nb_cand_end;
+}
+
+
+/* Version 3.9: the van der Waals part of the nonbonded forces and energy, on
+ * stream 4, before the charges are solved. Only with several ranks (NB_SPLIT)
+ * and the fast kernel; otherwise GPU_Compute_NonBonded_Forces_Part2 computes
+ * both parts after the solve, as before.
+ *
+ * Stream 4 starts after the bond orders (stream 0): the force accumulators were
+ * reset on stream 1 before them and the atom records were packed on stream 0.
+ * It has the lowest priority, so the blocks of the solver on stream 5 go first. */
+void GPU_Compute_NonBonded_Forces_VdW( reax_system const * const system,
+        control_params const * const control, simulation_data * const data,
+        storage * const workspace, reax_list **lists,
+        output_controls const * const out_control )
+{
+    int update_energy;
+    real *spad;
+    hipStream_t const s = control->gpu_streams[4];
+
+    nb_split_pass = FALSE;
+
+    if ( NB_Fast( control ) == FALSE || NB_SPLIT == 0
+            || (NB_SPLIT < 0 && (control->nprocs <= 1 || gpu_cg_shm_last == TRUE)) ) {
+        return;
+    }
+
+    if ( nb_ev_ok == FALSE ) {
+        hipEventCreateWithFlags( &nb_prep_ev, hipEventDisableTiming );
+        hipEventCreateWithFlags( &nb_vdw_ev, hipEventDisableTiming );
+        hipCheckError( );
+        nb_ev_ok = TRUE;
+    }
+
+    update_energy = IS_ENERGY_STEP( out_control, data );
+
+    hipStreamWaitEvent( s, control->gpu_stream_events[SE_BOND_ORDER_DONE], 0 );
+
+    NB_Prepare( system, control, data, lists, TRUE, s,
+            &nb_split_cand, &nb_split_cand_end );
+    hipEventRecord( nb_prep_ev, s );
+
+    sHipCheckMalloc( &workspace->d_workspace->scratch[4],
+            &workspace->d_workspace->scratch_size[4],
+            sizeof(real) * system->n, __FILE__, __LINE__ );
+    spad = (real *) workspace->d_workspace->scratch[4];
+
+    gpu_f_vdw_clmb_soa = (GPU_NB_F_SOA) ? system->N : 0;
+    k_vdW_coulomb_energy_pack_fast<1> <<< control->blocks_warp_n, control->gpu_block_size,
+                                     sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                                     s >>>
+        ( d_vdw_pack, d_vdw_pp, system->reax_param.gp.d_l,
+          system->reax_param.gp.vdw_type, control->nonb_cut,
+          workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
+          workspace->d_workspace->f_vdw_clmb,
+          *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types,
+          spad, NULL, nb_split_cand, nb_split_cand_end, update_energy, gpu_f_vdw_clmb_soa );
+    hipCheckError( );
+
+    if ( update_energy == TRUE ) {
+        GPU_Reduction_Sum( spad, &data->d_my_en[E_VDW], system->n, 4, s );
+    }
+
+    /* stream 0 waits for stream 4 before the total forces (GPU_Join_Streams) */
+    hipEventRecord( nb_vdw_ev, s );
+
+    nb_split_pass = TRUE;
+}
+
+
 void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
         control_params const * const control, simulation_data * const data,
         storage * const workspace, reax_list **lists,
@@ -853,7 +1089,6 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
 #endif
 
     update_energy = IS_ENERGY_STEP( out_control, data );
-    gpu_f_vdw_clmb_soa = 0;
 
     s = sizeof(real) * 2 * system->n;
     sHipCheckMalloc( &workspace->d_workspace->scratch[5],
@@ -861,138 +1096,64 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
             s, __FILE__, __LINE__ );
     spad = (real *) workspace->d_workspace->scratch[5];
 
-    if ( control->vdw_cand > 0 ) {
-        if ( d_vdw_powgi == NULL ) {
-            const int nt2 = system->reax_param.num_atom_types * system->reax_param.num_atom_types;
-            real * const h_powgi = (real *) malloc( sizeof(real) * nt2 );
+    if ( nb_split_pass == TRUE ) {
+        /* Coulomb part: the van der Waals part was launched on stream 4 before
+         * the charges were solved; the lists of stream 4 must be complete */
+        hipStreamWaitEvent( control->gpu_streams[5], nb_prep_ev, 0 );
 
-            for ( int tt = 0; tt < nt2; ++tt ) {
-                h_powgi[tt] = pow( 1.0 / system->reax_param.tbp[tt].gamma_w,
-                        system->reax_param.gp.l[28] );
-            }
-            sHipMalloc( (void **) &d_vdw_powgi, sizeof(real) * nt2, __FILE__, __LINE__ );
-            hipMemcpy( d_vdw_powgi, h_powgi, sizeof(real) * nt2, hipMemcpyHostToDevice );
-            hipCheckError( );
-            free( h_powgi );
-        }
+        k_vdw_pack_q <<< (system->N + control->gpu_block_size - 1) / control->gpu_block_size,
+                     control->gpu_block_size, 0, control->gpu_streams[5] >>>
+            ( system->d_my_atoms, d_vdw_pack, system->N );
+        hipCheckError( );
 
-        int vdw_outer_rebuilt = FALSE;
+        k_vdW_coulomb_energy_pack_fast<2> <<< control->blocks_warp_n, control->gpu_block_size,
+                                         sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                                         control->gpu_streams[5] >>>
+            ( d_vdw_pack, d_vdw_pp, system->reax_param.gp.d_l,
+              system->reax_param.gp.vdw_type, control->nonb_cut,
+              workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
+              workspace->d_workspace->f_vdw_clmb,
+              *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types,
+              NULL, &spad[system->n],
+              nb_split_cand, nb_split_cand_end, update_energy, gpu_f_vdw_clmb_soa );
+    } else if ( control->vdw_cand > 0 ) {
+        int const *nb_cand, *nb_cand_end;
 
-        if ( IS_RENBR_STEP( control, data ) == TRUE || d_vdw_cand == NULL ) {
-            vdw_outer_rebuilt = TRUE;
-            /* new neighbor list: collect the half list of pairs again */
-            sHipCheckMalloc( (void **) &d_vdw_cand, &vdw_cand_size,
-                    sizeof(int) * Far_Local_Cap_NB( lists[FAR_NBRS] ), __FILE__, __LINE__ );
-            sHipCheckMalloc( (void **) &d_vdw_cand_end, &vdw_cand_end_size,
-                    sizeof(int) * system->total_cap, __FILE__, __LINE__ );
+        gpu_f_vdw_clmb_soa = 0;
+        /* the force accumulators were reset on stream 1 before the bond orders */
+        hipStreamWaitEvent( control->gpu_streams[5],
+                control->gpu_stream_events[SE_BOND_ORDER_DONE], 0 );
 
-            k_build_vdw_cand <<< control->blocks_warp_n, control->gpu_block_size,
-                             0, control->gpu_streams[5] >>>
-                ( system->d_my_atoms, *(lists[FAR_NBRS]), system->n,
-                  d_vdw_cand, d_vdw_cand_end );
-            hipCheckError( );
+        NB_Prepare( system, control, data, lists, FALSE, control->gpu_streams[5],
+                &nb_cand, &nb_cand_end );
 
-            k_vdw_cand_to_j <<< control->blocks_warp_n, control->gpu_block_size,
-                            0, control->gpu_streams[5] >>>
-                ( *(lists[FAR_NBRS]), system->n, d_vdw_cand, d_vdw_cand_end );
-            hipCheckError( );
-        }
-
-        /* compact atom records (step 48) */
-        {
-            sHipCheckMalloc( (void **) &d_vdw_pack, &vdw_pack_size,
-                    sizeof(vdw_atom) * system->total_cap, __FILE__, __LINE__ );
-
-            if ( gpu_vdw_pack_gen != vdw_pack_gen_seen ) {
-                /* positions, types and ids were packed for the charge matrix
-                 * build of this step: only the charges are new */
-                vdw_pack_gen_seen = gpu_vdw_pack_gen;
-                k_vdw_pack_q <<< (system->N + control->gpu_block_size - 1) / control->gpu_block_size,
-                             control->gpu_block_size, 0, control->gpu_streams[5] >>>
-                    ( system->d_my_atoms, d_vdw_pack, system->N );
-            } else {
-                k_vdw_pack_atoms <<< (system->N + control->gpu_block_size - 1) / control->gpu_block_size,
-                                 control->gpu_block_size, 0, control->gpu_streams[5] >>>
-                    ( system->d_my_atoms, d_vdw_pack, system->N );
-            }
-            hipCheckError( );
-
-            int const *nb_cand = d_vdw_cand;
-            int const *nb_cand_end = d_vdw_cand_end;
-
-            if ( gpu_bond_cand_tight_skin > 0.0 ) {
-                if ( vdw_outer_rebuilt == TRUE || d_vdw_tight == NULL
-                        || vdw_tight_gen_seen != gpu_bond_cand_gen ) {
-                    sHipCheckMalloc( (void **) &d_vdw_tight, &vdw_tight_size,
-                            sizeof(int) * Far_Local_Cap_NB( lists[FAR_NBRS] ), __FILE__, __LINE__ );
-                    sHipCheckMalloc( (void **) &d_vdw_tight_end, &vdw_tight_end_size,
-                            sizeof(int) * system->total_cap, __FILE__, __LINE__ );
-
-                    k_build_vdw_tight <<< control->blocks_warp_n, control->gpu_block_size,
-                                      0, control->gpu_streams[5] >>>
-                        ( d_vdw_pack, *(lists[FAR_NBRS]), system->n,
-                          d_vdw_cand, d_vdw_cand_end, d_vdw_tight, d_vdw_tight_end,
-                          SQR( control->nonb_cut + gpu_bond_cand_tight_skin ) );
-                    hipCheckError( );
-                    vdw_tight_gen_seen = gpu_bond_cand_gen;
-                }
-
-                nb_cand = d_vdw_tight;
-                nb_cand_end = d_vdw_tight_end;
-            }
-
-            if ( d_vdw_pp == NULL ) {
-                const int nt2 = system->reax_param.num_atom_types * system->reax_param.num_atom_types;
-                vdw_pp * const h_pp = (vdw_pp *) malloc( sizeof(vdw_pp) * nt2 );
-
-                for ( int tt = 0; tt < nt2; ++tt ) {
-                    two_body_parameters const * const t = &system->reax_param.tbp[tt];
-                    h_pp[tt].ha = 0.5 * t->alpha;
-                    h_pp[tt].hb = 0.5 * t->alpha / t->r_vdW;
-                    h_pp[tt].dar = t->D * t->alpha / t->r_vdW;
-                    h_pp[tt].D = t->D;
-                    h_pp[tt].gam = t->gamma;
-                    h_pp[tt].ecore = t->ecore;
-                    h_pp[tt].acore = t->acore;
-                    h_pp[tt].acr = t->acore / t->rcore;
-                    h_pp[tt].powgi = pow( 1.0 / t->gamma_w, system->reax_param.gp.l[28] );
-                    h_pp[tt].pad = 0.0;
-                }
-                sHipMalloc( (void **) &d_vdw_pp, sizeof(vdw_pp) * nt2, __FILE__, __LINE__ );
-                hipMemcpy( d_vdw_pp, h_pp, sizeof(vdw_pp) * nt2, hipMemcpyHostToDevice );
-                hipCheckError( );
-                free( h_pp );
-            }
-
-            if ( control->nonb_single <= 0
-                    && control->gpu_block_size <= WARP_SIZE * VDWF_MAX_WARPS
-                    && control->gpu_block_size % WARP_SIZE == 0 ) {
-                gpu_f_vdw_clmb_soa = (GPU_NB_F_SOA) ? system->N : 0;
-                k_vdW_coulomb_energy_pack_fast <<< control->blocks_warp_n, control->gpu_block_size,
-                                              sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                              control->gpu_streams[5] >>>
-                    ( d_vdw_pack, d_vdw_pp, system->reax_param.gp.d_l,
-                      system->reax_param.gp.vdw_type, control->nonb_cut,
-                      workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
-                      workspace->d_workspace->f_vdw_clmb,
-                      *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types,
-                      spad, &spad[system->n]
-                      , nb_cand, nb_cand_end, update_energy, gpu_f_vdw_clmb_soa );
-            } else {
-                /* single precision pair math, or blocks too large for the fast kernel */
-                k_vdW_coulomb_energy_pack_opt <<< control->blocks_warp_n, control->gpu_block_size,
-                                              sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
-                                              control->gpu_streams[5] >>>
-                    ( d_vdw_pack, system->reax_param.d_tbp, system->reax_param.gp.d_l,
-                      system->reax_param.gp.vdw_type, control->nonb_cut,
-                      workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
-                      workspace->d_workspace->f_vdw_clmb,
-                      *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types, 
-                      spad, &spad[system->n]
-                      , nb_cand, nb_cand_end, d_vdw_powgi, control->nonb_single, update_energy );
-            }
+        if ( NB_Fast( control ) == TRUE ) {
+            gpu_f_vdw_clmb_soa = (GPU_NB_F_SOA) ? system->N : 0;
+            k_vdW_coulomb_energy_pack_fast<0> <<< control->blocks_warp_n, control->gpu_block_size,
+                                             sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                                             control->gpu_streams[5] >>>
+                ( d_vdw_pack, d_vdw_pp, system->reax_param.gp.d_l,
+                  system->reax_param.gp.vdw_type, control->nonb_cut,
+                  workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
+                  workspace->d_workspace->f_vdw_clmb,
+                  *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types,
+                  spad, &spad[system->n],
+                  nb_cand, nb_cand_end, update_energy, gpu_f_vdw_clmb_soa );
+        } else {
+            /* single precision pair math, or blocks too large for the fast kernel */
+            k_vdW_coulomb_energy_pack_opt <<< control->blocks_warp_n, control->gpu_block_size,
+                                          sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
+                                          control->gpu_streams[5] >>>
+                ( d_vdw_pack, system->reax_param.d_tbp, system->reax_param.gp.d_l,
+                  system->reax_param.gp.vdw_type, control->nonb_cut,
+                  workspace->d_workspace->tap_coef, workspace->d_workspace->dtap_coef,
+                  workspace->d_workspace->f_vdw_clmb,
+                  *(lists[FAR_NBRS]), system->n, system->reax_param.num_atom_types, 
+                  spad, &spad[system->n]
+                  , nb_cand, nb_cand_end, d_vdw_powgi, control->nonb_single, update_energy );
         }
     } else {
+        gpu_f_vdw_clmb_soa = 0;
         k_vdW_coulomb_energy_full_opt <<< control->blocks_warp_n, control->gpu_block_size,
                                       sizeof(hipcub::WarpReduce<double>::TempStorage) * (control->gpu_block_size / WARP_SIZE),
                                       control->gpu_streams[5] >>>
@@ -1018,9 +1179,11 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
     }
 
     if ( update_energy == TRUE ) {
-        /* reduction for vdw */
-        GPU_Reduction_Sum( spad, &data->d_my_en[E_VDW], system->n, 5,
-                control->gpu_streams[5] );
+        /* reduction for vdw (on stream 4 when split) */
+        if ( nb_split_pass == FALSE ) {
+            GPU_Reduction_Sum( spad, &data->d_my_en[E_VDW], system->n, 5,
+                    control->gpu_streams[5] );
+        }
 
         /* reduction for ele */
         GPU_Reduction_Sum(
@@ -1035,4 +1198,6 @@ void GPU_Compute_NonBonded_Forces_Part2( reax_system const * const system,
 #if defined(LOG_PERFORMANCE)
     hipEventRecord( control->gpu_time_events[TE_COULOMB_STOP], control->gpu_streams[5] );
 #endif
+
+    nb_split_pass = FALSE;
 }
