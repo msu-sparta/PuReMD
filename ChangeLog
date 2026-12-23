@@ -216,8 +216,8 @@
   ReaxFF at 1e-6. At the default 3e-7 the charge solver adds a drift of its own; 1e-10 and
   1e-12 gave no further gain.
 - reaxff_smooth 2: also the lone pair, SBO2 and torsion functions of Furman and Wales
-  (2020). They change the potential of force fields fitted to canonical ReaxFF (PETN: +4
-  kcal/mol per atom); a warning is printed at the start.
+  (2020). They change the potential of force fields fitted to canonical ReaxFF (PETN crystal
+  of data/benchmarks with ffield.budzien: +4 kcal/mol per atom); a warning is printed at the start.
 - Options 1 and 2 use the exact derivative of the over/under-coordination energy near atoms
   heavier than 21 amu (Si, P); canonical ReaxFF uses a lone pair derivative there that its
   energy does not contain.
