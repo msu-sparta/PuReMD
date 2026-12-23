@@ -116,7 +116,8 @@ mpirun -np 4 ../../../bin/puremd-mpi-cuda water_78480.res ffield.water water_784
 
 The input files of the benchmark systems (300 to 340,800 atoms) are in
 `data/benchmarks`. Four of them, with 56,800 to 96,512 atoms, come with a restart
-file at 300 K and a control file that is ready to run; see
+file at 300 K and a control file that is ready to run, and `data/benchmarks/aln` is an
+eReaxFF test input (AlN slab with explicit electrons); see
 [data/benchmarks/README.md](data/benchmarks/README.md).
 
 # Documentation
@@ -140,7 +141,7 @@ changes within it. The last commit of each step has a tag.
 
 | Version | Content |
 | --- | --- |
-| 3.8 | eReaxFF (explicit electrons and holes) in the shared-memory and GPU programs, with fixed charges and ACKS2 charge groups (`MOLCHARGE`); fast ACKS2 solver for electrons (AlN slab with 73,728 particles on one A100: 70 -> 21 ms per step); fix of the binning of ghost atoms on a subdomain face (ZnO stopped at the start); intact periodic PETN benchmark; removal of unused code paths and test modes; manual with the advanced options in an appendix |
+| 3.8 | eReaxFF (explicit electrons and holes) in the shared-memory and GPU programs, with fixed charges and ACKS2 charge groups (`MOLCHARGE`); fast ACKS2 solver for electrons (AlN slab with 73,728 particles on one A100: 70 -> 21 ms per step); fix of the binning of ghost atoms on a subdomain face (ZnO stopped at the start); intact periodic PETN benchmark; removal of unused code paths and test modes; manual with the advanced options in an appendix; van der Waals forces computed during the charge solve on several A100 GPUs (3.8.7); eReaxFF test input with an AlN slab (`data/benchmarks/aln`) |
 | 3.7 | ACKS2 charge model on GPUs; new ACKS2 solver for GPUs and CPUs, conjugate gradient with the potentials eliminated (`cm_solver_type 2`; water with 78,480 atoms on one A100: 13.7 ms per step against 68.9 with GMRES and 8.9 with QEq); the Jacobi preconditioner of ACKS2 works again in the shared-memory code (about 28 times fewer GMRES iterations for water); `puremd-mpi` stops at the start with EE or ACKS2, which it does not implement |
 | 3.6 | Less GPU memory: the GPU neighbor lists store no image offsets and, with `dist_otf 1`, no distances; each rank opens a context on its own GPU only |
 | 3.5 | NPT on GPUs: Berendsen barostat with an orthogonal box, isotropic and per direction; fix of the kinetic part of the pressure (NPT results of `puremd-mpi` change) |
