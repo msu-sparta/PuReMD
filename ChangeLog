@@ -103,8 +103,9 @@
 - Fix (3.8.9): pressure and NPT of the shared-memory programs (puremd, puremd-openmp).
   All earlier versions computed a wrong pressure, so their NPT runs (ensemble_type 3 and
   4) and their .prs files are wrong; NVE and NVT runs are not affected (energies and
-  atom positions identical to 3.8.7). puremd-mpi and the GPU programs were correct since
-  3.5.3 (with eReaxFF since 3.8.2). What was wrong:
+  atom positions identical to 3.8.7). The pressure of puremd-mpi and the GPU programs is
+  correct since 3.5.3, with eReaxFF since 3.8.2 (for their neighbor lists in NPT see
+  3.8.12). What was wrong:
   - the virial of the bond order derivatives (signs and reference points of the
     positions; for one water molecule Pxx was 516 atm instead of -60), the virial of the
     hydrogen bonds for list entries stored in the opposite direction, the sign of the
@@ -152,6 +153,35 @@
     product of the charge solver, so charges, energies and forces were wrong when a box
     length is below the cutoff of 10 A (27 water molecules in a box of 8 A: Coulomb energy
     -3,215 instead of -2,963 kcal/mol). Larger boxes are not affected.
+- Fix (3.8.12): NPT runs of puremd-mpi and the GPU programs in which the box changes a lot.
+  Runs without NPT give the same results as before.
+  - Crash when the box shrinks strongly (for example a liquid that starts at a low
+    density): when a rank gets more atoms and periodic images than it has room for, the
+    arrays grow, but the numbers of bonds, hydrogen bonds, neighbors and matrix entries
+    that each new atom may have were not set. After the second such growth, puremd-mpi
+    wrote past the end of the bond list. The numbers are now set, and an entry without
+    room is counted but not written, which leads to a larger list. The bond list now also
+    grows when only the hydrogen bond list was too small, and the grid cells of
+    puremd-mpi grow in NPT runs. The GPU programs had the same error: such a run crashed,
+    did not end, or went on with wrong energies (water with 1,116 atoms at 1 GPa: up to
+    374 kcal/mol). Their new entries are now 0, which leads to a new estimate.
+  - Missing neighbors: when the box had changed but the number of grid cells had not, the
+    distances between most pairs of cells were not updated. The neighbor lists then
+    missed pairs near the cutoff, more of them the farther the box was from its size at
+    the last change of the number of cells. Error from the missing pairs in water with
+    6,540 atoms: below 1e-6 GPa when the box lengths have shrunk by 5 %; 0.03 GPa and 57
+    of 515,000 kcal/mol when they have shrunk by 12 %. The water benchmark (78,480 atoms)
+    at 5 GPa: up to 110 kcal/mol within 700 steps. NPT runs of all earlier versions of
+    puremd-mpi, and of the GPU programs since 3.5, have this error. The density of the
+    water benchmark at 300 K and 1 atm (0.893 g/cm3) does not change. An NPT step of this
+    benchmark takes 0.4 % (MI300A) to 0.9 % (A100) longer on one GPU than before.
+  - A target pressure far above the actual one (by more than p_mass / dt, in GPa) gave a
+    box of NaN in puremd-mpi; the box lengths now shrink by the limit of 1 % per step.
+  - puremd-mpi and the GPU programs stop with a message when the box length per rank is
+    shorter than the nonbonded cutoff, at the start and, in an NPT run, at the next build of
+    the neighbor lists; the energies of such a run were wrong without any warning. With
+    several ranks in a direction, a warning is printed when less than the full range of the
+    ghost atoms (cutoff and vlist_buffer) is left.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on

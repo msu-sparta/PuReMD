@@ -22,6 +22,7 @@
 #include "grid.h"
 
 #include "allocate.h"
+#include "box.h"
 #include "index_utils.h"
 #include "io_tools.h"
 #include "reset_tools.h"
@@ -126,29 +127,75 @@ static void Mark_Grid_Cells( reax_system * const system, grid * const g,
 }
 
 
-/* finds the closest point between two grid cells denoted by c1 and c2.
- * periodic boundary conditions are taken into consideration as well. */
-static void Find_Closest_Point( grid * const g, ivec c1, ivec c2,
-        rvec closest_point )
+/* finds for every grid cell the closest points of its neighbor cells (nbrs_cp).
+ * In each direction the closest point depends only on the positions of the two cells in
+ * this direction, so it is taken from a table: NPT runs call this function on every
+ * reneighboring step, and a cell has 125 neighbor cells. */
+static void Find_Closest_Points( grid * const g )
 {
-    int i, d;
+    int i, j, d, itr;
+    ivec ci, cj;
+    ivec *nbrs_x;
+    rvec *nbrs_cp;
+    real *points[3], *row[3];
 
-    for ( i = 0; i < 3; i++ )
+    /* points[d][i * ncells[d] + j]: closest point of cell j as seen from cell i */
+    for ( d = 0; d < 3; ++d )
     {
-        d = c2[i] - c1[i];
+        points[d] = smalloc( sizeof(real) * g->ncells[d] * g->ncells[d],
+                __FILE__, __LINE__ );
+        ivec_MakeZero( cj );
 
-        if ( d > 0 )
+        for ( i = 0; i < g->ncells[d]; ++i )
         {
-            closest_point[i] = g->cells[index_grid_3d_v(c2, g)].min[i];
+            for ( j = 0; j < g->ncells[d]; ++j )
+            {
+                cj[d] = j;
+
+                if ( j > i )
+                {
+                    points[d][i * g->ncells[d] + j] = g->cells[index_grid_3d_v(cj, g)].min[d];
+                }
+                else if ( j == i )
+                {
+                    points[d][i * g->ncells[d] + j] = NEG_INF - 1.0;
+                }
+                else
+                {
+                    points[d][i * g->ncells[d] + j] = g->cells[index_grid_3d_v(cj, g)].max[d];
+                }
+            }
         }
-        else if ( d == 0 )
+    }
+
+    for ( ci[0] = 0; ci[0] < g->ncells[0]; ci[0]++ )
+    {
+        for ( ci[1] = 0; ci[1] < g->ncells[1]; ci[1]++ )
         {
-            closest_point[i] = NEG_INF - 1.0;
+            for ( ci[2] = 0; ci[2] < g->ncells[2]; ci[2]++ )
+            {
+                for ( d = 0; d < 3; ++d )
+                {
+                    row[d] = &points[d][ci[d] * g->ncells[d]];
+                }
+                nbrs_x = &g->nbrs_x[index_grid_nbrs(ci[0], ci[1], ci[2], 0, g)];
+                nbrs_cp = &g->nbrs_cp[index_grid_nbrs(ci[0], ci[1], ci[2], 0, g)];
+
+                /* the number of neighbor cells differs between the cells: a corner cell
+                 * of the ghost region has the fewest */
+                for ( itr = 0; nbrs_x[itr][0] >= 0; ++itr )
+                {
+                    nbrs_cp[itr][0] = row[0][nbrs_x[itr][0]];
+                    nbrs_cp[itr][1] = row[1][nbrs_x[itr][1]];
+                    nbrs_cp[itr][2] = row[2][nbrs_x[itr][2]];
+                }
+            }
         }
-        else
-        {
-            closest_point[i] = g->cells[index_grid_3d_v(c2, g)].max[i];
-        }
+    }
+
+    for ( d = 0; d < 3; ++d )
+    {
+        sfree( points[d], __FILE__, __LINE__ );
     }
 }
 
@@ -184,10 +231,6 @@ static void Find_Neighbor_Grid_Cells( grid * const g, control_params * const con
                         for ( cj[2] = cmin[2]; cj[2] < cmax[2]; ++cj[2] )
                         {
                             ivec_Copy( g->nbrs_x[index_grid_nbrs(ci[0], ci[1], ci[2], top, g)], cj );
-
-                            Find_Closest_Point( g, ci, cj,
-                                    g->nbrs_cp[index_grid_nbrs(ci[0], ci[1], ci[2], top, g)] );
-
                             ++top;
                         }
                     }
@@ -195,6 +238,8 @@ static void Find_Neighbor_Grid_Cells( grid * const g, control_params * const con
             }
         }
     }
+
+    Find_Closest_Points( g );
 }
 
 
@@ -339,12 +384,15 @@ void Setup_New_Grid( reax_system * const system, control_params * const control,
 void Update_Grid( reax_system * const system, control_params * const control,
         MPI_Comm comm )
 {
-    int d, i, j, k, itr;
-    ivec ci, native_cells, ghost_span;
+    int d, i, j, k;
+    ivec native_cells, ghost_span;
     rvec cell_len, inv_len;
     grid * const g = &system->my_grid;
     simulation_box * const my_box = &system->my_box;
     simulation_box * const my_ext_box = &system->my_ext_box;
+
+    /* NPT: the box may have become too small for the ranks */
+    Check_Local_Box( system, control );
 
     /* compute number of grid cells and props in each direction */
     for ( d = 0; d < 3; ++d )
@@ -401,25 +449,7 @@ void Update_Grid( reax_system * const system, control_params * const control,
             }
         }
 
-        /* pick up a cell in the grid */
-        for ( ci[0] = 0; ci[0] < g->ncells[0]; ci[0]++ )
-        {
-            for ( ci[1] = 0; ci[1] < g->ncells[1]; ci[1]++ )
-            {
-                for ( ci[2] = 0; ci[2] < g->ncells[2]; ci[2]++ )
-                {
-                    itr = 0;
-                    //while( g->nbrs[itr] != NULL ) {
-                    while ( g->nbrs_x[itr][0] >= 0 )
-                    {
-                        Find_Closest_Point( g, ci,
-                                g->nbrs_x[index_grid_nbrs(ci[0], ci[1], ci[2], itr, g)],
-                                g->nbrs_cp[index_grid_nbrs(ci[0], ci[1], ci[2], itr, g)] );
-                        ++itr;
-                    }
-                }
-            }
-        }
+        Find_Closest_Points( g );
     }
     else
     {
@@ -487,6 +517,13 @@ void Bin_My_Atoms( reax_system * const system, storage * const workspace )
             }
 
             gc = &g->cells[index_grid_3d_v(c, g)];
+            if ( gc->top >= g->max_atoms )
+            {
+                /* more atoms than the cell has room for (all cells are made larger
+                 * before the next binning, see the check below) */
+                gc->atoms = srealloc( gc->atoms, sizeof(int) * (gc->top + 1),
+                        __FILE__, __LINE__ );
+            }
             gc->atoms[ gc->top++ ] = l;
 
 #if defined(DEBUG_FOCUS)

@@ -121,6 +121,33 @@ static void GPU_Reserve_List( reax_list * const list, int n, int max_intrs,
 }
 
 
+/* Give a device array of one count per atom (or per matrix row) room for n entries.
+ * The first n_old entries are kept, the new ones are 0.
+ *
+ * With the capacity 0, the lists that are set up from the row capacities before the
+ * next estimate have no room for the new atoms: their entries are counted but not
+ * written, and the reallocation check of the kernels requests a new estimate. Without
+ * the 0, the capacities were undefined, and the entries could be written past the
+ * end of the list. */
+static void GPU_Reallocate_Counts( int ** const d_counts, int * const temp,
+        int n_old, int n, hipStream_t s )
+{
+    sHipMemcpyAsync( temp, *d_counts, sizeof(int) * n_old,
+            hipMemcpyDeviceToDevice, s, __FILE__, __LINE__ );
+    hipStreamSynchronize( s );
+    sHipFree( *d_counts, __FILE__, __LINE__ );
+    sHipMalloc( (void **) d_counts, sizeof(int) * n, __FILE__, __LINE__ );
+    sHipMemcpyAsync( *d_counts, temp, sizeof(int) * n_old,
+            hipMemcpyDeviceToDevice, s, __FILE__, __LINE__ );
+    if ( n > n_old )
+    {
+        sHipMemsetAsync( *d_counts + n_old, 0, sizeof(int) * (n - n_old),
+                s, __FILE__, __LINE__ );
+    }
+    hipStreamSynchronize( s );
+}
+
+
 static void GPU_Reallocate_System_Part1( reax_system * const system,
         control_params const * const control, storage * const workspace,
         int local_cap_old )
@@ -132,25 +159,10 @@ static void GPU_Reallocate_System_Part1( reax_system * const system,
             __FILE__, __LINE__ );
     temp = (int *) workspace->d_workspace->scratch[0];
 
-    sHipMemcpyAsync( temp, system->d_cm_entries, sizeof(int) * local_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-    sHipFree( system->d_cm_entries, __FILE__, __LINE__ );
-    sHipMalloc( (void **) &system->d_cm_entries,
-            sizeof(int) * system->local_cap, __FILE__, __LINE__ );
-    sHipMemcpyAsync( system->d_cm_entries, temp, sizeof(int) * local_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-
-    sHipMemcpyAsync( temp, system->d_max_cm_entries, sizeof(int) * local_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-    sHipFree( system->d_max_cm_entries, __FILE__, __LINE__ );
-    sHipMalloc( (void **) &system->d_max_cm_entries,
-            sizeof(int) * system->local_cap, __FILE__, __LINE__ );
-    sHipMemcpyAsync( system->d_max_cm_entries, temp, sizeof(int) * local_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
+    GPU_Reallocate_Counts( &system->d_cm_entries, temp,
+            local_cap_old, system->local_cap, control->gpu_streams[0] );
+    GPU_Reallocate_Counts( &system->d_max_cm_entries, temp,
+            local_cap_old, system->local_cap, control->gpu_streams[0] );
 }
 
 
@@ -185,65 +197,18 @@ static void GPU_Reallocate_System_Part2( reax_system * const system,
     temp = (int *) workspace->d_workspace->scratch[0];
 
     /* list management */
-    sHipMemcpyAsync( temp, system->d_far_nbrs, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-    sHipFree( system->d_far_nbrs, __FILE__, __LINE__ );
-    sHipMalloc( (void **) &system->d_far_nbrs,
-            sizeof(int) * system->total_cap, __FILE__, __LINE__ );
-    sHipMemcpyAsync( system->d_far_nbrs, temp, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-
-    sHipMemcpyAsync( temp, system->d_max_far_nbrs, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-    sHipFree( system->d_max_far_nbrs, __FILE__, __LINE__ );
-    sHipMalloc( (void **) &system->d_max_far_nbrs,
-            sizeof(int) * system->total_cap, __FILE__, __LINE__ );
-    sHipMemcpyAsync( system->d_max_far_nbrs, temp, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-
-    sHipMemcpyAsync( temp, system->d_bonds, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-    sHipFree( system->d_bonds, __FILE__, __LINE__ );
-    sHipMalloc( (void **) &system->d_bonds,
-            sizeof(int) * system->total_cap, __FILE__, __LINE__ );
-    sHipMemcpyAsync( system->d_bonds, temp, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-
-    sHipMemcpyAsync( temp, system->d_max_bonds, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-    sHipFree( system->d_max_bonds, __FILE__, __LINE__ );
-    sHipMalloc( (void **) &system->d_max_bonds,
-            sizeof(int) * system->total_cap, __FILE__, __LINE__ );
-    sHipMemcpyAsync( system->d_max_bonds, temp, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-
-    sHipMemcpyAsync( temp, system->d_hbonds, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-    sHipFree( system->d_hbonds, __FILE__, __LINE__ );
-    sHipMalloc( (void **) &system->d_hbonds,
-            sizeof(int) * system->total_cap, __FILE__, __LINE__ );
-    sHipMemcpyAsync( system->d_hbonds, temp, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-
-    sHipMemcpyAsync( temp, system->d_max_hbonds, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
-    sHipFree( system->d_max_hbonds, __FILE__, __LINE__ );
-    sHipMalloc( (void **) &system->d_max_hbonds,
-            sizeof(int) * system->total_cap, __FILE__, __LINE__ );
-    sHipMemcpyAsync( system->d_max_hbonds, temp, sizeof(int) * total_cap_old,
-            hipMemcpyDeviceToDevice, control->gpu_streams[0], __FILE__, __LINE__ );
-    hipStreamSynchronize( control->gpu_streams[0] );
+    GPU_Reallocate_Counts( &system->d_far_nbrs, temp,
+            total_cap_old, system->total_cap, control->gpu_streams[0] );
+    GPU_Reallocate_Counts( &system->d_max_far_nbrs, temp,
+            total_cap_old, system->total_cap, control->gpu_streams[0] );
+    GPU_Reallocate_Counts( &system->d_bonds, temp,
+            total_cap_old, system->total_cap, control->gpu_streams[0] );
+    GPU_Reallocate_Counts( &system->d_max_bonds, temp,
+            total_cap_old, system->total_cap, control->gpu_streams[0] );
+    GPU_Reallocate_Counts( &system->d_hbonds, temp,
+            total_cap_old, system->total_cap, control->gpu_streams[0] );
+    GPU_Reallocate_Counts( &system->d_max_hbonds, temp,
+            total_cap_old, system->total_cap, control->gpu_streams[0] );
 }
 
 
@@ -898,6 +863,7 @@ void GPU_Reallocate_Part1( reax_system * const system,
 
 //        GPU_Deallocate_Grid_Cell_Atoms( system );
 //        GPU_Allocate_Grid_Cell_Atoms( system, realloc[RE_GCELL_ATOMS] );
+        g->max_atoms = realloc[RE_GCELL_ATOMS];
         realloc[RE_GCELL_ATOMS] = -1;
     }
 }

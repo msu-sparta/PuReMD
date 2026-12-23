@@ -163,6 +163,8 @@ GPU_GLOBAL void k_init_hbond_indices( reax_atom * const atoms,
         flag = (sbp[atoms[i].type].p_hbond == H_ATOM
                 || sbp[atoms[i].type].p_hbond == H_BONDING_ATOM ? TRUE : FALSE);
     } else {
+        /* no atom: an empty row (atom i has row i, see k_reset_hindex) */
+        hindex = i;
         flag = FALSE;
     }
 

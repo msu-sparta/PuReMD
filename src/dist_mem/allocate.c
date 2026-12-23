@@ -72,19 +72,36 @@ void PreAllocate_Space( reax_system * const system, control_params * const contr
 }
 
 
-void Reallocate_System_Part1( reax_system * const system, int local_cap )
+/* local_cap_old, local_cap: number of rows before and after the reallocation */
+void Reallocate_System_Part1( reax_system * const system, int local_cap_old,
+        int local_cap )
 {
+    int i;
+
     system->cm_entries = srealloc( system->cm_entries, sizeof(int) * local_cap,
             __FILE__, __LINE__ );
     system->max_cm_entries = srealloc( system->max_cm_entries, sizeof(int) * local_cap,
             __FILE__, __LINE__ );
+
+    /* the new rows get the min. capacity, and the total (the size of the matrix
+     * allocated next) includes them */
+    for ( i = local_cap_old; i < local_cap; ++i )
+    {
+        system->cm_entries[i] = 0;
+        system->max_cm_entries[i] = MIN_CM_ENTRIES;
+        system->total_cm_entries += MIN_CM_ENTRIES;
+    }
 }
 
 
 
+/* total_cap_old, total_cap: number of atoms with storage before and after the
+ * reallocation */
 void Reallocate_System_Part2( reax_system * const system, int total_cap_old,
         int total_cap )
 {
+    int i;
+
     system->my_atoms = srealloc_pinned( system->my_atoms,
             sizeof(reax_atom) * total_cap_old,
             sizeof(reax_atom) * total_cap, __FILE__, __LINE__ );
@@ -106,6 +123,24 @@ void Reallocate_System_Part2( reax_system * const system, int total_cap_old,
             __FILE__, __LINE__ );
     system->max_hbonds = srealloc( system->max_hbonds, sizeof(int) * total_cap,
             __FILE__, __LINE__ );
+
+    /* the new atoms get the min. capacity in each list, and the totals (the sizes of
+     * the lists allocated next) include them. Without this the lists are set up from
+     * undefined row lengths, and the rows of the new atoms lie past the end */
+    for ( i = total_cap_old; i < total_cap; ++i )
+    {
+        system->far_nbrs[i] = 0;
+        system->max_far_nbrs[i] = MIN_NBRS;
+        system->total_far_nbrs += MIN_NBRS;
+
+        system->bonds[i] = 0;
+        system->max_bonds[i] = MIN_BONDS;
+        system->total_bonds += MIN_BONDS;
+
+        system->hbonds[i] = 0;
+        system->max_hbonds[i] = MIN_HBONDS;
+        system->total_hbonds += MIN_HBONDS;
+    }
 }
 
 
@@ -160,6 +195,8 @@ static void Deallocate_Workspace_Part2( control_params * const control,
     sfree( workspace->b_prm, __FILE__, __LINE__ );
     sfree( workspace->s, __FILE__, __LINE__ );
     sfree( workspace->t, __FILE__, __LINE__ );
+    sfree( workspace->b, __FILE__, __LINE__ );
+    sfree( workspace->x, __FILE__, __LINE__ );
 
     switch ( control->cm_solver_type )
     {
@@ -840,6 +877,7 @@ void Reallocate_Part1( reax_system * const system, control_params * const contro
             }
         }
 
+        g->max_atoms = realloc[RE_GCELL_ATOMS];
         realloc[RE_GCELL_ATOMS] = -1;
     }
 }
@@ -849,7 +887,7 @@ void Reallocate_Part2( reax_system * const system, control_params * const contro
         simulation_data * const data, storage * const workspace, reax_list ** const lists,
         mpi_datatypes * const mpi_data )
 {
-    int nflag, Nflag, renbr, total_cap_old;
+    int nflag, Nflag, renbr, local_cap_old, total_cap_old;
     int * const realloc = workspace->realloc;
     sparse_matrix * const H = &workspace->H;
 
@@ -861,6 +899,7 @@ void Reallocate_Part2( reax_system * const system, control_params * const contro
             || (FALSE && system->n <= (int) CEIL( LOOSE_ZONE * system->local_cap )) )
     {
         nflag = TRUE;
+        local_cap_old = system->local_cap;
         system->local_cap = (int) CEIL( system->n * SAFE_ZONE );
     }
 
@@ -876,7 +915,7 @@ void Reallocate_Part2( reax_system * const system, control_params * const contro
 
     if ( nflag == TRUE )
     {
-        Reallocate_System_Part1( system, system->local_cap );
+        Reallocate_System_Part1( system, local_cap_old, system->local_cap );
 
         Deallocate_Workspace_Part1( control, workspace );
         Allocate_Workspace_Part1( system, control, workspace, system->local_cap );
@@ -906,8 +945,10 @@ void Reallocate_Part2( reax_system * const system, control_params * const contro
         realloc[RE_CM] = FALSE;
     }
 
-    /* bonds list */
-    if ( Nflag == TRUE || realloc[RE_BONDS] == TRUE )
+    /* bonds list. The estimate of the bonds and of the hydrogen bonds is made for both
+     * lists when one of them is too small, so the other one can need more room as well */
+    if ( Nflag == TRUE || realloc[RE_BONDS] == TRUE
+            || system->total_bonds > lists[BONDS]->max_intrs )
     {
         Reallocate_List( lists[BONDS], system->total_cap, system->total_bonds,
                TYP_BOND, lists[BONDS]->format );
@@ -918,7 +959,8 @@ void Reallocate_Part2( reax_system * const system, control_params * const contro
 
     /* hydrogen bonds list */
     if ( control->hbond_cut > 0.0
-            && (Nflag == TRUE || realloc[RE_HBONDS] == TRUE) )
+            && (Nflag == TRUE || realloc[RE_HBONDS] == TRUE
+                || system->total_hbonds > lists[HBONDS]->max_intrs) )
     {
         Reallocate_List( lists[HBONDS], system->total_cap, system->total_hbonds,
                TYP_HBOND, lists[HBONDS]->format );
@@ -926,8 +968,8 @@ void Reallocate_Part2( reax_system * const system, control_params * const contro
         realloc[RE_HBONDS] = FALSE;
     }
 
-    /* 3-body list */
-    if ( realloc[RE_THBODY] == TRUE )
+    /* 3-body list: one row for each entry of the bonds list */
+    if ( realloc[RE_THBODY] == TRUE || system->total_bonds > lists[THREE_BODIES]->n )
     {
         Reallocate_List( lists[THREE_BODIES], system->total_bonds, system->total_thbodies,
                TYP_THREE_BODY, lists[THREE_BODIES]->format );

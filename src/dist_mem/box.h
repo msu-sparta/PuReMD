@@ -43,6 +43,9 @@ void Setup_My_Ext_Box( reax_system * const, control_params * const );
 void Setup_Environment( reax_system * const, control_params * const,
         mpi_datatypes * const );
 
+/* stops the run if the local box is too thin for the exchange of the ghost atoms */
+void Check_Local_Box( reax_system const * const, control_params const * const );
+
 /* scales simulation box for NPT ensembles */
 void Scale_Box( reax_system * const, control_params * const,
         simulation_data * const, mpi_datatypes * const );

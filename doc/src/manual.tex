@@ -274,9 +274,14 @@ in the x, y and z dimensions. There is no dynamic load balancing.
 With {\tt proc\_by\_dim 0 0 0}, or if the product of the three numbers is not the
 number of MPI ranks, PuReMD chooses the division itself from the number of ranks,
 the dimensions of the box and the positions of the atoms. The choice is printed at
-the start of the run. A subdomain must not be thinner than the range of the
-interactions in a dimension that is divided; otherwise the run stops with a
-message.
+the start of the run. In a dimension that is divided, a subdomain must not be thinner
+than the range of the interactions: the larger of the nonbonded cutoff (10~\AA) plus
+{\tt vlist\_buffer} and twice {\tt nbrhood\_cutoff}. In a dimension that is not divided,
+the box must be at least as long as the nonbonded cutoff. Otherwise the run stops with a
+message. In an NPT run, a warning is printed when the box has shrunk below the first of
+these limits, and the run stops when a subdomain is thinner than the nonbonded cutoff;
+use fewer ranks then, or the shared-memory programs for boxes that are smaller than the
+cutoff.
 
 Default: 1 1 1
 
@@ -497,7 +502,7 @@ lengths since the last build: the lists are built again when twice the displacem
 an atom plus the change of the box lengths reaches {\tt vlist\_buffer}. (Appendix~\ref{sec:reneighbor_disp}).
 The CPU programs do not check the movement of the atoms: choose {\tt reneighbor} and
 {\tt vlist\_buffer} such that no atom moves more than half of the buffer between two
-builds.
+builds; in NPT runs the change of the box lengths between two builds counts as well.
 
 Defaults: 1 (every step), 2.5 (shared-memory code) or 0.0 (distributed-memory code).
 Set {\tt vlist\_buffer} for runs with the distributed-memory code; 2.0 is the

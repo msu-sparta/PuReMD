@@ -474,6 +474,8 @@ int Velocity_Verlet_Berendsen_NPT( reax_system * const system, control_params * 
             rvec_ScaledAdd( atom->v, -0.5 * F_CONV * inv_m * dt, atom->f );
         }
 
+        Reallocate_Part1( system, control, data, workspace, lists, mpi_data );
+
         if ( renbr == TRUE ) {
             Update_Grid( system, control, MPI_COMM_WORLD );
         }

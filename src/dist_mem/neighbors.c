@@ -106,12 +106,17 @@ static int Generate_Neighbor_Lists_Half( reax_system * const system,
 
                                     if ( d <= cutoff && flag == TRUE )
                                     {
-                                        far_nbr_list->far_nbr_list.nbr[num_far] = m;
-                                        far_nbr_list->far_nbr_list.d[num_far] = SQRT( d );
-                                        rvec_Copy( far_nbr_list->far_nbr_list.dvec[num_far], dvec );
-                                        ivec_ScaledSum( far_nbr_list->far_nbr_list.rel_box[num_far],
-                                                1, g->rel_box[index_grid_3d_v(g->nbrs_x[index_grid_nbrs(i, j, k, itr, g)], g)],
-                                                -1, g->rel_box[index_grid_3d(i, j, k, g)] );
+                                        /* no room at the end of the list: only count,
+                                         * see the reallocation check below */
+                                        if ( num_far < far_nbr_list->max_intrs )
+                                        {
+                                            far_nbr_list->far_nbr_list.nbr[num_far] = m;
+                                            far_nbr_list->far_nbr_list.d[num_far] = SQRT( d );
+                                            rvec_Copy( far_nbr_list->far_nbr_list.dvec[num_far], dvec );
+                                            ivec_ScaledSum( far_nbr_list->far_nbr_list.rel_box[num_far],
+                                                    1, g->rel_box[index_grid_3d_v(g->nbrs_x[index_grid_nbrs(i, j, k, itr, g)], g)],
+                                                    -1, g->rel_box[index_grid_3d(i, j, k, g)] );
+                                        }
                                         ++num_far;
                                     }
                                 }
@@ -221,12 +226,17 @@ static int Generate_Neighbor_Lists_Full( reax_system * const system,
 
                                     if ( d <= cutoff && flag == TRUE )
                                     {
-                                        far_nbr_list->far_nbr_list.nbr[num_far] = m;
-                                        far_nbr_list->far_nbr_list.d[num_far] = SQRT( d );
-                                        rvec_Copy( far_nbr_list->far_nbr_list.dvec[num_far], dvec );
-                                        ivec_ScaledSum( far_nbr_list->far_nbr_list.rel_box[num_far],
-                                                1, g->rel_box[index_grid_3d_v(g->nbrs_x[index_grid_nbrs(i, j, k, itr, g)], g)],
-                                                -1, g->rel_box[index_grid_3d(i, j, k, g)] );
+                                        /* no room at the end of the list: only count,
+                                         * see the reallocation check below */
+                                        if ( num_far < far_nbr_list->max_intrs )
+                                        {
+                                            far_nbr_list->far_nbr_list.nbr[num_far] = m;
+                                            far_nbr_list->far_nbr_list.d[num_far] = SQRT( d );
+                                            rvec_Copy( far_nbr_list->far_nbr_list.dvec[num_far], dvec );
+                                            ivec_ScaledSum( far_nbr_list->far_nbr_list.rel_box[num_far],
+                                                    1, g->rel_box[index_grid_3d_v(g->nbrs_x[index_grid_nbrs(i, j, k, itr, g)], g)],
+                                                    -1, g->rel_box[index_grid_3d(i, j, k, g)] );
+                                        }
                                         ++num_far;
                                     }
                                 }

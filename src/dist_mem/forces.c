@@ -196,11 +196,14 @@ static void Init_CM_Half_FS( reax_system *system, control_params *control,
         start_i = Start_Index( i, far_nbr_list );
         end_i = End_Index( i, far_nbr_list );
 
-        /* diagonal entry in the matrix */
+        /* diagonal entry in the matrix; an entry is written only while the matrix has
+         * room, and the count goes on for the reallocation check below */
         H->start[i] = cm_top;
-        H->j[cm_top] = i;
-        H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                workspace, i, i, r_ij, DIAGONAL );
+        if ( cm_top < H->m ) {
+            H->j[cm_top] = i;
+            H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
+                    workspace, i, i, r_ij, DIAGONAL );
+        }
         ++cm_top;
 
         for ( pj = start_i; pj < end_i; ++pj ) {
@@ -213,10 +216,11 @@ static void Init_CM_Half_FS( reax_system *system, control_params *control,
                 if ( j < system->n || atom_i->orig_id < atom_j->orig_id ) {
                     r_ij = far_nbr_list->far_nbr_list.d[pj];
 
-                    H->j[cm_top] = j;
-
-                    H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                            workspace, i, j, r_ij, OFF_DIAGONAL );
+                    if ( cm_top < H->m ) {
+                        H->j[cm_top] = j;
+                        H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
+                                workspace, i, j, r_ij, OFF_DIAGONAL );
+                    }
 
                     ++cm_top;
                 }
@@ -260,11 +264,14 @@ static void Init_CM_Full_FS( reax_system *system, control_params *control,
         start_i = Start_Index( i, far_nbr_list );
         end_i = End_Index( i, far_nbr_list );
 
-        /* diagonal entry in the matrix */
+        /* diagonal entry in the matrix; an entry is written only while the matrix has
+         * room, and the count goes on for the reallocation check below */
         H->start[i] = cm_top;
-        H->j[cm_top] = i;
-        H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                workspace, i, i, r_ij, DIAGONAL );
+        if ( cm_top < H->m ) {
+            H->j[cm_top] = i;
+            H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
+                    workspace, i, i, r_ij, DIAGONAL );
+        }
         ++cm_top;
 
         /* off-diagonal entries in the matrix */
@@ -273,10 +280,11 @@ static void Init_CM_Full_FS( reax_system *system, control_params *control,
                 j = far_nbr_list->far_nbr_list.nbr[pj];
                 r_ij = far_nbr_list->far_nbr_list.d[pj];
 
-                H->j[cm_top] = j;
-
-                H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
-                        workspace, i, j, r_ij, OFF_DIAGONAL );
+                if ( cm_top < H->m ) {
+                    H->j[cm_top] = j;
+                    H->val[cm_top] = Init_Charge_Matrix_Entry( system, control,
+                            workspace, i, j, r_ij, OFF_DIAGONAL );
+                }
 
                 ++cm_top;
             }
@@ -385,17 +393,21 @@ static void Init_Bond_Half( reax_system *system, control_params *control,
                         jhb = sbp_j->p_hbond;
 
                         if ( ihb == H_ATOM && jhb == H_BONDING_ATOM ) {
-                            hbond_list->hbond_list.nbr[ihb_top] = j;
-                            hbond_list->hbond_list.scl[ihb_top] = 1;
-                            hbond_list->hbond_list.ptr[ihb_top] = pj;
+                            if ( ihb_top < hbond_list->max_intrs ) {
+                                hbond_list->hbond_list.nbr[ihb_top] = j;
+                                hbond_list->hbond_list.scl[ihb_top] = 1;
+                                hbond_list->hbond_list.ptr[ihb_top] = pj;
+                            }
                             ++ihb_top;
                         }
                         /* only add to list for local j (far nbrs is half-list) */
                         else if ( j < system->n && ihb == H_BONDING_ATOM && jhb == H_ATOM ) {
                             jhb_top = End_Index( atom_j->Hindex, hbond_list );
-                            hbond_list->hbond_list.nbr[jhb_top] = i;
-                            hbond_list->hbond_list.scl[jhb_top] = -1;
-                            hbond_list->hbond_list.ptr[jhb_top] = pj;
+                            if ( jhb_top < hbond_list->max_intrs ) {
+                                hbond_list->hbond_list.nbr[jhb_top] = i;
+                                hbond_list->hbond_list.scl[jhb_top] = -1;
+                                hbond_list->hbond_list.ptr[jhb_top] = pj;
+                            }
                             Set_End_Index( atom_j->Hindex, jhb_top + 1, hbond_list );
                         }
                     }
@@ -506,9 +518,11 @@ static void Init_Bond_Full( reax_system *system, control_params *control,
                 /* check if j is within cutoff */
                 if ( far_nbr_list->far_nbr_list.d[pj] <= control->hbond_cut
                         && system->reax_param.sbp[atom_j->type].p_hbond == H_BONDING_ATOM ) {
-                    hbond_list->hbond_list.nbr[ihb_top] = j;
-                    hbond_list->hbond_list.scl[ihb_top] = 1;
-                    hbond_list->hbond_list.ptr[ihb_top] = pj;
+                    if ( ihb_top < hbond_list->max_intrs ) {
+                        hbond_list->hbond_list.nbr[ihb_top] = j;
+                        hbond_list->hbond_list.scl[ihb_top] = 1;
+                        hbond_list->hbond_list.ptr[ihb_top] = pj;
+                    }
                     ++ihb_top;
                 }
             }

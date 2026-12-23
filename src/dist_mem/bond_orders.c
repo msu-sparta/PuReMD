@@ -621,8 +621,17 @@ int BOp( storage * const workspace, reax_list * const bonds, real bo_cut, int sm
     if ( BO >= bo_cut )
     {
         /****** bonds i-j and j-i ******/
-        ibond = &bonds->bond_list[btop_i];
         btop_j = End_Index( j, bonds );
+
+        /* no room at the end of the list: only count, the number of bonds of an
+         * atom then exceeds its capacity and the list is made larger */
+        if ( btop_i >= bonds->max_intrs || btop_j >= bonds->max_intrs )
+        {
+            Set_End_Index( j, btop_j + 1, bonds );
+            return TRUE;
+        }
+
+        ibond = &bonds->bond_list[btop_i];
         jbond = &bonds->bond_list[btop_j];
 
         ibond->nbr = j;

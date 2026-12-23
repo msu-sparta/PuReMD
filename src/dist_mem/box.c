@@ -362,6 +362,78 @@ static real Grid_Slab_Imbalance( int d, int p, int * const empty )
 }
 
 
+/* The ghost atoms of a rank come from its nearest neighbors only; with one rank in a
+ * dimension, they are the nearest periodic images of its own atoms. A local box that
+ * is shorter than the nonbonded cutoff loses interactions without any warning. Stop
+ * with a message instead, at the start and, in NPT, when the box has shrunk too far
+ * (Update_Grid).
+ *
+ * Between this limit and the full range of the ghost atoms the forces are right, but
+ * the lists hold no pairs beyond the length of the local box, so less of the buffer of
+ * the lists is left (several ranks), or bonds longer than half of the box and hydrogen
+ * bonds beyond the nonbonded cutoff would be missed (one rank): print a warning once.
+ * At the start, Setup_Process_Grid does not accept such a box for several ranks. */
+void Check_Local_Box( reax_system const * const system, control_params const * const control )
+{
+    static int warned = FALSE;
+    int d, my_rank;
+    real len, full;
+    boundary_cutoff const * const bc = &system->bndry_cuts;
+
+    MPI_Comm_rank( MPI_COMM_WORLD, &my_rank );
+
+    for ( d = 0; d < 3; ++d )
+    {
+        len = system->big_box.box_norms[d] / control->procs_by_dim[d];
+        full = control->procs_by_dim[d] > 1 ? bc->ghost_cutoff
+            : MAX( bc->ghost_hbond, bc->ghost_bond );
+
+        if ( len < bc->ghost_nonb )
+        {
+            if ( my_rank == MASTER_NODE )
+            {
+                fprintf( stderr, "[ERROR] the box is too small: with %d rank(s) along %c, the"
+                        " local box is %.3f A long there, less than the nonbonded cutoff of"
+                        " %.3f A. Use %s. Terminating...\n",
+                        control->procs_by_dim[d], "xyz"[d], len, bc->ghost_nonb,
+                        control->procs_by_dim[d] > 1 ? "fewer ranks in this direction"
+                        : "a larger box" );
+            }
+            /* every rank has the same box and gets here: first the output of all of them */
+            fflush( NULL );
+            MPI_Barrier( MPI_COMM_WORLD );
+            MPI_Abort( MPI_COMM_WORLD, INVALID_INPUT );
+        }
+        else if ( len < full && warned == FALSE )
+        {
+            warned = TRUE;
+            if ( my_rank == MASTER_NODE )
+            {
+                if ( control->procs_by_dim[d] > 1 )
+                {
+                    fprintf( stderr, "[WARNING] with %d ranks along %c, the local box is %.3f A"
+                            " long there, less than the range of the ghost atoms (%.3f A).",
+                            control->procs_by_dim[d], "xyz"[d], len, full );
+                    if ( len < control->vlist_cut )
+                    {
+                        fprintf( stderr, " Only %.3f A of vlist_buffer have an effect now.",
+                                len - bc->ghost_nonb );
+                    }
+                    fprintf( stderr, " The run stops below %.3f A. Consider fewer ranks in this"
+                            " direction.\n", bc->ghost_nonb );
+                }
+                else
+                {
+                    fprintf( stderr, "[WARNING] the box is %.3f A long along %c, less than"
+                            " hbond_cutoff or twice nbrhood_cutoff (%.3f A).\n",
+                            len, "xyz"[d], full );
+                }
+            }
+        }
+    }
+}
+
+
 /* mgpu step 2c: choose or check the process grid (see Setup_Environment) */
 static void Setup_Process_Grid( reax_system * const system, control_params * const control )
 {
@@ -509,6 +581,7 @@ void Setup_Environment( reax_system * const system, control_params * const contr
     /* mgpu step 2c: automatic process grid / domain-size check */
     Setup_Boundary_Cutoffs( system, control );
     Setup_Process_Grid( system, control );
+    Check_Local_Box( system, control );
 
     /* initialize communicator - 3D mesh with wrap-arounds = 3D torus
      *
@@ -571,7 +644,8 @@ void Scale_Box( reax_system * const system, control_params * const control,
         mu[0] = POW( 1.0 + (dt / control->Tau_P[0]) * (data->iso_bar.P - control->P[0]),
                 1.0 / 3.0 );
 
-        if ( mu[0] < MIN_dV )
+        /* NaN (a target far above the pressure) also gives the lower limit */
+        if ( !(mu[0] >= MIN_dV) )
         {
             mu[0] = MIN_dV;
         }
@@ -590,7 +664,7 @@ void Scale_Box( reax_system * const system, control_params * const control,
             mu[d] = POW( 1.0 + (dt / control->Tau_P[d]) * (data->tot_press[d] - control->P[d]),
                         1.0 / 3.0 );
 
-            if ( mu[d] < MIN_dV )
+            if ( !(mu[d] >= MIN_dV) )
             {
                 mu[d] = MIN_dV;
             }
