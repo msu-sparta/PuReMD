@@ -798,8 +798,7 @@ void Tabulated_vdW_Coulomb_Energy( reax_system *system, control_params *control,
                         rvec_Add( workspace->f_local[tid * system->N + j], force );
 #endif
 
-                        /* pressure */
-                        rvec_Scale( force, -1.0, force );
+                        /* pressure (force acts on j, at dvec from i) */
                         rvec_OuterProduct( press, force, nbr_pj->dvec );
 #if !defined(_OPENMP)
                         rtensor_Add( data->press, press );
@@ -853,6 +852,8 @@ void Coulomb_Energy_ACKS2( reax_system *system, control_params *control,
     {
         uint32_t i, j, pj;
         real d, xcut, bond_softness, d_bond_softness, effpot_diff;
+        rvec force;
+        rtensor press;
         far_neighbor_data *nbr_pj;
 #if defined(_OPENMP)
         int32_t tid;
@@ -902,6 +903,18 @@ void Coulomb_Energy_ACKS2( reax_system *system, control_params *control,
                         rvec_ScaledAdd( workspace->f_local[tid * system->N + j],
                                 d_bond_softness, nbr_pj->dvec );
 #endif
+
+                        if ( control->ensemble == sNPT || control->ensemble == iNPT
+                                || control->ensemble == aNPT || control->compute_pressure == TRUE ) {
+                            /* pressure (force acts on j, at dvec from i) */
+                            rvec_Scale( force, d_bond_softness, nbr_pj->dvec );
+                            rvec_OuterProduct( press, force, nbr_pj->dvec );
+#if !defined(_OPENMP)
+                            rtensor_Add( data->press, press );
+#else
+                            rtensor_Add( data->press_local[tid], press );
+#endif
+                        }
                     }
                 }
             }

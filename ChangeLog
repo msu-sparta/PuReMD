@@ -100,6 +100,45 @@
   computed on its own stream during the charge solve by default (NB_SPLIT 0; the default of
   CUDA builds stays -1): with the host-driven solver it could stall in the same way and made
   a step 10 to 15 % longer on 4 APUs. Results are identical to 3.8.7 within round-off.
+- Fix (3.8.9): pressure and NPT of the shared-memory programs (puremd, puremd-openmp).
+  All earlier versions computed a wrong pressure, so their NPT runs (ensemble_type 3 and
+  4) and their .prs files are wrong; NVE and NVT runs are not affected (energies and
+  atom positions identical to 3.8.7). puremd-mpi and the GPU programs were correct since
+  3.5.3 (with eReaxFF since 3.8.2). What was wrong:
+  - the virial of the bond order derivatives (signs and reference points of the
+    positions; for one water molecule Pxx was 516 atm instead of -60), the virial of the
+    hydrogen bonds for list entries stored in the opposite direction, the sign of the
+    virial with tabulate_long_range, and the bond softness term of ACKS2, which had no
+    virial;
+  - the kinetic part, 10 times too small;
+  - the barostat compared a pressure in atm with a target in GPa. The pressure is now in
+    GPa everywhere: the .prs file and the pressure column of the .out file change their
+    unit from atm to GPa, the unit of puremd-mpi and of the keyword pressure;
+  - iNPT used the average of three factors, one for each direction, and p_mass was used for
+    the x direction only (y and z kept the default of 500 ps), so the box followed the
+    pressure about three times more slowly than requested. It now uses one factor from the
+    mean pressure and p_mass, as puremd-mpi does. The limit of 1 % per step for the box
+    lengths now also holds when the volume factor is negative (it gave a box of NaN);
+  - long NPT runs: the far neighbor list was never enlarged when the density grew, and the
+    run then ended without a message (possible in NVE and NVT runs as well, if a list
+    outgrew its first estimate); the grid of cells was not enlarged when the box
+    grew (writes past the end of its arrays). A run that cannot enlarge a list now stops
+    with an error. With t_mode 1 or 2 a step that is repeated with larger lists no longer
+    changes the target temperature again;
+  - puremd-openmp crashed when a simulation with pressure followed one without pressure
+    (reset of the library, several systems on one command line).
+  The pressure of step 0 is now also computed for NPT runs, the frames of the trajectory
+  hold the mean pressure whenever it is computed (NPT or compute_pressure 1, else 0; now
+  with 6 decimals), and get_system_info of the library returns the pressure instead of
+  the target pressure.
+  Checked: the virial equals the sum of position times force over the atoms to rounding
+  for 14 systems (QEq, EE, ACKS2, eReaxFF; water, PETN, silica, ZnO, DNA, AlN); the
+  pressure equals the derivative of the conserved energy (E_total + c E_polarization, see
+  the .pot file in the manual) with respect to the box; iNPT runs of 40 steps equal those
+  of puremd-mpi (pressure to 1e-6 GPa). sNPT runs differ slightly from puremd-mpi (up to
+  0.0015 GPa in the mean pressure), because the shared-memory programs use the kinetic energy
+  of each direction (see ensemble_type in the manual). Water, 300 atoms, 300 K, iNPT for
+  15 ps: mean pressure of the last 5 ps 1.001 GPa for a target of 1 GPa.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on

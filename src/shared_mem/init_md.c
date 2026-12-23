@@ -392,7 +392,8 @@ static void Init_Simulation_Data( reax_system * const system,
         evolve_function * const Evolve, bool realloc )
 {
 #if defined(_OPENMP)
-    if ( realloc == TRUE && (control->ensemble == sNPT || control->ensemble == iNPT
+    /* also after a simulation without pressure (reset, several systems in one run) */
+    if ( data->press_local == NULL && (control->ensemble == sNPT || control->ensemble == iNPT
             || control->ensemble == aNPT || control->compute_pressure == TRUE) ) {
         data->press_local = smalloc( sizeof( rtensor ) * control->num_threads,
                __FILE__, __LINE__ );
@@ -1601,9 +1602,9 @@ static void Finalize_Simulation_Data( reax_system *system, control_params *contr
         simulation_data *data, output_controls *out_control )
 {
 #if defined(_OPENMP)
-    if ( control->ensemble == sNPT || control->ensemble == iNPT
-            || control->ensemble == aNPT || control->compute_pressure == TRUE ) {
+    if ( data->press_local != NULL ) {
         sfree( data->press_local, __FILE__, __LINE__ );
+        data->press_local = NULL;
     }
 #endif
 }

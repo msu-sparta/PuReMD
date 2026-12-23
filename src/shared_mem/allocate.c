@@ -183,7 +183,10 @@ void Reallocate_Part1( reax_system * const system, static_storage * const worksp
     realloc = &workspace->realloc;
     g = &system->g;
 
-    if ( realloc->gcell_atoms > 0 ) {
+    /* the grid may have been rebuilt with larger cells since the request */
+    if ( realloc->gcell_atoms > g->max_atoms ) {
+        g->max_atoms = realloc->gcell_atoms;
+
 #if defined(DEBUG_FOCUS)
         fprintf( stderr, "[INFO] reallocating gcell: g->max_atoms: %d\n", g->max_atoms );
 #endif
@@ -193,14 +196,14 @@ void Reallocate_Part1( reax_system * const system, static_storage * const worksp
                 for ( k = 0; k < g->ncell_max[2]; k++ ) {
                     sfree( g->cells[IDX_GRID_3D(i, j, k, g)].atoms, __FILE__, __LINE__ );
 
-                    g->cells[IDX_GRID_3D(i, j, k, g)].atoms = scalloc( workspace->realloc.gcell_atoms,
+                    g->cells[IDX_GRID_3D(i, j, k, g)].atoms = scalloc( g->max_atoms,
                             sizeof(uint32_t), __FILE__, __LINE__ );
                 }
             }
         }
-
-        realloc->gcell_atoms = 0;
     }
+
+    realloc->gcell_atoms = 0;
 }
 
 

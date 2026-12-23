@@ -34,8 +34,8 @@
 #define CONTROL_BLOCK ("num_atoms:\t\t%u\nrestart:\t\t%u\nrestart_from:\t\t%s\nrandom_vel:\t\t%u\nrestart_freq:\t\t%u\nensemble_type:\t\t%u\nnsteps:\t\t\t%u\ndt:\t\t\t%.5f\nreposition_atoms:\t%u\nrestrict_bonds:\t\t%u\ntabulate_long_range:\t%u\nnbrhood_cutoff:\t\t%.3f\nr_cut:\t\t\t%.3f\nbond_graph_cutoff:\t%.3f\nbond_order_cutoff:\t%.3f\nthb_cutoff:\t\t%.3f\nhbond_cutoff:\t\t%.3f\nq_err:\t\t\t%.10f\ntemp_init:\t\t%.3f\ntemp_final:\t\t%.3f\nt_mass:\t\t\t%.3f\nt_mode:\t\t\t%u\nt_rate:\t\t\t%.3f\nt_freq:\t\t\t%.3f\npressure:\t\t%.5f %.5f %.5f\np_mass:\t\t\t%.3f %.3f %.3f\ncompress:\t\t%.5f\npress_mode:\t\t%u\nremove_CoM_vel:\t\t%u\nwrite_freq:\t\t%u\ntraj_compress:\t\t%u\ntraj_format:\t\t%u\natom_line:\t\t%u\nbond_line:\t\t%u\nangle_line:\t\t%u\nenergy_update_freq:\t%u\nmolec_anal:\t\t%u\nfreq_molec_anal:\t%u\n")
 
 #define NUM_FRAME_GLOBALS (27) // 26 floats, 1 integer
-#define FRAME_GLOBALS_FORMAT ("%10u  %8.3f  %15.3f  %15.3f  %15.3f  %15.3f\\n%15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %8.2f  %8.2f  %8.2f\\n%15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f\\n")
-#define FRAME_GLOBALS ("%10u  %8.3f  %15.3f  %15.3f  %15.3f  %15.3f\n%15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %8.2f  %8.2f  %8.2f\n%15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f\n")
+#define FRAME_GLOBALS_FORMAT ("%10u  %8.3f  %15.3f  %15.3f  %15.3f  %15.3f\\n%15.6f  %15.3f  %15.3f  %15.3f  %15.3f  %8.2f  %8.2f  %8.2f\\n%15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f\\n")
+#define FRAME_GLOBALS ("%10u  %8.3f  %15.3f  %15.3f  %15.3f  %15.3f\n%15.6f  %15.3f  %15.3f  %15.3f  %15.3f  %8.2f  %8.2f  %8.2f\n%15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f  %15.3f\n")
 #define FRAME_GLOBAL_NAMES ("timestep, time, e_total, e_pot, e_kin, temperature, pressure, volume, x_norm, y_norm, z_norm, x_angle, y_angle, z_angle, e_be, e_ov, e_un, e_lp, e_ang, e_pen, e_coa, e_hb, e_tor, e_con, e_vdw, e_ele, e_pol")
 #define FRAME_GLOBALS_LEN (11 + 20 * 9 + 70) // 1x10u uint32_t + 20x8.3f + CRYST line (6s + 3x9.3f + 3x7.2f + 11s + 4u + 1)
 
@@ -325,14 +325,8 @@ int32_t Append_Custom_Frame( reax_system *system, control_params *control,
         }
     }
 
-    /* get correct pressure */
-    if ( control->ensemble == aNPT || control->ensemble == sNPT ) {
-        P = data->flex_bar.P_scalar;
-    } else if ( control->ensemble == iNPT ) {
-        P = data->iso_bar.P;
-    } else {
-        P = 0;
-    }
+    /* mean pressure in GPa (0 if it is not computed) */
+    P = data->iso_bar.P;
 
     /* calculate total frame length*/
     snprintf( buffer, SIZE, FRAME_GLOBALS,

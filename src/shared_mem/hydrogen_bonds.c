@@ -250,7 +250,7 @@ void Hydrogen_Bonds( reax_system *system, control_params *control,
                                 rtensor_Add( data->press_local[tid], press );
 #endif
 
-                                rvec_Sum( x_k, x_j, nbr_jk->dvec );
+                                rvec_Sum( x_k, x_j, dvec_jk );
                                 rvec_OuterProduct( press, force_k, x_k );
 #if !defined(_OPENMP)
                                 rtensor_Add( data->press, press );

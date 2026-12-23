@@ -409,30 +409,10 @@ void Update_Grid( reax_system * const system )
             }
         }
     }
-    /* at least one of ncell has changed */
+    /* at least one of ncell has changed: rebuild the grid
+     * (enlarges the arrays if the box has outgrown them) */
     else {
-        if ( system->g.allocated == TRUE ) {
-            Deallocate_Grid_Space( g );
-        }
-
-        /* update number of grid cells */
-        uivec_Copy( g->ncell, ncell );
-
-        /* update cell lengths */
-        rvec_uiDivide( g->len, my_box->box_norms, g->ncell );
-        rvec_Invert( g->inv_len, g->len );
-
-        Allocate_Space_for_Grid( system, TRUE );
-        Find_Neighbor_Grid_Cells( g );
-
-#if defined(DEBUG_FOCUS)
-        fprintf( stderr, "updated grid: " );
-        fprintf( stderr, "ncell[%u %u %u] ",
-                 g->ncell[0], g->ncell[1], g->ncell[2] );
-        fprintf( stderr, "len[%5.2f %5.2f %5.2f] ",
-                 g->len[0], g->len[1], g->len[2] );
-        fprintf( stderr, "g->max_atoms = %u\n", g->max_atoms );
-#endif
+        Setup_Grid( system );
     }
 }
 

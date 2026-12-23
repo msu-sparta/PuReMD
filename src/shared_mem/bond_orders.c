@@ -282,6 +282,15 @@ static void Calculate_dBO( uint32_t i, uint32_t pj, static_storage *workspace, r
 #endif
 
 
+/* As Add_dBond_to_Forces, and add the virial of these forces to the pressure tensor.
+ *
+ * The forces of the bond i-j act on i, j and all neighbors of both atoms, and their
+ * sum is zero. The virial is therefore the sum of force x position over these atoms with
+ * all positions taken relative to atom i: dvec of the bond for the neighbors of i and for
+ * j, the sum of the two bond vectors for the neighbors of j, and zero for i itself.
+ *
+ * NOTE: 'force' is the gradient of the energy (negative force), as in the
+ * other interactions; Compute_Pressure_Isotropic changes the sign of the sum */
 void Add_dBond_to_Forces_NPT( uint32_t i, uint32_t pj, reax_system *system,
         simulation_data *data, static_storage *workspace, reax_list **lists )
 {
@@ -289,8 +298,8 @@ void Add_dBond_to_Forces_NPT( uint32_t i, uint32_t pj, reax_system *system,
     bond_data *nbr_j, *nbr_k;
     bond_order_data *bo_ij, *bo_ji;
     dbond_coefficients coef;
-    rvec force, dvec_jk;
-    rtensor press;
+    rvec force, dvec_ik;
+    rtensor press, press_ij;
     uint32_t pk, k, j;
     rvec *f_i, *f_j, *f_k;
 #if defined(_OPENMP)
@@ -309,6 +318,7 @@ void Add_dBond_to_Forces_NPT( uint32_t i, uint32_t pj, reax_system *system,
     f_i = &system->atoms[i].f;
     f_j = &system->atoms[j].f;
 #endif
+    rtensor_MakeZero( press_ij );
 
     coef.C1dbo = bo_ij->C1dbo * (bo_ij->Cdbo + bo_ji->Cdbo);
     coef.C2dbo = bo_ij->C2dbo * (bo_ij->Cdbo + bo_ji->Cdbo);
@@ -354,23 +364,8 @@ void Add_dBond_to_Forces_NPT( uint32_t i, uint32_t pj, reax_system *system,
         rvec_Add( *f_k, force );
 
         /* pressure */
-        rvec_Scale( force, -1.0, force );
-        rvec_OuterProduct( press, force, nbr_k->dvec  );
-#if !defined(_OPENMP)
-        rtensor_Add( data->press, press );
-#else
-        rtensor_Add( data->press_local[tid], press );
-#endif
-//        fprintf( stderr, "[BO3, i = %5d, j = %5d], %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f\n", i, k, force[0], force[1], force[2], nbr_k->dvec[0], nbr_k->dvec[1], nbr_k->dvec[2] ); fflush( stderr ); 
-
-        rvec_ScaledSum( dvec_jk, 1.0, nbr_k->dvec, -1.0, nbr_j->dvec );
-        rvec_OuterProduct( press, dvec_jk, force );
-#if !defined(_OPENMP)
-        rtensor_Add( data->press, press );
-#else
-        rtensor_Add( data->press_local[tid], press );
-#endif
-//        fprintf( stderr, "[BO4, i = %5d, j = %5d], %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f\n", j, k, force[0], force[1], force[2], dvec_jk[0], dvec_jk[1], dvec_jk[2] ); fflush( stderr ); 
+        rvec_OuterProduct( press, force, nbr_k->dvec );
+        rtensor_Add( press_ij, press );
     }
 
     /* then atom i itself */
@@ -401,14 +396,7 @@ void Add_dBond_to_Forces_NPT( uint32_t i, uint32_t pj, reax_system *system,
     /* force */
     rvec_Add( *f_i, force );
 
-    /* pressure */
-    rvec_OuterProduct( press, force, nbr_j->dvec );
-#if !defined(_OPENMP)
-    rtensor_Add( data->press, press );
-#else
-    rtensor_Add( data->press_local[tid], press );
-#endif
-//    fprintf( stderr, "[BO1, i = %5d, j = %5d], %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f\n", i, j, force[0], force[1], force[2], nbr_j->dvec[0], nbr_j->dvec[1], nbr_j->dvec[2] ); fflush( stderr ); 
+    /* pressure: atom i is the origin, no contribution */
 
     /****************************************************************************
      * forces and pressure related to atom j                                    *
@@ -436,23 +424,9 @@ void Add_dBond_to_Forces_NPT( uint32_t i, uint32_t pj, reax_system *system,
         rvec_Add( *f_k, force );
 
         /* pressure */
-        rvec_Scale( force, -1.0, force );
-        rvec_Sum( dvec_jk, nbr_k->dvec, nbr_j->dvec );
-        rvec_OuterProduct( press, force, dvec_jk );
-#if !defined(_OPENMP)
-        rtensor_Add( data->press, press );
-#else
-        rtensor_Add( data->press_local[tid], press );
-#endif
-//        fprintf( stderr, "[BO5, i = %5d, j = %5d], %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f\n", i, k, force[0], force[1], force[2], dvec_jk[0], dvec_jk[1], dvec_jk[2] ); fflush( stderr ); 
-
-        rvec_OuterProduct( press, force, nbr_k->dvec );
-#if !defined(_OPENMP)
-        rtensor_Add( data->press, press );
-#else
-        rtensor_Add( data->press_local[tid], press );
-#endif
-//        fprintf( stderr, "[BO6, i = %5d, j = %5d], %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f\n", j, k, force[0], force[1], force[2], nbr_k->dvec[0], nbr_k->dvec[1], nbr_k->dvec[2] ); fflush( stderr ); 
+        rvec_Sum( dvec_ik, nbr_j->dvec, nbr_k->dvec );
+        rvec_OuterProduct( press, force, dvec_ik );
+        rtensor_Add( press_ij, press );
     }
 
     /* then atom j itself */
@@ -484,14 +458,13 @@ void Add_dBond_to_Forces_NPT( uint32_t i, uint32_t pj, reax_system *system,
     rvec_Add( *f_j, force );
 
     /* pressure */
-    rvec_Scale( force, -1.0, force );
     rvec_OuterProduct( press, force, nbr_j->dvec );
+    rtensor_Add( press_ij, press );
 #if !defined(_OPENMP)
-    rtensor_Add( data->press, press );
+    rtensor_Add( data->press, press_ij );
 #else
-    rtensor_Add( data->press_local[tid], press );
+    rtensor_Add( data->press_local[tid], press_ij );
 #endif
-//    fprintf( stderr, "[BO2, i = %5d, j = %5d], %8.3f %8.3f %8.3f %8.3f %8.3f %8.3f\n", i, j, force[0], force[1], force[2], nbr_j->dvec[0], nbr_j->dvec[1], nbr_j->dvec[2] ); fflush( stderr ); 
 }
 
 

@@ -92,6 +92,7 @@ int32_t Velocity_Verlet_NVE( reax_system * const system, control_params * const 
             gen_nbr_list = TRUE;
         } else {
             Estimate_Num_Neighbors( system, control, workspace, lists );
+            workspace->realloc.far_nbrs = TRUE;
         }
     }
 
@@ -183,6 +184,7 @@ int32_t Velocity_Verlet_Berendsen_NVT( reax_system * const system,
             gen_nbr_list = TRUE;
         } else {
             Estimate_Num_Neighbors( system, control, workspace, lists );
+            workspace->realloc.far_nbrs = TRUE;
         }
     }
 
@@ -374,6 +376,7 @@ int32_t Velocity_Verlet_Nose_Hoover_NVT_Klein( reax_system * const system,
             gen_nbr_list = TRUE;
         } else {
             Estimate_Num_Neighbors( system, control, workspace, lists );
+            workspace->realloc.far_nbrs = TRUE;
         }
     }
 
@@ -464,7 +467,7 @@ int32_t Velocity_Verlet_Berendsen_Isotropic_NPT( reax_system * const system,
     int32_t ret;
     static bool verlet_part1_done = FALSE, gen_nbr_list = FALSE;
     real inv_m, dt, lambda, mu;
-    rvec dx, mu_3;
+    rvec dx;
 
     ret = SUCCESS;
     dt = control->dt;
@@ -515,6 +518,7 @@ int32_t Velocity_Verlet_Berendsen_Isotropic_NPT( reax_system * const system,
             gen_nbr_list = TRUE;
         } else {
             Estimate_Num_Neighbors( system, control, workspace, lists );
+            workspace->realloc.far_nbrs = TRUE;
         }
     }
 
@@ -540,18 +544,16 @@ int32_t Velocity_Verlet_Berendsen_Isotropic_NPT( reax_system * const system,
 
         Compute_Pressure_Isotropic( system, control, data, out_control );
 
-        /* pressure scaler */
-        for ( i = 0; i < 3; ++i ) {
-            mu_3[i] = POW( 1.0 + (dt / control->Tau_P[i])
-                    * (data->tot_press[i] - control->P[i]), 1.0 / 3.0 );
+        /* pressure scaler, from the mean pressure (GPa) */
+        mu = POW( 1.0 + (dt / control->Tau_P[0])
+                * (data->iso_bar.P - control->P[0]), 1.0 / 3.0 );
 
-            if ( mu_3[i] < MIN_dV ) {
-                mu_3[i] = MIN_dV;
-            } else if ( mu_3[i] > MAX_dV ) {
-                mu_3[i] = MAX_dV;
-            }
+        /* NaN (the volume factor was negative) also gives the lower limit */
+        if ( !(mu >= MIN_dV) ) {
+            mu = MIN_dV;
+        } else if ( mu > MAX_dV ) {
+            mu = MAX_dV;
         }
-        mu = (mu_3[0] + mu_3[1] + mu_3[2]) / 3.0;
 
         /* temperature scaler */
         lambda = 1.0 + ((dt * 1.0e-12) / control->Tau_T)
@@ -658,6 +660,7 @@ int32_t Velocity_Verlet_Berendsen_Semi_Isotropic_NPT( reax_system * const system
             gen_nbr_list = TRUE;
         } else {
             Estimate_Num_Neighbors( system, control, workspace, lists );
+            workspace->realloc.far_nbrs = TRUE;
         }
     }
 
@@ -687,7 +690,8 @@ int32_t Velocity_Verlet_Berendsen_Semi_Isotropic_NPT( reax_system * const system
             mu[i] = POW( 1.0 + (dt / control->Tau_P[i])
                     * (data->tot_press[i] - control->P[i]), 1.0 / 3.0 );
 
-            if ( mu[i] < MIN_dV ) {
+            /* NaN (the volume factor was negative) also gives the lower limit */
+            if ( !(mu[i] >= MIN_dV) ) {
                 mu[i] = MIN_dV;
             } else if ( mu[i] > MAX_dV ) {
                 mu[i] = MAX_dV;

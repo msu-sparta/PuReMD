@@ -242,8 +242,9 @@ void Check_Energy( simulation_data* data )
 }
 
 
-/* IMPORTANT: This function assumes that current kinetic energy and
- *  the center of mass of the system is already computed before.
+/* Pressure tensor in GPa from the velocities (kinetic part) and from the virial
+ * that the interactions summed in data->press (force x position); the diagonal
+ * goes to data->tot_press and its mean to data->iso_bar.P
  *
  * IMPORTANT: In Klein's paper, it is stated that a dU/dV term needs
  *  to be added when there are long-range interactions or long-range
@@ -269,8 +270,8 @@ void Compute_Pressure_Isotropic( reax_system* system, control_params *control,
         rtensor_ScaledAdd( data->kin_press,
                 system->reax_param.sbp[system->atoms[i].type].mass, temp );
     }
-    /* unit conversion from mass * velocity^2 to energy */
-    rtensor_Scale( data->kin_press, 48.88821291 * 48.88821291 / 1.0e7, data->kin_press );
+    /* unit conversion from mass * velocity^2 to energy (kcal / mol) */
+    rtensor_Scale( data->kin_press, E_CONV, data->kin_press );
 
     /* virial contribution */
 #if defined(_OPENMP)
@@ -287,14 +288,11 @@ void Compute_Pressure_Isotropic( reax_system* system, control_params *control,
     fflush( stderr );
 #endif
 
-    /* to GPa */
-//    rtensor_Scale( data->kin_press, 0.0166053907 / box->volume, data->kin_press );
-//    rtensor_Scale( data->press, 0.0166053907 / box->volume, data->press );
-    /* to ATM */
-    rtensor_Scale( data->kin_press, 68568.415 / box->volume, data->kin_press );
-    rtensor_Scale( data->press, 68568.415 / box->volume, data->press );
+    /* from kcal / mol / Angstrom^3 to GPa, the unit of the target pressure */
+    rtensor_Scale( data->kin_press, 1.0 / (box->volume * P_CONV), data->kin_press );
+    rtensor_Scale( data->press, 1.0 / (box->volume * P_CONV), data->press );
 
-    /* total pressure in each direction, in GPa */
+    /* total pressure in each direction */
     data->tot_press[0] = data->kin_press[0][0] + data->press[0][0];
 
     data->tot_press[1] = data->kin_press[1][1] + data->press[1][1];

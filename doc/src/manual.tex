@@ -225,17 +225,19 @@ PuReMD. Supported ensembles are as follows:
   \item 4: iNPT: isotropic NPT with Berendsen's coupling
   \item 5: NPT: anisotropic NPT (under development)
 \end{itemize}
-In the distributed-memory programs (CPU and GPU) the box of an NPT run stays
-orthogonal. iNPT scales the three box lengths by one factor from the mean pressure;
+The box of an NPT run stays orthogonal. iNPT scales the three box lengths by one factor from the mean pressure;
 sNPT scales each box length by its own factor from the pressure in that direction,
 with the target pressure and coupling time of that direction
 (Section~\ref{sec:pressure}). The positions are scaled from the lower corner of the
 box. Ensemble 5 is not implemented: such a run stops at the start with a message.
 The GPU programs compute the pressure from the virial of all forces of each rank
 (the sum of $x_i f_i$ over its atoms and the periodic images of other atoms that it
-holds, as LAMMPS does for ReaxFF); the CPU program sums the forces on its own atoms
-and a correction for the periodic images of the interactions. Both give the same
-pressure up to rounding.
+holds, as LAMMPS does for ReaxFF); {\tt puremd-mpi} sums the forces on its own atoms
+and a correction for the periodic images of the interactions; the shared-memory
+programs sum force times distance over the interactions. All give the same
+mean pressure up to rounding. For the pressure in one direction the shared-memory
+programs use the kinetic energy of the motion in that direction, the
+distributed-memory programs a third of the kinetic energy.
 
 Default: 0 (NVE)
 
@@ -648,8 +650,8 @@ are the available pressure coupling ensembles in PuReMD, in the CPU and the GPU
 programs (Section~\ref{sec:ensemble_type}). Berendsen 
 thermostats and barostats are used in both cases~\cite{ref:berendsen}. 
 {\tt pressure} is the desired pressure of the system in GPa and {\tt p\_mass}
-is the coupling time of the barostat in femtoseconds. In the distributed-memory
-programs the barostat changes the volume by the factor $1 + (\Delta t / p_{mass}) (P - P_0)$ with the pressures in GPa,
+is the coupling time of the barostat in femtoseconds.
+The barostat changes the volume by the factor $1 + (\Delta t / p_{mass}) (P - P_0)$ with the pressures in GPa,
 which takes the compressibility as 1~GPa$^{-1}$: the pressure therefore relaxes with a
 time of about $\beta \, p_{mass}$, where $\beta$ is the compressibility of the system in
 GPa$^{-1}$ (about $0.45 \, p_{mass}$ for liquid water, much faster for stiff solids).
@@ -906,8 +908,8 @@ by its unique extension:
     Step   Total Energy   Potential   Kinetic   
     T (in K)    Volume(in A^3)       P(in GPa)
   \end{verbatim}
-    In the distributed-memory programs P is computed only in NPT runs; in NVE and
-    NVT runs the column shows 0.
+    P is computed in NPT runs, and in the shared-memory programs also with
+    {\tt compute\_pressure 1}; in other NVE and NVT runs the column shows 0.
 
 \item{\textbf{.pot}} contains detailed information regarding various types of
   energies that comprise the total potential energy:
@@ -939,8 +941,8 @@ by its unique extension:
   It displays the total time per step and what parts of code take 
     up how much time to compute.
 
-  \item{\textbf{.prs}} is output only when pressure coupling is on. 
-    It displays detailed information regarding the pressure and 
+  \item{\textbf{.prs}} is output in NPT runs, and in the shared-memory
+    programs also with {\tt compute\_pressure 1}. It displays detailed information regarding the pressure and 
     box dimensions as simulation progresses. In the distributed-memory programs
     each record has two lines: the step, the internal parts of the virial divided
     by the box lengths in x, y and z, the external parts in x, y and z, and the
@@ -950,7 +952,7 @@ by its unique extension:
     (Section~\ref{sec:ensemble_type}); the CPU program splits it into the two,
     with the same sums and pressures. The shared-memory programs write one line
     per record: the step, the box lengths in~\AA, the pressures in x, y and z and
-    their mean in atm, and the volume in~\AA$^3$.
+    their mean in GPa, and the volume in~\AA$^3$.
 
   \item{\textbf{.trj}} is the trajectory file. Atom positions are written 
     into this file at every {\tt write\_freq} steps using the desired format 

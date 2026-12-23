@@ -170,6 +170,9 @@ static void Initialize_Top_Level_Structs( puremd_handle * handle )
     handle->realloc = TRUE;
     handle->callback = NULL;
     handle->data->sim_id = 0;
+#if defined(_OPENMP)
+    handle->data->press_local = NULL;
+#endif
 
     /* second-level initializations */
     handle->system->prealloc_allocated = FALSE;
@@ -411,8 +414,8 @@ int32_t simulate( const void * const handle )
 
         Compute_Kinetic_Energy( pmd_handle->system, pmd_handle->data );
 
-        if ( pmd_handle->control->compute_pressure == TRUE && pmd_handle->control->ensemble != sNPT
-                && pmd_handle->control->ensemble != iNPT && pmd_handle->control->ensemble != aNPT ) {
+        if ( pmd_handle->control->compute_pressure == TRUE || pmd_handle->control->ensemble == sNPT
+                || pmd_handle->control->ensemble == iNPT || pmd_handle->control->ensemble == aNPT ) {
             Compute_Pressure_Isotropic( pmd_handle->system, pmd_handle->control,
                     pmd_handle->data, pmd_handle->out_control );
         }
@@ -446,7 +449,8 @@ int32_t simulate( const void * const handle )
                 && retries < MAX_RETRIES ) {
             ret = SUCCESS;
 
-            if ( pmd_handle->control->T_mode != 0 ) {
+            /* once for each step, not again when the step is repeated with larger lists */
+            if ( pmd_handle->control->T_mode != 0 && retries == 0 ) {
                 Temperature_Control( pmd_handle->control, pmd_handle->data,
                         pmd_handle->out_control );
             }
@@ -500,6 +504,12 @@ int32_t simulate( const void * const handle )
                 fprintf( stderr, "[INFO] p%d: retrying step %d...\n", system->my_rank, data->step );
 #endif
             }
+        }
+
+        if ( retries >= MAX_RETRIES ) {
+            fprintf( stderr, "[ERROR] Unrecoverable memory allocation issue (step %u, %d attempts). Terminating...\n",
+                    pmd_handle->data->step, MAX_RETRIES );
+            exit( INSUFFICIENT_MEMORY );
         }
 
         pmd_handle->data->timing.end = Get_Time( );
@@ -878,7 +888,8 @@ int32_t get_atom_charges( const void * const handle, double * const q )
  * e_tot: system total energy, in kcal / mol (reference from caller)
  * t_scalar: temperature scalar, in K (reference from caller)
  * vol: volume of the simulation box, in Angstroms^3 (reference from caller)
- * pres: average pressure, in K (reference from caller)
+ * pres: average pressure, in GPa; 0 if it is not computed, that is without
+ *  an NPT ensemble and without compute_pressure (reference from caller)
  *
  * returns: PUREMD_SUCCESS upon success, PUREMD_FAILURE otherwise
  */
@@ -915,8 +926,7 @@ int32_t get_system_info( const void * const handle, double * const e_pot,
         }
 
         if ( pres != NULL ) {
-            *pres = (pmd_handle->control->P[0] + pmd_handle->control->P[1]
-                    + pmd_handle->control->P[2]) / 3.0;
+            *pres = pmd_handle->data->iso_bar.P;
         }
 
         ret = PUREMD_SUCCESS;
