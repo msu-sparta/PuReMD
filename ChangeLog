@@ -142,6 +142,16 @@
 - Fix (3.8.10): puremd-mpi stopped with a segmentation fault at the start when the control
   file has no hbond_cutoff (or hbond_cutoff 0): the hydrogen bond list does not exist
   then, but its indices were set. Results with hbond_cutoff set are unchanged.
+- Fix (3.8.11): two errors of the shared-memory programs in special cases:
+  - tabulate_long_range made the table of each pair of atom types from the parameters of
+    the first atoms of the system (types were used as atom numbers). The van der Waals
+    energy and forces, the charges and the Coulomb energy were wrong (water with 300 atoms:
+    van der Waals energy 14,904 instead of 4,585 kcal/mol). Runs without
+    tabulate_long_range (the default) are not affected;
+  - puremd-openmp left out the periodic images of an atom itself in the matrix-vector
+    product of the charge solver, so charges, energies and forces were wrong when a box
+    length is below the cutoff of 10 A (27 water molecules in a box of 8 A: Coulomb energy
+    -3,215 instead of -2,963 kcal/mol). Larger boxes are not affected.
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on

@@ -1771,7 +1771,8 @@ static void sparse_matvec( const static_storage * const workspace,
             b_i += A->val[k] * x[i];
 
 #if defined(_OPENMP)
-            workspace->b_local[(uint32_t) tid * n + i] = b_i;
+            /* add: b_local may hold products with the periodic images of atom i itself */
+            workspace->b_local[(uint32_t) tid * n + i] += b_i;
 #else
             b[i] += b_i;
 #endif
