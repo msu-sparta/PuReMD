@@ -25,13 +25,14 @@ ROCm 6.2 or newer with hipCUB is needed. The code was tested with ROCm 7.0.
 ```bash
 autoreconf -ivf
 ./configure --enable-serial=no --enable-mpi-hip=yes --with-hip=$ROCM_PATH \
-    HIPCCFLAGS="-O3 --offload-arch=gfx942 -munsafe-fp-atomics"
+    HIPCCFLAGS="-O3 --offload-arch=gfx942"
 make -j
 ```
 
 - `--offload-arch`: the architecture of the GPU; `gfx942` is the MI300 series.
-- `-munsafe-fp-atomics`: hardware instructions for floating-point atomic additions, which are
-  a little faster. Use it only on GPUs that have them, such as the MI300 series.
+- Do not add `-munsafe-fp-atomics` for the MI300 series: the compiler uses the hardware
+  instructions for floating-point atomic additions without it. With ROCm 7.0 on MI300A the flag
+  made the steps up to 2 % longer, and 6 to 12 % longer with ACKS2.
 
 On Cray systems, use the compiler wrappers, and pass their include paths to `hipcc`. This is
 the build that was tested on MI300A, with the modules `PrgEnv-gnu`, `rocm/7.0.0`,
@@ -40,7 +41,7 @@ the build that was tested on MI300A, with the modules `PrgEnv-gnu`, `rocm/7.0.0`
 ```bash
 ./configure --enable-serial=no --enable-mpi-hip=yes --with-hip=$ROCM_PATH \
     ac_cv_header_lapacke_h=no CC=cc CXX=CC MPICC=cc MPICXX=CC \
-    HIPCCFLAGS="-O3 --offload-arch=gfx942 $(cc --cray-print-opts=cflags) -munsafe-fp-atomics" \
+    HIPCCFLAGS="-O3 --offload-arch=gfx942 $(cc --cray-print-opts=cflags)" \
     CFLAGS="-O3" CXXFLAGS="-O3"
 ```
 

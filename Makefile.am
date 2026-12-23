@@ -1,6 +1,6 @@
 ACLOCAL_AMFLAGS = -I m4
 
-AM_CFLAGS = -O2 -funroll-loops -Wall
+AM_CFLAGS = -O3 -funroll-loops -Wall
 
 bin_PROGRAMS = 
 lib_LTLIBRARIES =
@@ -295,7 +295,7 @@ bin_puremd_mpi_SOURCES = src/dist_mem/allocate.c \
 			 src/dist_mem/valence_angles.h \
 			 src/dist_mem/vector.h
 
-bin_puremd_mpi_CFLAGS = -std=c11 @CFLAGS_EXTRA@ @OMP_CFLAGS@ @M_CFLAGS@
+bin_puremd_mpi_CFLAGS = -std=c11 -O3 @CFLAGS_EXTRA@ @OMP_CFLAGS@ @M_CFLAGS@
 bin_puremd_mpi_CPPFLAGS = -I src/dist_mem @CPPFLAGS_EXTRA@
 bin_puremd_mpi_LDADD = @OMP_LIBS@ @M_LIBS@ @L_LIBS@ -lstdc++
 endif
@@ -441,7 +441,7 @@ bin_puremd_mpi_cuda_SOURCES = src/dist_mem/allocate.c \
 # dummy source to trigger C linking
 nodist_EXTRA_bin_puremd_mpi_cuda_SOURCES = src/dist_mem/dummy.c
 
-bin_puremd_mpi_cuda_CFLAGS = -std=c11 @CFLAGS_EXTRA@ @OMP_CFLAGS@ @M_CFLAGS@ @CUDA_CFLAGS@
+bin_puremd_mpi_cuda_CFLAGS = -std=c11 -O3 @CFLAGS_EXTRA@ @OMP_CFLAGS@ @M_CFLAGS@ @CUDA_CFLAGS@
 bin_puremd_mpi_cuda_CPPFLAGS = -I src/dist_mem @CPPFLAGS_EXTRA@
 bin_puremd_mpi_cuda_LDADD = @OMP_LIBS@ @M_LIBS@ @L_LIBS@ -lstdc++ @CUDA_LIBS@
 endif
@@ -586,7 +586,7 @@ bin_puremd_mpi_hip_SOURCES = src/dist_mem/allocate.c \
 # dummy source to trigger C linking
 nodist_EXTRA_bin_puremd_mpi_hip_SOURCES = src/dist_mem/dummy.c
 
-bin_puremd_mpi_hip_CFLAGS = -std=c11 @CFLAGS_EXTRA@ @OMP_CFLAGS@ @M_CFLAGS@ @HIP_CFLAGS@
+bin_puremd_mpi_hip_CFLAGS = -std=c11 -O3 @CFLAGS_EXTRA@ @OMP_CFLAGS@ @M_CFLAGS@ @HIP_CFLAGS@
 bin_puremd_mpi_hip_CPPFLAGS = -I src/dist_mem @CPPFLAGS_EXTRA@
 bin_puremd_mpi_hip_LDADD = @OMP_LIBS@ @M_LIBS@ @L_LIBS@ -lstdc++ @HIP_LIBS@
 endif

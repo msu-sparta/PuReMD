@@ -190,6 +190,16 @@
   (bilayer_56800 2.64 -> 2.71 ms; water_78480 and PETN with 96,512 atoms unchanged).
   Results are identical within round-off. The nonbonded kernels keep the wait for the reset
   of the force arrays (3.8.8).
+- 3.8.14: -O3 is the default optimization of puremd-mpi, puremd-mpi-cuda and
+  puremd-mpi-hip, for the C files and for the CUDA and HIP files. When configure was called
+  without CFLAGS, as in the README, the C files of these programs were compiled without
+  optimization until now, and the CUDA and HIP files with -O2. Energies are identical, and
+  puremd-mpi is 1.5 to 2 times faster than without optimization (water with 6,540 atoms on
+  one core 0.86 -> 0.58 s per step, silica with 6,000 atoms 0.94 -> 0.49 s). GPU runs change
+  by less than 1 %. The shared-memory programs keep -O2. CFLAGS, NVCCFLAGS and HIPCCFLAGS
+  given to configure come later on the command line and take precedence. The build commands
+  for MI300A no longer have -munsafe-fp-atomics: hardware atomic additions are used without
+  it, and with it the steps are up to 2 % longer, 6 to 12 % with ACKS2 (ROCm 7.0).
 
 3.7 (December 2026): ACKS2 on GPUs, and a fast solver for ACKS2.
 - The GPU programs (CUDA and HIP) compute ACKS2 charges (charge_method 2), on one and on

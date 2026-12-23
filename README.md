@@ -81,7 +81,7 @@ If CUDA or ROCm is not in a standard place, add `--with-cuda=<path>` or
 ./configure --enable-serial=no --enable-mpi-cuda=yes NVCCFLAGS="-O3 -arch=sm_80"
 # AMD MI300A
 ./configure --enable-serial=no --enable-mpi-hip=yes --with-hip=$ROCM_PATH \
-    HIPCCFLAGS="-O3 --offload-arch=gfx942 -munsafe-fp-atomics"
+    HIPCCFLAGS="-O3 --offload-arch=gfx942"
 ```
 
 [HIP_PORT.md](HIP_PORT.md) explains the flags of the AMD build and shows the build on a
